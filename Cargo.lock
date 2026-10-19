@@ -3439,6 +3439,7 @@ dependencies = [
  "futures",
  "optd-catalog",
  "optd-core",
+ "optd-sketches",
  "rustyline",
  "sea-orm",
  "serde",

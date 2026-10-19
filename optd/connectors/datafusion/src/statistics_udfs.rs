@@ -393,6 +393,7 @@ pub(crate) async fn build_persistent_statistics_with_snapshot(
                         .and_then(|value| usize::try_from(value).ok()),
                     column_statistics,
                     constraints: Default::default(),
+                    column_groups: Vec::new(),
                 },
             )
             .map_err(external_error)?;

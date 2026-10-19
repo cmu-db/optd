@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 optd-catalog = { path = "../../catalog" }
 optd-core = { path = "../../core" }
+optd-sketches = { path = "../../sketches" }
 datafusion = "=56.0.0"
 datafusion-catalog = "=56.0.0"
 datafusion-common = "=56.0.0"
