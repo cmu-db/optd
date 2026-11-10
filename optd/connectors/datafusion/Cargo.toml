@@ -6,7 +6,9 @@ edition = "2024"
 [dependencies]
 optd-catalog = { path = "../../catalog" }
 optd-core = { path = "../../core" }
+optd-sampling = { path = "../../sampling" }
 optd-sketches = { path = "../../sketches" }
+rand = { version = "0.9", default-features = false, features = ["std", "std_rng"] }
 datafusion = "=56.0.0"
 datafusion-catalog = "=56.0.0"
 datafusion-common = "=56.0.0"

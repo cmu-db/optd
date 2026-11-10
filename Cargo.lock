@@ -3414,9 +3414,12 @@ name = "optd-core"
 version = "0.1.0"
 dependencies = [
  "anstyle",
+ "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
  "fixedbitset",
+ "optd-sampling",
  "optd-sketches",
+ "rand 0.9.4",
  "serde",
  "serde_json",
  "substrait",
@@ -3439,7 +3442,9 @@ dependencies = [
  "futures",
  "optd-catalog",
  "optd-core",
+ "optd-sampling",
  "optd-sketches",
+ "rand 0.9.4",
  "rustyline",
  "sea-orm",
  "serde",
@@ -3447,6 +3452,16 @@ dependencies = [
  "sqllogictest",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "optd-sampling"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-schema 60.2.0",
+ "arrow-select 60.2.0",
+ "rand 0.9.4",
 ]
 
 [[package]]

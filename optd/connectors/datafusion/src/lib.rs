@@ -8,6 +8,7 @@ pub mod profiling;
 pub mod query_history;
 pub mod runner;
 pub mod runtime_statistics;
+pub mod samples;
 pub mod setup;
 pub mod slt_reference;
 pub mod statistics;
