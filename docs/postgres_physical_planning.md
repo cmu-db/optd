@@ -82,7 +82,9 @@ Costs use exported settings and are independent of the generic DataFusion work m
   partition spill I/O. Sort: N-log-N comparisons and memory-dependent spill I/O.
 
 Unknown reltuples uses an explicit warned 1,000-row fallback, never an invented empty
-population. Missing widths/NDVs have explicit heuristic fallbacks. Join cardinality
+population. Missing widths use 16 bytes per demanded column plus 24 bytes of tuple
+overhead; missing NDVs use square-root row-count heuristics, bounded by estimated
+leaf rows. These are cost assumptions, not collected statistics. Join cardinality
 uses uniform independent attributes with duplicate/transitive equality suppression
 and null accounting; skewed joins, cross-column dependence and conditional NDVs are
 not solved by the leaf MCV consumer. Numeric saturation prevents overflow, not evidence

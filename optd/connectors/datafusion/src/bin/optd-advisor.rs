@@ -698,11 +698,22 @@ async fn run_rpc(
             };
             // Explicit termination AND reaping, not merely dropping an async timeout.
             let _ = child.kill().await;
-            if child.wait().await.is_err() {
-                return code(
-                    "worker_cleanup_failed",
-                    "worker termination could not be confirmed",
-                );
+            match child.wait().await {
+                Ok(status) => {
+                    // Diagnostics must not panic if a local caller closed stderr.
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stderr(),
+                        format_args!(
+                            "advisor worker terminal: mode={mode} reason={reason} status={status}\n"
+                        ),
+                    );
+                }
+                Err(_) => {
+                    return code(
+                        "worker_cleanup_failed",
+                        "worker termination could not be confirmed",
+                    );
+                }
             }
             code(
                 reason,

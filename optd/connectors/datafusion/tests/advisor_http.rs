@@ -344,18 +344,11 @@ fn imported_versions_are_atomic_private_immutable_and_distribution_aware() {
     assert_eq!(status, 200, "{second}");
     let second = second["dataset"]["id"].as_str().unwrap();
     assert_ne!(first, second);
-    assert_eq!(
-        server
-            .auth("POST", "/api/optimize", Some(query(second)), &a)
-            .1["passes"][0]["root"]["estimated_rows"],
-        "1000"
-    );
-    assert_eq!(
-        server
-            .auth("POST", "/api/optimize", Some(query(first)), &a)
-            .1["passes"][0]["root"]["estimated_rows"],
-        "500"
-    );
+    for (id, rows) in [(second, "1000"), (first, "500")] {
+        let (status, planned) = server.auth("POST", "/api/optimize", Some(query(id)), &a);
+        assert_eq!(status, 200, "{planned}");
+        assert_eq!(planned["passes"][0]["root"]["estimated_rows"], rows);
+    }
     package["relations"][0]["indexes"] = json!([{"name":"private_x_idx","method":"btree","kind":"i","valid":true,"ready":true,"live":true,"unique":false,"nulls_not_distinct":false,"pages":64,"rows":2000,"predicate":null,"expressions":null,"definition":"CREATE INDEX private_x_idx ON t(x)","keys":[{"column":"x","expression":null,"descending":false,"nulls_first":false,"opclass":"int8_ops","opclass_namespace":"pg_catalog","opclass_default":true,"collation":null,"collation_namespace":null,"collation_deterministic":null}],"includes":[]}]);
     let (status, indexed) = server.auth("POST", "/api/catalogs/import", Some(package), &a);
     assert_eq!(status, 200, "{indexed}");

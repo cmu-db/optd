@@ -49,7 +49,7 @@ jobs:
         if: steps.cache-tpch.outputs.cache-hit != 'true'
         run: bash ./scripts/download_tpch_hf.sh
       - name: cargo nextest
-        run: cargo nextest run --workspace --locked -E 'not binary(slt) and not test(/^postgres_/)'
+        run: cargo nextest run --workspace --locked -E 'not binary(slt) and not binary(postgres_hints) and not test(/^postgres_/)'
 
   no-default-features:
     runs-on: ubuntu-latest
@@ -139,7 +139,7 @@ jobs:
         if: steps.cache-tpch.outputs.cache-hit != 'true'
         run: bash ./scripts/download_tpch_hf.sh
       - name: cargo llvm-cov rust tests
-        run: cargo llvm-cov nextest --workspace --locked -E 'not binary(slt) and not test(/^postgres_/)' --no-report
+        run: cargo llvm-cov nextest --workspace --locked -E 'not binary(slt) and not binary(postgres_hints) and not test(/^postgres_/)' --no-report
       - name: cargo llvm-cov tpch explain
         run: cargo llvm-cov nextest --release -p optd-datafusion --test slt --locked -E 'test(/tests\/slt\/tpch\/explain_flat\//)' --no-report
       - name: cargo llvm-cov report
