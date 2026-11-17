@@ -18,8 +18,8 @@ pub use analysis::{
     AvailableColumns, BaseColumn, CardinalityEstimationConfig, CardinalityEstimationConfigError,
     CardinalityEstimationV1, CardinalityProfile, ColumnNullability, ColumnProfile, ConstraintSet,
     CreatedColumns, Estimate, EstimateSource, FreeColumns, LogicalFacts, LogicalFactsAnalysis,
-    ParentIndex, ParentsOf, UsedColumns, ValueEquivalenceClasses, ValueId, ValueRange,
-    expr_used_columns,
+    ParentIndex, ParentsOf, UsedColumns, ValueEquivalenceClasses, ValueFunctionalDependency,
+    ValueId, ValueRange, expr_used_columns,
 };
 pub use catalog::{
     BoundedVec, CardinalityStatistics, Catalog, CatalogError, CatalogResult, CollectionTooLarge,
