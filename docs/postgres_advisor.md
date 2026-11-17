@@ -85,3 +85,39 @@ cargo test --release -p optd-datafusion --test postgres_planning --locked
 PostgreSQL integration is local-only: no PG service runs in GitHub Actions. Existing
 catalog PG tests are ignored by default and reject `GITHUB_ACTIONS` before accessing
 a connection URL. See `optd/catalog/README.md` for the explicit local catalog tests.
+
+The advisor's explicit local harness is:
+
+```sh
+# Requires Docker, duckdb CLI, curl, openssl, python3 and the Rust toolchain.
+# If needed, fetch repository fixtures explicitly first:
+bash scripts/download_tpch_hf.sh
+bash scripts/download_job_hf.sh
+bash scripts/postgres-advisor/local.sh test
+```
+
+The harness pins PostgreSQL 17.9 by official image digest and the official
+`pg_hint_plan` `REL17_1_7_0` source archive by SHA256. `local.sh build` builds only
+the local image. The image is retained for reuse; no image is pushed anywhere.
+
+Each test run creates a fresh nonce-labelled container with a tmpfs data directory,
+no external network, no published database port, and CPU/memory bounds. It uses
+only a local Unix Docker socket, never an inherited remote context. Cleanup removes
+the owned container on exit; no existing database, container or named volume is
+selected. Tests verify the ownership nonce before database access. Both the shell
+harness and Rust integration reject `GITHUB_ACTIONS`, even when explicitly invoked.
+They are ignored/excluded from default CI selection.
+
+Loading deliberately creates/analyzes disposable benchmark tables. This is not an
+exporter for a user's database. TPC-H loads all eight SF 0.1 repository tables. JOB
+loads the complete repository source tables needed by query 1a (`company_type`,
+`info_type`, `movie_companies`, `movie_info_idx`, `title`); it is not a full-JOB run.
+
+The local tests bind real PostgreSQL schemas/basic statistics into the planning API,
+compare actual EXPLAIN JSON join skeletons with requested trees, inspect hint-use
+diagnostics, and compare direct deterministic results on controlled q3/1a SQL.
+Directional quoted-alias tests require two distinct actual plan orientations and
+include an ignored-hint control. Per-statement timeouts bound database work. These
+checks do not establish a performance improvement or arbitrary SQL equivalence.
+Metadata/evidence are written under ignored `.pi/pg-advisor/<run-nonce>/`, not into
+published benchmark performance records.

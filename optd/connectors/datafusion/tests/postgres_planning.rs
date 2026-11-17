@@ -282,3 +282,39 @@ async fn repository_benchmarks_plan_using_real_parquet_metadata() {
         assert_eq!(output.response.hints.len(), 1);
     }
 }
+
+#[tokio::test]
+async fn curated_postgres_artifacts_bind_benchmark_queries_without_database_access() {
+    for (artifact, slt) in [
+        (
+            include_str!("../fixtures/postgres/tpch-sf0.1-basic.json"),
+            include_str!("slt/tpch/explain_flat/q3.slt"),
+        ),
+        (
+            include_str!("../fixtures/postgres/job-1a-basic.json"),
+            include_str!("slt/job/explain_flat/1a.slt"),
+        ),
+    ] {
+        let metadata: PlanningSnapshot = serde_json::from_str(artifact).unwrap();
+        let sql = slt
+            .split_once("SELECT explain_flat('")
+            .unwrap()
+            .1
+            .split_once("');\n----")
+            .unwrap()
+            .0
+            .replace("''", "'");
+        let output = plan_sql(&metadata, &sql).await.unwrap();
+        assert_eq!(output.response.catalog_version, metadata.version);
+        assert!(output.response.hinted_sql.ends_with(&sql));
+        assert_eq!(output.response.hints.len(), 1);
+        assert!(metadata.tables.iter().all(|table| {
+            table
+                .statistics
+                .as_ref()
+                .unwrap()
+                .row_count
+                .is_some_and(|rows| rows > 0)
+        }));
+    }
+}
