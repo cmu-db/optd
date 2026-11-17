@@ -1,9 +1,16 @@
-# PostgreSQL join-order advisor
+# PostgreSQL hinted-SQL advisor
 
 `optd_datafusion::postgres_advisor::plan_sql` is a planning-only Rust API. It binds
 SQL against caller-supplied schemas and statistics, runs the regular optd logical
 optimizer, and returns a nested `pg_hint_plan` `Leading` recommendation on the
 **original SQL**. It does not connect to PostgreSQL or execute submitted SQL.
+
+`postgres_physical::plan_sql_with_catalog` additionally consumes a validated private
+PostgreSQL export and chooses supported B-tree access/hash/nested-loop candidates.
+It returns an additive `physical` estimate and final access/join trace fragment;
+see the [physical model, properties and limitations](postgres_physical_planning.md).
+The native API uses this mode for private imports; curated basic-only datasets
+retain the relational join-order mode.
 
 ## Inputs and outputs
 

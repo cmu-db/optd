@@ -340,7 +340,7 @@ fn imported_versions_are_atomic_private_immutable_and_distribution_aware() {
         3
     );
     package["relations"][0]["rows"] = json!(2000);
-    let (status, second) = server.auth("POST", "/api/catalogs/import", Some(package), &a);
+    let (status, second) = server.auth("POST", "/api/catalogs/import", Some(package.clone()), &a);
     assert_eq!(status, 200, "{second}");
     let second = second["dataset"]["id"].as_str().unwrap();
     assert_ne!(first, second);
@@ -356,6 +356,19 @@ fn imported_versions_are_atomic_private_immutable_and_distribution_aware() {
             .1["passes"][0]["root"]["estimated_rows"],
         "500"
     );
+    package["relations"][0]["indexes"] = json!([{"name":"private_x_idx","method":"btree","kind":"i","valid":true,"ready":true,"live":true,"unique":false,"nulls_not_distinct":false,"pages":64,"rows":2000,"predicate":null,"expressions":null,"definition":"CREATE INDEX private_x_idx ON t(x)","keys":[{"column":"x","expression":null,"descending":false,"nulls_first":false,"opclass":"int8_ops","opclass_namespace":"pg_catalog","opclass_default":true,"collation":null,"collation_namespace":null,"collation_deterministic":null}],"includes":[]}]);
+    let (status, indexed) = server.auth("POST", "/api/catalogs/import", Some(package), &a);
+    assert_eq!(status, 200, "{indexed}");
+    let (status, planned) = server.auth(
+        "POST",
+        "/api/optimize",
+        Some(json!({"dataset_id":indexed["dataset"]["id"],"sql":"SELECT x FROM t WHERE x=15"})),
+        &a,
+    );
+    assert_eq!(status, 200, "{planned}");
+    assert_eq!(planned["physical"]["model"], "optd-pg-btree-v1-approximate");
+    assert_eq!(planned["physical"]["tree"]["method"], "index");
+    assert_eq!(planned["physical"]["tree"]["index"], "private_x_idx");
 }
 
 #[test]

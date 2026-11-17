@@ -97,6 +97,9 @@ pub struct PlanningResponse {
     pub join_tree: JoinTree,
     pub passes: Vec<OptimizerVisualizerPass>,
     pub warnings: Vec<String>,
+    /// Optional PostgreSQL-oriented access/join fragment, separate from native IR.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub physical: Option<crate::postgres_physical::PhysicalRecommendation>,
 }
 
 /// Keep the real IR available to later backend physical planning without trying
@@ -112,7 +115,7 @@ pub struct AdvisorError {
     pub message: String,
 }
 impl AdvisorError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -288,6 +291,7 @@ pub async fn plan_sql(
             join_tree,
             passes,
             warnings,
+            physical: None,
         },
     })
 }

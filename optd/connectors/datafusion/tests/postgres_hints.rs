@@ -12,6 +12,9 @@ use optd_datafusion::postgres_advisor::{JoinTree, PlanningSnapshot, PlanningTabl
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+#[path = "postgres_hints/physical.rs"]
+mod physical;
+
 struct OwnedPostgres {
     container: String,
 }

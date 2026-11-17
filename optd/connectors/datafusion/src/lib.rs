@@ -6,6 +6,7 @@ pub mod observed_execution;
 pub mod persistent_catalog;
 pub mod postgres_advisor;
 pub mod postgres_import;
+pub mod postgres_physical;
 pub mod private_catalogs;
 pub mod profiling;
 pub mod query_history;

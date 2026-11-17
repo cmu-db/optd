@@ -50,7 +50,8 @@ use tokio::{
 };
 
 const BODY_LIMIT: usize = 64 * 1024;
-const WORKER_INPUT_LIMIT: usize = 16 * 1024 * 1024;
+// Scope accounting is 16 MiB; allow bounded SQL/envelope overhead as well.
+const WORKER_INPUT_LIMIT: usize = 20 * 1024 * 1024;
 const IMPORT_OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const WORKER_DEADLINE: Duration = Duration::from_secs(8);
@@ -100,6 +101,7 @@ struct OptimizeRequest {
 #[derive(Serialize, Deserialize)]
 struct WorkerInput {
     snapshot: PlanningSnapshot,
+    pg_bundle: Option<PgExportBundle>,
     sql: String,
     request_id: QueryInstanceId,
     history_path: Option<PathBuf>,
@@ -527,14 +529,13 @@ async fn optimize(
     } else {
         None
     };
-    let snapshot = if let Some(dataset) = state.datasets.get(&input.dataset_id) {
-        dataset.snapshot.clone()
+    let (snapshot, pg_bundle) = if let Some(dataset) = state.datasets.get(&input.dataset_id) {
+        (dataset.snapshot.clone(), None)
     } else if let Some(token) = token {
-        private_store(&state)?
+        let imported = private_store(&state)?
             .get(token, &input.dataset_id, Instant::now())
-            .map_err(scope_error)?
-            .snapshot
-            .clone()
+            .map_err(scope_error)?;
+        (imported.snapshot.clone(), Some(imported.bundle.clone()))
     } else {
         return Err(scope_error(ScopeError::UnknownVersion));
     };
@@ -553,6 +554,7 @@ async fn optimize(
     };
     let work = WorkerInput {
         snapshot,
+        pg_bundle,
         sql: input.sql,
         request_id,
         history_path,
@@ -779,7 +781,7 @@ async fn worker() -> Result<(), Box<dyn std::error::Error>> {
             template,
             request: json!({"input_kind":"sql","capture":"template_only"}),
             resolution_context: scope,
-            optimizer_configuration: json!({"backend":"postgres_advisor","statistics_catalog":input.snapshot.catalog}),
+            optimizer_configuration: json!({"backend":"postgres_advisor","statistics_catalog":input.snapshot.catalog,"physical_model":if input.pg_bundle.is_some(){Some("optd-pg-btree-v1-approximate")}else{None}}),
             implementation_descriptor: json!({"crate_version":env!("CARGO_PKG_VERSION"),"target":"PG17/hint1.7"}),
         };
         acknowledged = matches!(
@@ -796,7 +798,21 @@ async fn worker() -> Result<(), Box<dyn std::error::Error>> {
     } else if input.history_path.is_some() {
         history_issue = Some("connection_unavailable");
     }
-    let mut output = match plan_sql(&input.snapshot, &input.sql).await {
+    let planned = if let Some(bundle) = input.pg_bundle {
+        match validate_bundle(bundle, input.snapshot.version.clone()) {
+            Ok(catalog) => {
+                optd_datafusion::postgres_physical::plan_sql_with_catalog(&catalog, &input.sql)
+                    .await
+            }
+            Err(error) => Err(optd_datafusion::postgres_advisor::AdvisorError {
+                code: "invalid_catalog",
+                message: error.to_string(),
+            }),
+        }
+    } else {
+        plan_sql(&input.snapshot, &input.sql).await
+    };
+    let mut output = match planned {
         Ok(output) => WorkerOutput {
             status: 200,
             body: serde_json::to_value(output.response)?,
