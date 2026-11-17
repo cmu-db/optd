@@ -233,7 +233,7 @@ Primary test artifacts:
 Run (the PostgreSQL URL must point only to a disposable LOCAL instance):
 
 ```sh
-OPTD_TEST_POSTGRES_URL=postgres://postgres@127.0.0.1:32768/postgres cargo test -p optd-catalog --locked
+OPTD_TEST_POSTGRES_URL=postgres://postgres@127.0.0.1:32768/postgres cargo test -p optd-catalog --locked -- --include-ignored
 cargo test -p optd-datafusion --lib persistent_ --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all --check

@@ -1,3 +1,5 @@
+mod common;
+
 use arrow_schema::DataType;
 use optd_catalog::{
     Catalog, CatalogError, SnapshotId,
@@ -544,10 +546,9 @@ async fn exhausted_catalog_counters_fail_without_publication_or_partial_objects(
 
 /// Opt-in disposable PostgreSQL, isolated in a per-run schema.
 #[tokio::test]
+#[ignore = "requires disposable local PostgreSQL; never GitHub CI"]
 async fn postgres_batch_invalidation_rolls_back_all_relations_on_summary_failure() {
-    let Ok(url) = std::env::var("OPTD_TEST_POSTGRES_URL") else {
-        return;
-    };
+    let url = common::postgres_url();
     let admin = Database::connect(&url).await.unwrap();
     let schema = format!(
         "optd_batch_{}",

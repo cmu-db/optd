@@ -47,7 +47,7 @@ jobs:
         if: steps.cache-tpch.outputs.cache-hit != 'true'
         run: bash ./scripts/download_tpch_hf.sh
       - name: cargo nextest
-        run: cargo nextest run --workspace --locked -E 'not binary(slt) and not (package(optd-catalog) and test(/^postgres_/))'
+        run: cargo nextest run --workspace --locked -E 'not binary(slt) and not test(/^postgres_/)'
 
   updated:
     if: github.event_name != 'pull_request'
@@ -76,7 +76,7 @@ jobs:
         if: steps.cache-tpch.outputs.cache-hit != 'true'
         run: bash ./scripts/download_tpch_hf.sh
       - name: cargo nextest
-        run: cargo nextest run --workspace --locked -E 'not binary(slt) and not (package(optd-catalog) and test(/^postgres_/))'
+        run: cargo nextest run --workspace --locked -E 'not binary(slt) and not test(/^postgres_/)'
         env:
           RUSTFLAGS: -D deprecated
 

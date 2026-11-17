@@ -28,10 +28,12 @@ flattened into this single crate. It currently provides:
 - SQLite coverage and opt-in disposable PostgreSQL coverage of concurrency, migration,
   historical visibility, stale writers, statistics versions, and publication rollback.
 
-The test workflow has a dedicated PostgreSQL service-backed catalog job. Service-free
-workspace, coverage and nightly jobs exclude the opt-in PostgreSQL tests; SQLite remains
-enabled there. For local PostgreSQL verification, point `OPTD_TEST_POSTGRES_URL` at a
-disposable local instance and run `cargo test -p optd-catalog --locked`.
+PostgreSQL integration is local-only: GitHub workflows have no PostgreSQL service
+or test URL and exclude `postgres_*` tests. Those tests are also explicitly ignored
+and reject GitHub Actions or non-loopback database URLs before connecting. SQLite
+remains enabled in CI. To run all catalog tests locally, set `OPTD_TEST_POSTGRES_URL`
+to a disposable loopback database and run
+`cargo test -p optd-catalog --locked -- --include-ignored`.
 
 This is intentionally a narrow baseline, not the final schema. Full pass-level telemetry,
 the synchronous core adapter, and the old multi-crate structure remain outside this crate.

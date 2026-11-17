@@ -1,3 +1,5 @@
+mod common;
+
 use optd_catalog::{
     Catalog, CatalogError,
     migration::{Migrator, MigratorTrait},
@@ -542,11 +544,9 @@ async fn missing_writer_mutex_fails_closed() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable local PostgreSQL; never GitHub CI"]
 async fn postgres_legacy_upgrade_preserves_history() {
-    let Ok(url) = std::env::var("OPTD_TEST_POSTGRES_URL") else {
-        eprintln!("PostgreSQL verification skipped: OPTD_TEST_POSTGRES_URL not set");
-        return;
-    };
+    let url = common::postgres_url();
     let admin = Database::connect(&url).await.unwrap();
     let name = format!(
         "optd_legacy_{}",
@@ -589,11 +589,9 @@ async fn postgres_legacy_upgrade_preserves_history() {
 
 /// Opt-in disposable LOCAL PostgreSQL instance, never production. Each run creates a fresh schema.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable local PostgreSQL; never GitHub CI"]
 async fn postgres_single_history_and_concurrency() {
-    let Ok(url) = std::env::var("OPTD_TEST_POSTGRES_URL") else {
-        eprintln!("PostgreSQL verification skipped: OPTD_TEST_POSTGRES_URL not set");
-        return;
-    };
+    let url = common::postgres_url();
     let admin = Database::connect(&url).await.unwrap();
     let name = format!(
         "optd_test_{}",

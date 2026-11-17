@@ -1,4 +1,5 @@
 //! Advanced objects are additive: basic statistics retain their original layout/lifecycle.
+mod common;
 use arrow_schema::DataType;
 use optd_catalog::{
     Catalog, CatalogError, SnapshotId,
@@ -864,10 +865,9 @@ async fn additive_upgrade_keeps_basic_tables_and_legacy_history_unchanged() {
 
 /// Opt-in disposable local PostgreSQL; every run isolates itself in a new schema.
 #[tokio::test]
+#[ignore = "requires disposable local PostgreSQL; never GitHub CI"]
 async fn postgres_advanced_statistics_publication_and_invalidation() {
-    let Ok(url) = std::env::var("OPTD_TEST_POSTGRES_URL") else {
-        return;
-    };
+    let url = common::postgres_url();
     let admin = Database::connect(&url).await.unwrap();
     let name = format!(
         "optd_adv_{}",

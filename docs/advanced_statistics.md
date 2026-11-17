@@ -117,5 +117,7 @@ cargo fmt --all --check
 git diff --check
 ```
 
-PostgreSQL tests require `OPTD_TEST_POSTGRES_URL` pointing to a disposable local
-instance; unset-URL tests return early and are not PostgreSQL verification.
+PostgreSQL tests are ignored by default and must not run in GitHub Actions.
+For local verification, set `OPTD_TEST_POSTGRES_URL` to a disposable loopback database
+and run `cargo test -p optd-catalog --locked -- --include-ignored`. Explicit execution
+without a local URL fails instead of being reported as backend coverage.

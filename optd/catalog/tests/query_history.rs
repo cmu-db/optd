@@ -1,3 +1,5 @@
+mod common;
+
 use optd_catalog::{
     Catalog, SnapshotId,
     entity::{query, query_instance},
@@ -481,10 +483,9 @@ async fn concurrent_template_registration_uses_one_identity() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable local PostgreSQL; never GitHub CI"]
 async fn postgres_query_history_deduplication_lifecycle_and_snapshot_invariance() {
-    let Ok(url) = std::env::var("OPTD_TEST_POSTGRES_URL") else {
-        return;
-    };
+    let url = common::postgres_url();
     let admin = Database::connect(&url).await.unwrap();
     let schema = format!(
         "optd_history_{}",
