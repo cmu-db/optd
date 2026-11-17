@@ -55,6 +55,40 @@ Errors have a machine-readable `code` and a descriptive `message`. Unsupported o
 unmappable rewrites return an error rather than emitting a guessed hint. A one-table
 query returns unchanged SQL without a fake join-order hint.
 
+## Local HTTP service
+
+```sh
+cargo run --release -p optd-datafusion --bin optd-advisor -- --bind 127.0.0.1:7432
+```
+
+The separately hosted static frontend lives in `optd-web/optimizer/`. Its development
+proxy connects to this native process; static Pages hosting cannot execute Rust.
+This local service refuses non-loopback binding, validates Host/Origin headers and
+has no PostgreSQL credentials, connection-string parameter, or query execution path.
+Public hosting/authentication/HTTPS require a separate deployment configuration.
+
+- `GET /api/health`: planning-only readiness.
+- `GET /api/datasets`: curated immutable metadata versions and supported example SQL.
+- `POST /api/optimize`: `{ "dataset_id": "tpch-sf0.1", "sql": "SELECT ..." }`.
+  Returns request identity, pinned metadata version, original/hinted SQL, traces and
+  warnings; unsupported SQL returns a typed error rather than a substitute plan.
+
+Bodies are limited to 64 KiB and SQL to 32 KiB. At most two planning child processes
+are admitted; extra submissions receive a busy error. An eight-second supervisor
+deadline terminates and reaps the actual process, including synchronous optimizer
+CPU work. Worker input/output are bounded independently. An async timeout alone
+would not provide this guarantee. Disconnecting the browser stops waiting; the
+supervised request still reaches its bounded terminal outcome.
+
+History is disabled by default. `--history` explicitly opts into a fresh temporary
+SQLite `QueryHistoryStore`, capped at 1,000 attempted records per server lifetime.
+Only syntactic templates are captured (not anonymization); full SQL/parameter/error
+capture is not enabled. History issues cannot replay SQL or replace the planning
+outcome. Imported artifact versions are recorded in resolution context; no external
+PostgreSQL data-time-travel snapshot is invented. Temporary history is removed on
+normal shutdown; crash leftovers are ordinary OS temporary files, not durable
+production history. No history-reading endpoint is exposed.
+
 ## Applying the recommendation
 
 For example, a supported three-table tree can produce:
