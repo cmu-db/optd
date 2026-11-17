@@ -68,16 +68,34 @@ has no PostgreSQL credentials, connection-string parameter, or query execution p
 Public hosting/authentication/HTTPS require a separate deployment configuration.
 
 - `GET /api/health`: planning-only readiness.
-- `GET /api/datasets`: curated immutable metadata versions and supported example SQL.
+- `GET /api/session`: mint/validate an ephemeral local capability (32 CSPRNG bytes).
+  Send it as `Authorization: Bearer <token>`; never place it in a URL.
+- `GET /api/datasets`: curated versions plus only the caller's private ready imports.
+  Anonymous callers see only curated datasets. An expired/invalid capability errors,
+  rather than silently selecting another metadata version.
+- `POST /api/catalogs/import`: authenticated format-1 JSON, at most 4 MiB. The whole
+  package is validated in an isolated worker before one atomic ready-version insertion.
+  See [the exporter contract](postgres_catalog_export.md); no database URL is accepted.
 - `POST /api/optimize`: `{ "dataset_id": "tpch-sf0.1", "sql": "SELECT ..." }`.
   Returns request identity, pinned metadata version, original/hinted SQL, traces and
   warnings; unsupported SQL returns a typed error rather than a substitute plan.
 
-Bodies are limited to 64 KiB and SQL to 32 KiB. At most two planning child processes
-are admitted; extra submissions receive a busy error. An eight-second supervisor
+Optimization bodies are limited to 64 KiB and SQL to 32 KiB. Private import bodies
+are limited to 4 MiB. At most two planning/import child processes are admitted;
+extra submissions receive a busy error. An eight-second supervisor
 deadline terminates and reaps the actual process, including synchronous optimizer
 CPU work. Worker input/output are bounded independently. An async timeout alone
-would not provide this guarantee. Disconnecting the browser stops waiting; the
+would not provide this guarantee. Imports have the same enforceable deadline.
+Each local scope expires one hour after creation; a one-minute maintenance sweep
+also evicts idle expired scopes (access revocation is immediate at expiry).
+At most 16 scopes, eight versions
+and 16 MiB encoded raw/normalized metadata per scope are retained. All uploads are
+private even if their sensitivity flag says otherwise. Source arrays/unsupported
+index definitions remain in that scoped memory, not static files or a public list.
+Server restart loses private imports; there is no recollection or stale fallback.
+The local capability mechanism is not a production hosting/authentication setup.
+
+Disconnecting the browser stops waiting; the
 supervised request still reaches its bounded terminal outcome.
 
 History is disabled by default. `--history` explicitly opts into a fresh temporary

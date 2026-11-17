@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -13,8 +13,12 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
-    http::{HeaderValue, StatusCode, header},
+    body::Bytes,
+    extract::{
+        DefaultBodyLimit, Request, State,
+        rejection::{BytesRejection, JsonRejection},
+    },
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -29,6 +33,8 @@ use optd_catalog::{
 };
 use optd_datafusion::{
     postgres_advisor::{PlanningSnapshot, plan_sql},
+    postgres_import::{PgExportBundle, ValidatedImport, validate_bundle},
+    private_catalogs::{IMPORT_BODY_LIMIT, ScopeError, SessionCatalogs},
     query_history::normalize_sql,
 };
 use sea_orm::{
@@ -44,7 +50,8 @@ use tokio::{
 };
 
 const BODY_LIMIT: usize = 64 * 1024;
-const WORKER_INPUT_LIMIT: usize = 2 * 1024 * 1024;
+const WORKER_INPUT_LIMIT: usize = 16 * 1024 * 1024;
+const IMPORT_OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const WORKER_DEADLINE: Duration = Duration::from_secs(8);
 const HISTORY_DEADLINE: Duration = Duration::from_millis(300);
@@ -60,6 +67,10 @@ struct Args {
     #[arg(long, hide = true)]
     worker: bool,
     #[arg(long, hide = true)]
+    import_worker: bool,
+    #[arg(long, hide = true)]
+    import_version: Option<String>,
+    #[arg(long, hide = true)]
     spin_probe: bool,
     #[arg(long, hide = true)]
     check_worker_timeout: bool,
@@ -73,6 +84,7 @@ struct Dataset {
 }
 struct AppState {
     datasets: BTreeMap<String, Dataset>,
+    private: Mutex<SessionCatalogs>,
     slots: Arc<Semaphore>,
     history_db: Option<DatabaseConnection>,
     history_path: Option<PathBuf>,
@@ -91,6 +103,7 @@ struct WorkerInput {
     sql: String,
     request_id: QueryInstanceId,
     history_path: Option<PathBuf>,
+    scope_id: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct WorkerOutput {
@@ -98,7 +111,8 @@ struct WorkerOutput {
     body: Value,
 }
 
-type ApiResult = Result<Json<Value>, (StatusCode, Json<Value>)>;
+type ApiFailure = (StatusCode, Json<Value>);
+type ApiResult = Result<Json<Value>, ApiFailure>;
 fn error(status: StatusCode, code: &str, message: &str) -> (StatusCode, Json<Value>) {
     (status, Json(json!({"code":code,"message":message})))
 }
@@ -163,6 +177,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.worker {
         return worker().await;
     }
+    if args.import_worker {
+        return import_worker(
+            args.import_version
+                .ok_or("missing private import version")?,
+        )
+        .await;
+    }
     if args.check_worker_timeout {
         let started = Instant::now();
         let result = run_child(None, Duration::from_millis(80)).await;
@@ -194,20 +215,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let state = Arc::new(AppState {
         datasets: datasets(),
+        private: Mutex::new(SessionCatalogs::default()),
         slots: Arc::new(Semaphore::new(2)),
         history_db: db,
         history_path: path,
         history_count: AtomicUsize::new(0),
         _history_file: file,
     });
+    // Revoke on access at exactly one hour, and release idle metadata as well.
+    // Weak ownership avoids keeping this server/catalog alive after shutdown.
+    let weak = Arc::downgrade(&state);
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            timer.tick().await;
+            let Some(state) = weak.upgrade() else {
+                break;
+            };
+            if let Ok(mut catalogs) = state.private.lock() {
+                catalogs.purge_expired(Instant::now());
+            }
+        }
+    });
     let app = Router::new()
         .route(
             "/api/health",
             get(|| async { Json(json!({"status":"ready","planning_only":true})) }),
         )
+        .route("/api/session", get(local_session))
         .route("/api/datasets", get(list_datasets))
-        .route("/api/optimize", post(optimize))
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .route(
+            "/api/optimize",
+            post(optimize).layer(DefaultBodyLimit::max(BODY_LIMIT)),
+        )
+        .route("/api/catalogs/import", post(import_catalog))
+        .layer(DefaultBodyLimit::max(IMPORT_BODY_LIMIT))
         .layer(middleware::from_fn(local_origin))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
@@ -287,21 +329,183 @@ async fn local_origin(request: Request, next: Next) -> Response {
         );
         response.headers_mut().insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("content-type"),
+            HeaderValue::from_static("content-type,authorization"),
         );
     }
     response
 }
-async fn list_datasets(State(state): State<Arc<AppState>>) -> Json<Value> {
-    Json(
-        json!({"datasets":state.datasets.iter().map(|(id, dataset)| json!({"id":id,"title":dataset.title,"version":dataset.snapshot.version,
-        "tables":dataset.snapshot.tables.iter().map(|table| &table.name).collect::<Vec<_>>(),"example_sql":dataset.example_sql,
-        "statistics":"PostgreSQL basic estimates; frozen metadata, not source data time travel"})).collect::<Vec<_>>(),
-        "capabilities":{"target":"PostgreSQL17/pg_hint_plan1.7","hints":["Leading"],"planning_only":true,"max_relations":8}}),
+fn bearer(headers: &HeaderMap) -> Result<Option<&str>, ApiFailure> {
+    let Some(value) = headers.get(header::AUTHORIZATION) else {
+        return Ok(None);
+    };
+    let token = value
+        .to_str()
+        .ok()
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    token.map(Some).ok_or_else(|| {
+        error(
+            StatusCode::UNAUTHORIZED,
+            "session_expired",
+            "provide a valid local session capability",
+        )
+    })
+}
+fn scope_error(failure: ScopeError) -> ApiFailure {
+    let status = match failure {
+        ScopeError::Unauthorized => StatusCode::UNAUTHORIZED,
+        ScopeError::UnknownVersion => StatusCode::NOT_FOUND,
+        ScopeError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        ScopeError::ImmutableVersion => StatusCode::CONFLICT,
+        ScopeError::Capacity => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    error(
+        status,
+        failure.code(),
+        "private catalog unavailable or capacity exceeded; no fallback version was selected",
     )
+}
+fn private_store(
+    state: &AppState,
+) -> Result<std::sync::MutexGuard<'_, SessionCatalogs>, ApiFailure> {
+    state.private.lock().map_err(|_| {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "catalog_unavailable",
+            "private catalog registry unavailable",
+        )
+    })
+}
+async fn local_session(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult {
+    let now = Instant::now();
+    let mut store = private_store(&state)?;
+    let (token, id) = if let Some(token) = bearer(&headers)? {
+        (
+            token.to_owned(),
+            store.scope_id(token, now).map_err(scope_error)?,
+        )
+    } else {
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes).map_err(|_| {
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "entropy_unavailable",
+                "cannot create private session",
+            )
+        })?;
+        let token = bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let id = QueryInstanceId::new().to_string();
+        store
+            .create(token.clone(), id.clone(), now)
+            .map_err(scope_error)?;
+        (token, id)
+    };
+    Ok(Json(
+        json!({"token":token,"scope_id":id,"retention_seconds":3600,"private_imports":true}),
+    ))
+}
+fn imported_summary(ready: &ValidatedImport) -> Value {
+    let snapshot = &ready.snapshot;
+    let quote = |value: &str| format!("\"{}\"", value.replace('"', "\"\""));
+    json!({"id":snapshot.version,"version":snapshot.version,"title":format!("Private: {}",ready.bundle.source.database),
+        "tables":snapshot.tables.iter().map(|table|&table.name).collect::<Vec<_>>(),
+        "example_sql":format!("SELECT * FROM {}.{} LIMIT 10",quote(&snapshot.schema),quote(&snapshot.tables[0].name)),
+        "statistics":"Imported estimated metadata; private, immutable, no recollection","private":true})
+}
+async fn list_datasets(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult {
+    let mut datasets=state.datasets.iter().map(|(id,dataset)|json!({"id":id,"title":dataset.title,"version":dataset.snapshot.version,
+        "tables":dataset.snapshot.tables.iter().map(|table| &table.name).collect::<Vec<_>>(),"example_sql":dataset.example_sql,
+        "statistics":"PostgreSQL basic estimates; frozen metadata, not source data time travel"})).collect::<Vec<_>>();
+    if let Some(token) = bearer(&headers)? {
+        datasets.extend(
+            private_store(&state)?
+                .list(token, Instant::now())
+                .map_err(scope_error)?
+                .iter()
+                .map(|ready| imported_summary(ready)),
+        );
+    }
+    Ok(Json(
+        json!({"datasets":datasets,"capabilities":{"target":"PostgreSQL17/pg_hint_plan1.7","hints":["Leading"],"planning_only":true,"max_relations":8,"private_imports":true}}),
+    ))
+}
+async fn import_catalog(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult {
+    let token = bearer(&headers)?
+        .ok_or_else(|| scope_error(ScopeError::Unauthorized))?
+        .to_owned();
+    private_store(&state)?
+        .scope_id(&token, Instant::now())
+        .map_err(scope_error)?;
+    let body = body.map_err(|error_body| {
+        error(
+            error_body.status(),
+            "import_body_limit",
+            "catalog JSON exceeds the bounded body limit",
+        )
+    })?;
+    let permit = state.slots.clone().try_acquire_owned().map_err(|_| {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "two isolated workers are active",
+        )
+    })?;
+    let version = format!("import-{}", QueryInstanceId::new());
+    let task = tokio::spawn(async move {
+        let _permit = permit;
+        let output = run_rpc(
+            "--import-worker",
+            Some(&version),
+            Some(body.to_vec()),
+            WORKER_DEADLINE,
+            IMPORT_OUTPUT_LIMIT,
+        )
+        .await;
+        if output.status != 200 {
+            return Err((
+                StatusCode::from_u16(output.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                Json(output.body),
+            ));
+        }
+        let ready: ValidatedImport = serde_json::from_value(output.body).map_err(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid_worker_result",
+                "import worker returned invalid metadata",
+            )
+        })?;
+        if ready.snapshot.version != version {
+            return Err(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid_worker_result",
+                "import version mismatch",
+            ));
+        }
+        let ready = private_store(&state)?
+            .publish(&token, ready, Instant::now())
+            .map_err(scope_error)?;
+        Ok(Json(
+            json!({"dataset":imported_summary(&ready),"warnings":ready.warnings,"retention_seconds":3600}),
+        ))
+    });
+    task.await.map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "supervisor_failed",
+            "import supervisor failed",
+        )
+    })?
 }
 async fn optimize(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     input: Result<Json<OptimizeRequest>, JsonRejection>,
 ) -> ApiResult {
     let Json(input) =
@@ -313,13 +517,27 @@ async fn optimize(
             "SQL exceeds 32 KiB",
         ));
     }
-    let dataset = state.datasets.get(&input.dataset_id).ok_or_else(|| {
-        error(
-            StatusCode::NOT_FOUND,
-            "unknown_dataset",
-            "select an available immutable dataset version",
+    let token = bearer(&headers)?;
+    let scope_id = if let Some(token) = token {
+        Some(
+            private_store(&state)?
+                .scope_id(token, Instant::now())
+                .map_err(scope_error)?,
         )
-    })?;
+    } else {
+        None
+    };
+    let snapshot = if let Some(dataset) = state.datasets.get(&input.dataset_id) {
+        dataset.snapshot.clone()
+    } else if let Some(token) = token {
+        private_store(&state)?
+            .get(token, &input.dataset_id, Instant::now())
+            .map_err(scope_error)?
+            .snapshot
+            .clone()
+    } else {
+        return Err(scope_error(ScopeError::UnknownVersion));
+    };
     let permit = state.slots.clone().try_acquire_owned().map_err(|_| {
         error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -334,10 +552,11 @@ async fn optimize(
         None
     };
     let work = WorkerInput {
-        snapshot: dataset.snapshot.clone(),
+        snapshot,
         sql: input.sql,
         request_id,
         history_path,
+        scope_id,
     };
     // The supervisor outlives a disconnected HTTP client and always reaches a bounded
     // terminal outcome. A synchronous optimizer cannot monopolize the HTTP runtime.
@@ -383,6 +602,35 @@ async fn optimize(
 }
 
 async fn run_child(input: Option<&WorkerInput>, deadline: Duration) -> WorkerOutput {
+    let bytes = match input.map(serde_json::to_vec).transpose() {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return WorkerOutput {
+                status: 503,
+                body: json!({"code":"worker_failed","message":"cannot encode bounded planning input"}),
+            };
+        }
+    };
+    run_rpc(
+        if input.is_some() {
+            "--worker"
+        } else {
+            "--spin-probe"
+        },
+        None,
+        bytes,
+        deadline,
+        OUTPUT_LIMIT,
+    )
+    .await
+}
+async fn run_rpc(
+    mode: &str,
+    version: Option<&str>,
+    input: Option<Vec<u8>>,
+    deadline: Duration,
+    output_limit: usize,
+) -> WorkerOutput {
     let code = |code, message| WorkerOutput {
         status: 503,
         body: json!({"code":code,"message":message}),
@@ -392,12 +640,11 @@ async fn run_child(input: Option<&WorkerInput>, deadline: Duration) -> WorkerOut
         Err(_) => return code("worker_failed", "cannot locate planning worker"),
     };
     let mut command = Command::new(executable);
+    command.arg(mode);
+    if let Some(version) = version {
+        command.arg("--import-version").arg(version);
+    }
     command
-        .arg(if input.is_some() {
-            "--worker"
-        } else {
-            "--spin-probe"
-        })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -407,8 +654,7 @@ async fn run_child(input: Option<&WorkerInput>, deadline: Duration) -> WorkerOut
         Err(_) => return code("worker_failed", "cannot start planning worker"),
     };
     let communication = async {
-        if let Some(input) = input {
-            let bytes = serde_json::to_vec(input).map_err(|_| "worker_failed")?;
+        if let Some(bytes) = input {
             if bytes.len() > WORKER_INPUT_LIMIT {
                 return Err("worker_input_limit");
             }
@@ -427,11 +673,11 @@ async fn run_child(input: Option<&WorkerInput>, deadline: Duration) -> WorkerOut
             .stdout
             .take()
             .unwrap()
-            .take((OUTPUT_LIMIT + 1) as u64)
+            .take((output_limit + 1) as u64)
             .read_to_end(&mut bytes)
             .await
             .map_err(|_| "worker_failed")?;
-        if bytes.len() > OUTPUT_LIMIT {
+        if bytes.len() > output_limit {
             return Err("worker_output_limit");
         }
         let status = child.wait().await.map_err(|_| "worker_failed")?;
@@ -464,6 +710,40 @@ async fn run_child(input: Option<&WorkerInput>, deadline: Duration) -> WorkerOut
     }
 }
 
+async fn import_worker(version: String) -> Result<(), Box<dyn std::error::Error>> {
+    let mut bytes = vec![];
+    tokio::io::stdin()
+        .take((IMPORT_BODY_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    let output = if bytes.len() > IMPORT_BODY_LIMIT {
+        WorkerOutput {
+            status: 413,
+            body: json!({"code":"import_body_limit","message":"metadata exceeds 4 MiB"}),
+        }
+    } else {
+        match serde_json::from_slice::<PgExportBundle>(&bytes) {
+            Err(_) => WorkerOutput {
+                status: 422,
+                body: json!({"code":"invalid_catalog","message":"invalid format1 metadata schema; unknown fields/credentials are not accepted"}),
+            },
+            Ok(bundle) => match validate_bundle(bundle, version) {
+                Ok(ready) => WorkerOutput {
+                    status: 200,
+                    body: serde_json::to_value(ready)?,
+                },
+                Err(error) => WorkerOutput {
+                    status: 422,
+                    body: json!({"code":error.code,"message":error.message}),
+                },
+            },
+        }
+    };
+    tokio::io::stdout()
+        .write_all(&serde_json::to_vec(&output)?)
+        .await?;
+    Ok(())
+}
 async fn worker() -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = vec![];
     tokio::io::stdin()
@@ -489,7 +769,7 @@ async fn worker() -> Result<(), Box<dyn std::error::Error>> {
                 .set_usize("datafusion.sql_parser.recursion_limit", 48),
         )
         .state();
-        let scope = json!({"catalog":input.snapshot.catalog,"schema":input.snapshot.schema,"import_version":input.snapshot.version});
+        let scope = json!({"catalog":input.snapshot.catalog,"schema":input.snapshot.schema,"import_version":input.snapshot.version,"session_scope":input.scope_id});
         let template = normalize_sql(&state, &input.sql, scope.clone())
             .ok()
             .flatten()

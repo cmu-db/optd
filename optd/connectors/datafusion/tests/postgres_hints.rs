@@ -1,5 +1,10 @@
 //! Local PostgreSQL + pg_hint_plan only; see scripts/postgres-advisor/local.sh.
-use std::{collections::BTreeMap, process::Command, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    process::{Command, Stdio},
+    sync::Arc,
+};
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use optd_core::{ColumnStatistics, TableStatistics};
@@ -77,6 +82,49 @@ impl OwnedPostgres {
     fn json(&self, schema: &str, sql: &str) -> (Value, String) {
         let (stdout, stderr) = self.sql(schema, sql);
         (serde_json::from_str(&stdout).unwrap(), stderr)
+    }
+    fn export(&self, schema: &str) -> optd_datafusion::postgres_import::PgExportBundle {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
+        assert!(matches!(schema, "public" | "job"));
+        let mut child = Command::new("docker")
+            .args([
+                "exec",
+                "-i",
+                &self.container,
+                "psql",
+                "-X",
+                "-q",
+                "-A",
+                "-t",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-v",
+                &format!("export_schema={schema}"),
+                "-U",
+                "optd",
+                "-d",
+                "advisor",
+                "-f",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(include_str!("../../../../scripts/postgres-advisor/export.sql").as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
     }
 }
 
@@ -245,6 +293,75 @@ fn persist(name: &str, value: &Value) {
         .unwrap();
     file.write_all(serde_json::to_string_pretty(value).unwrap().as_bytes())
         .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "local owned PostgreSQL17/pg_hint_plan1.7 fixture; never GitHub Actions"]
+async fn postgres_exporter_imports_real_metadata_and_preserves_unsupported_indexes() {
+    let pg = OwnedPostgres::connect();
+    // These writes affect only the nonce-owned disposable test fixture, never a
+    // submitted query or user database. The exporter itself stays READ ONLY.
+    pg.sql("public","CREATE TABLE advisor_probe_parent(id bigint PRIMARY KEY); CREATE TABLE advisor_probe_child(id bigint PRIMARY KEY, parent_id bigint REFERENCES advisor_probe_parent(id)); CREATE INDEX advisor_probe_partial ON orders(o_custkey) WHERE o_orderkey<100; CREATE INDEX advisor_probe_expression ON orders((o_orderkey+1));");
+    for schema in ["public", "job"] {
+        let bundle = pg.export(schema);
+        let raw = serde_json::to_value(&bundle).unwrap();
+        let imported = optd_datafusion::postgres_import::validate_bundle(
+            bundle,
+            format!("owned-pg17-{schema}"),
+        )
+        .unwrap();
+        assert!(!imported.snapshot.tables.is_empty());
+        if schema == "public" {
+            let orders = imported
+                .snapshot
+                .tables
+                .iter()
+                .find(|table| table.name == "orders")
+                .unwrap();
+            let stats = orders.statistics.as_ref().unwrap();
+            assert!(!stats.constraints.unique_keys.is_empty());
+            let date = &stats.column_statistics["o_orderdate"];
+            assert!(date.distribution.as_ref().unwrap().histogram.is_some());
+            assert!(date.lower_bound.is_none() && date.upper_bound.is_none());
+            let child = imported
+                .snapshot
+                .tables
+                .iter()
+                .find(|table| table.name == "advisor_probe_child")
+                .unwrap();
+            assert_eq!(
+                child
+                    .statistics
+                    .as_ref()
+                    .unwrap()
+                    .constraints
+                    .foreign_keys
+                    .len(),
+                1
+            );
+            let indexes = &imported
+                .bundle
+                .relations
+                .iter()
+                .find(|table| table.name == "orders")
+                .unwrap()
+                .indexes;
+            assert!(indexes.iter().any(|index|index.name=="advisor_probe_partial" && index.predicate.is_some()));
+            assert!(indexes.iter().any(
+                |index| index.name == "advisor_probe_expression" && index.expressions.is_some()
+            ));
+            let sql = fixture_query(include_str!("slt/tpch/explain_flat/q3.slt"));
+            assert!(
+                plan_sql(&imported.snapshot, &sql)
+                    .await
+                    .unwrap()
+                    .response
+                    .hinted_sql
+                    .ends_with(&sql)
+            );
+        }
+        persist(&format!("{schema}-rich-export.json"), &raw);
+    }
 }
 
 #[tokio::test]

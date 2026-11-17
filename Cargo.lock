@@ -3525,6 +3525,7 @@ dependencies = [
  "datafusion-sqllogictest",
  "duckdb",
  "futures",
+ "getrandom 0.3.4",
  "optd-catalog",
  "optd-core",
  "rustyline",

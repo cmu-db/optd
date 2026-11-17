@@ -48,6 +48,19 @@ impl Server {
         host: Option<&str>,
         origin: Option<&str>,
     ) -> (u16, Value) {
+        self.with_headers(method, path, body, (host, origin, None))
+    }
+    fn auth(&self, method: &str, path: &str, body: Option<Value>, token: &str) -> (u16, Value) {
+        self.with_headers(method, path, body, (None, None, Some(token)))
+    }
+    fn with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        context: (Option<&str>, Option<&str>, Option<&str>),
+    ) -> (u16, Value) {
+        let (host, origin, token) = context;
         let mut stream = TcpStream::connect(&self.address).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(15)))
@@ -56,7 +69,10 @@ impl Server {
         let origin = origin
             .map(|origin| format!("Origin: {origin}\r\n"))
             .unwrap_or_default();
-        write!(stream, "{method} {path} HTTP/1.1\r\nHost: {}\r\n{origin}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", host.unwrap_or(&self.address), body.len()).unwrap();
+        let authorization = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        write!(stream, "{method} {path} HTTP/1.1\r\nHost: {}\r\n{origin}{authorization}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", host.unwrap_or(&self.address), body.len()).unwrap();
         let mut bytes = String::new();
         stream.read_to_string(&mut bytes).unwrap();
         let (headers, body) = bytes.split_once("\r\n\r\n").unwrap();
@@ -244,6 +260,102 @@ fn unavailable_history_does_not_replace_the_planning_outcome() {
     assert_eq!(output["body"]["history"]["issue"], "connection_unavailable");
     assert_eq!(output["body"]["history"]["begin_acknowledged"], false);
     assert!(!temporary.path().join("deliberately-missing.db").exists());
+}
+
+#[test]
+fn imported_versions_are_atomic_private_immutable_and_distribution_aware() {
+    let server = Server::start();
+    let a = server.request("GET", "/api/session", None, None, None).1["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let b = server.request("GET", "/api/session", None, None, None).1["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(a, b);
+    let mut package: Value =
+        serde_json::from_str(include_str!("fixtures/synthetic-pg-export.json")).unwrap();
+    assert_eq!(
+        server
+            .request(
+                "POST",
+                "/api/catalogs/import",
+                Some(package.clone()),
+                None,
+                None
+            )
+            .0,
+        401
+    );
+    let (status, imported) = server.auth("POST", "/api/catalogs/import", Some(package.clone()), &a);
+    assert_eq!(status, 200, "{imported}");
+    let first = imported["dataset"]["id"].as_str().unwrap();
+    assert_eq!(
+        server.auth("GET", "/api/datasets", None, &a).1["datasets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        server.auth("GET", "/api/datasets", None, &b).1["datasets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        server.request("GET", "/api/datasets", None, None, None).1["datasets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let query = |id: &str| json!({"dataset_id":id,"sql":"SELECT x FROM t WHERE x=7"});
+    assert_eq!(
+        server
+            .auth("POST", "/api/optimize", Some(query(first)), &b)
+            .0,
+        404
+    );
+    let (status, planned) = server.auth("POST", "/api/optimize", Some(query(first)), &a);
+    assert_eq!(status, 200, "{planned}");
+    assert_eq!(planned["passes"][0]["root"]["estimated_rows"], "500");
+    assert_eq!(planned["catalog_version"], first);
+    assert!(!planned.to_string().contains(&a));
+    let mut malformed = package.clone();
+    malformed["relations"][0]["columns"][0]["null_frac"] = json!(1.1);
+    assert_eq!(
+        server
+            .auth("POST", "/api/catalogs/import", Some(malformed), &a)
+            .0,
+        422
+    );
+    assert_eq!(
+        server.auth("GET", "/api/datasets", None, &a).1["datasets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    package["relations"][0]["rows"] = json!(2000);
+    let (status, second) = server.auth("POST", "/api/catalogs/import", Some(package), &a);
+    assert_eq!(status, 200, "{second}");
+    let second = second["dataset"]["id"].as_str().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        server
+            .auth("POST", "/api/optimize", Some(query(second)), &a)
+            .1["passes"][0]["root"]["estimated_rows"],
+        "1000"
+    );
+    assert_eq!(
+        server
+            .auth("POST", "/api/optimize", Some(query(first)), &a)
+            .1["passes"][0]["root"]["estimated_rows"],
+        "500"
+    );
 }
 
 #[test]

@@ -5,6 +5,8 @@ pub mod from_df_logical;
 pub mod observed_execution;
 pub mod persistent_catalog;
 pub mod postgres_advisor;
+pub mod postgres_import;
+pub mod private_catalogs;
 pub mod profiling;
 pub mod query_history;
 pub mod runner;

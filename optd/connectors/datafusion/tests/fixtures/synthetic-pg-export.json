@@ -1,0 +1,11 @@
+{
+  "format_version": 1,
+  "source": {"postgres_version":170009,"database":"synthetic_test_fixture","schema":"public","collected_at":"2026-01-01T00:00:00Z","encoding":"UTF8","collate":"C","ctype":"C","collection":"postgres_catalog_and_pg_stats","sample_rows":null,"sensitive_values":true},
+  "settings": {"seq_page_cost":1.0,"random_page_cost":4.0,"cpu_tuple_cost":0.01,"cpu_index_tuple_cost":0.005,"cpu_operator_cost":0.0025,"effective_cache_bytes":1073741824,"work_mem_bytes":4194304,"join_collapse_limit":8,"from_collapse_limit":8,"geqo_threshold":12,"max_parallel_workers_per_gather":2},
+  "relations": [{
+    "name":"t","schema":"public","kind":"r","is_partition":false,"rows":1000.0,"pages":20,"all_visible_pages":10,"size_bytes":163840,
+    "columns":[{"name":"x","attnum":1,"type_oid":20,"type_namespace":"pg_catalog","type_name":"int8","typmod":-1,"formatted_type":"bigint","not_null":false,"collation":null,"collation_namespace":null,"collation_deterministic":null,"null_frac":0.1,"n_distinct":-0.5,"avg_width":8,"correlation":0.4,"mcv_values":["7","9"],"mcv_frequencies":[0.5,0.1],"histogram_bounds":["0","4","10"]}],
+    "constraints":[],
+    "indexes":[{"name":"partial_x","method":"btree","kind":"i","valid":true,"ready":true,"live":true,"unique":false,"nulls_not_distinct":false,"pages":2,"rows":100.0,"predicate":"x > 1","expressions":null,"definition":"CREATE INDEX partial_x ON t(x) WHERE x > 1","keys":[{"column":"x","expression":null,"descending":false,"nulls_first":false,"opclass":"int8_ops","opclass_namespace":"pg_catalog","opclass_default":true,"collation":null,"collation_namespace":null,"collation_deterministic":null}],"includes":[]}]
+  }]
+}
