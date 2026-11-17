@@ -73,6 +73,22 @@ Sketches are propagated only while their population remains unchanged:
 - filtering, limiting, joins, cross products, aggregation, and opaque computations invalidate them;
 - a future statistics-transform interface may produce a sound replacement sketch.
 
+## Catalog distributions
+
+`ColumnStatistics::distribution` is separate from HLL/SpaceSaving sketches. Base
+column profiles retain its MCV list and residual histogram through population-
+preserving aliases/projections/sorts; filters, limits, joins, aggregation and opaque
+computations invalidate it, just as they invalidate base-population sketches.
+
+Equality estimates use retained MCV frequencies and an NDV-based untracked tail.
+Ordered numeric/date ranges combine MCV point mass with histogram mass that excludes
+MCVs and nulls. Omitted representation mass remains unknown rather than being silently
+added to histogram coverage. Frequencies are full-table row-unit estimates, not
+actual measurements. Histogram endpoints never populate semantic min/max facts.
+Unsupported comparisons or inconsistent population totals fall back to existing
+estimation policy, not to a fabricated zero. These consumers do not imply that
+legacy DataFusion runtime collection supplies PostgreSQL distributions automatically.
+
 ## Join and outer-join facts
 
 Inner joins combine input facts and add equality facts from the join condition. Semi, anti, and mark
@@ -131,7 +147,7 @@ correlated filters.
 Planned extensions should preserve these boundaries:
 
 - persist base sketches through the catalog statistics contract;
-- add histogram and sampling consumers to cardinality estimation;
+- extend histogram/sampling consumers to additional types and join estimation;
 - add multi-column sketches with explicit population and encoding compatibility;
 - recognize derived expressions through an estimator/planner transformation interface rather than
   adding variants to `ValueId`;
