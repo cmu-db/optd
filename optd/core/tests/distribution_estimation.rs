@@ -10,6 +10,9 @@ use optd_core::{
 use std::{collections::BTreeMap, sync::Arc};
 
 fn estimate(op: BinaryOp, literal: i64) -> f64 {
+    estimate_bounded(op, literal, None)
+}
+fn estimate_bounded(op: BinaryOp, literal: i64, upper: Option<i64>) -> f64 {
     let catalog = Arc::new(MemoryCatalog::new("memory", "public"));
     catalog
         .create_table(
@@ -93,7 +96,21 @@ fn estimate(op: BinaryOp, literal: i64) -> f64 {
     .add(&mut query);
     let left = ExprData::ColumnRef(column).add(&mut query);
     let right = ExprData::Literal(ScalarValue::Int64(literal)).add(&mut query);
-    let predicate = ExprData::Binary { op, left, right }.add(&mut query);
+    let mut predicate = ExprData::Binary { op, left, right }.add(&mut query);
+    if let Some(upper) = upper {
+        let right = ExprData::Literal(ScalarValue::Int64(upper)).add(&mut query);
+        let high = ExprData::Binary {
+            op: BinaryOp::LtEq,
+            left,
+            right,
+        }
+        .add(&mut query);
+        predicate = ExprData::Nary {
+            op: optd_core::NaryOp::And,
+            exprs: vec![predicate, high],
+        }
+        .add(&mut query);
+    }
     let selection = OperatorData::Selection(Selection {
         input: scan,
         predicate,
@@ -105,6 +122,11 @@ fn estimate(op: BinaryOp, literal: i64) -> f64 {
         .unwrap()
         .rows
         .value
+}
+
+#[test]
+fn bounded_conjunction_uses_one_base_histogram_before_population_invalidation() {
+    assert!((estimate_bounded(BinaryOp::GtEq, 0, Some(3)) - 160.0).abs() < 0.01);
 }
 
 #[test]

@@ -2006,9 +2006,30 @@ fn apply_selection_profile(
     ctx: &QueryContext,
     config: &CardinalityEstimationConfig,
 ) -> CardinalityProfile {
+    let conjuncts = conjuncts(predicate, ctx);
+    if let Some((column, selectivity)) =
+        distribution::bounded_conjunction(&profile, &conjuncts, ctx, config)
+    {
+        let before = facts.constraints.clone();
+        for conjunct in &conjuncts {
+            facts.apply_predicate(*conjunct, ctx);
+        }
+        let selectivity = if facts.constraints == before {
+            1.0
+        } else if facts.constraints.contradictory {
+            0.0
+        } else {
+            selectivity
+        };
+        let mut output = scale_profile(profile, selectivity, Some((column, BinaryOp::LtEq)));
+        for conjunct in conjuncts {
+            tighten_filter_columns(&mut output, conjunct, ctx);
+        }
+        return output;
+    }
     // Charge only information newly introduced by each conjunct. This handles both predicates
     // repeated across stacked selections and redundant equalities inside one conjunction.
-    for conjunct in conjuncts(predicate, ctx) {
+    for conjunct in conjuncts {
         let before = facts.constraints.clone();
         facts.apply_predicate(conjunct, ctx);
         let selectivity = if facts.constraints == before {

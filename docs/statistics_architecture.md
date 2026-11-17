@@ -80,6 +80,11 @@ column profiles retain its MCV list and residual histogram through population-
 preserving aliases/projections/sorts; filters, limits, joins, aggregation and opaque
 computations invalidate it, just as they invalidate base-population sketches.
 
+Same-column range conjunctions intersect a single base histogram before the
+filter invalidates output distributions; they do not reuse base populations after
+filtering. Int32 catalog values accept losslessly compared Int64 SQL literals;
+floating-point/decimal conversions and histogram type validation remain strict.
+
 Equality estimates use retained MCV frequencies and an NDV-based untracked tail.
 Ordered numeric/date ranges combine MCV point mass with histogram mass that excludes
 MCVs and nulls. Omitted representation mass remains unknown rather than being silently
