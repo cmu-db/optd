@@ -9,6 +9,11 @@ repo_root="$(cd "${script_dir}/../../../.." && pwd)"
 data_dir="${1:-${repo_root}/optd/connectors/datafusion/data/job}"
 schema="${repo_root}/scripts/job_schema_duckdb.sql"
 indexes="${script_dir}/job_postgres_indexes.sql"
+index_mode="${OPTD_JOB_INDEX_MODE:-benchmark}"
+case "$index_mode" in
+    benchmark|pk-only) ;;
+    *) echo 'OPTD_JOB_INDEX_MODE must be benchmark or pk-only' >&2; exit 1 ;;
+esac
 tables=(
     aka_name aka_title cast_info char_name comp_cast_type company_name company_type
     complete_cast info_type keyword kind_type link_type movie_companies movie_info
@@ -51,9 +56,13 @@ for table in "${tables[@]}"; do
             -c "\\copy ${table} FROM STDIN WITH (FORMAT csv)"
 done
 
-echo "creating JOB benchmark indexes"
-docker exec -i "${container}" \
-    psql -X -v ON_ERROR_STOP=1 -U "${user}" -d "${database}" <"${indexes}"
+if [[ "$index_mode" == benchmark ]]; then
+    echo "creating JOB benchmark indexes"
+    docker exec -i "${container}" \
+        psql -X -v ON_ERROR_STOP=1 -U "${user}" -d "${database}" <"${indexes}"
+else
+    echo "retaining only indexes created by the JOB primary keys"
+fi
 
 echo "analyzing JOB tables"
 for table in "${tables[@]}"; do

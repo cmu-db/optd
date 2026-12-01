@@ -229,7 +229,7 @@ fn unavailable_history_does_not_replace_the_planning_outcome() {
     let temporary = tempfile::tempdir().unwrap();
     let snapshot: Value =
         serde_json::from_str(include_str!("../fixtures/postgres/tpch-sf0.1-basic.json")).unwrap();
-    let input = json!({"snapshot":snapshot, "sql":"SELECT c_custkey FROM customer", 
+    let input = json!({"snapshot":snapshot, "sql":"SELECT c_custkey FROM customer",
         "request_id":optd_catalog::query_history::QueryInstanceId::new(),
         "history_path":temporary.path().join("deliberately-missing.db")});
     let mut worker = Command::new(env!("CARGO_BIN_EXE_optd-advisor"))
