@@ -42,10 +42,11 @@ remaining heap work, and actual visibility can change after export.
 
 ## Search and properties
 
-At most eight original scan occurrences are considered. For each relation subset,
-search retains nondominated startup/total/I/O/CPU alternatives keyed by required
-outer bindings, delivered ordering (direction and NULL placement), and probe columns.
-It does not retain only one cheapest logical join order. Constant-bound index prefixes
+At most 32 original scan occurrences are considered. Search follows the optimized
+logical join tree in postorder, preserving outer/inner orientation rather than
+enumerating alternate join orders. Each subtree retains nondominated startup/total/
+I/O/CPU alternatives keyed by required outer bindings, delivered ordering (direction
+and NULL placement), and probe columns. Constant-bound index prefixes
 can be removed from delivered ordering; forward/backward scans are alternatives.
 
 Parameterized base index paths cannot stand alone. A nested-loop outer must supply
@@ -56,8 +57,10 @@ startup/total comparison; no early-termination or ordering advantage is assumed
 through blocking aggregates/distinct or unmodeled computed ordering.
 
 The search has a two-million candidate-comparison ceiling. The native service's shared
-two-child admission bound and enforced eight-second process deadline also apply;
-exceeding a bound is explicit, not an unchecked greedy fallback.
+two-child admission bound and enforced 60-second planning process deadline also apply;
+a physical search error preserves the independently generated join-order hint and
+reports why no physical methods were selected. A whole-worker timeout is still
+reported as a request failure.
 
 ## Cost approximation
 

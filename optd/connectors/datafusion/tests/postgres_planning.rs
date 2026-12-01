@@ -50,7 +50,7 @@ async fn plans_metadata_only_and_preserves_original_sql() {
     assert!(!output.response.hinted_sql.contains("SeqScan("));
     assert!(!output.response.hinted_sql.contains("HashJoin("));
     let mut names = vec![];
-    aliases(&output.response.join_tree, &mut names);
+    aliases(output.response.join_tree.as_ref().unwrap(), &mut names);
     names.sort();
     assert_eq!(names, vec!["x", "y", "z"]);
     assert!(output.response.passes.len() > 1);
@@ -65,10 +65,10 @@ async fn self_join_occurrences_keep_distinct_original_aliases() {
         .await
         .unwrap();
     let mut names = vec![];
-    aliases(&output.response.join_tree, &mut names);
+    aliases(output.response.join_tree.as_ref().unwrap(), &mut names);
     names.sort();
     assert_eq!(names, vec!["c", "p"]);
-    let ids = match &output.response.join_tree {
+    let ids = match output.response.join_tree.as_ref().unwrap() {
         JoinTree::Join { outer, inner } => match (outer.as_ref(), inner.as_ref()) {
             (JoinTree::Scan { binding: a }, JoinTree::Scan { binding: b }) => {
                 (a.occurrence, b.occurrence)
@@ -87,7 +87,9 @@ async fn quotes_case_sensitive_aliases_without_injecting_comments() {
     assert!(output.response.hints[0].contains("\"Right\""));
     let error = plan_sql(&snapshot(), "SELECT * FROM a \"bad*/alias\" JOIN b ON true")
         .await
-        .err()
+        .unwrap()
+        .response
+        .hint_error
         .unwrap();
     assert_eq!(error.code, "unsafe_alias");
 }
@@ -109,10 +111,7 @@ async fn rejects_unsafe_or_unmappable_statements_before_execution() {
         "SELECT * FROM a; DELETE FROM a",
         "SELECT * FROM read_parquet('/private/data')",
         "SELECT pg_read_file('/private/data') FROM a",
-        "SELECT * FROM a LEFT JOIN b ON a.id=b.id",
-        "SELECT * FROM (SELECT * FROM a) x",
         "WITH x AS (DELETE FROM a RETURNING *) SELECT * FROM x",
-        "SELECT * FROM a WHERE EXISTS (SELECT * FROM b)",
         "SELECT * FROM a UNION ALL SELECT * FROM b",
         "/*+ SeqScan(a) */ SELECT * FROM a",
         "SELECT * FROM a JOIN a ON true",
@@ -128,6 +127,27 @@ async fn rejects_unsafe_or_unmappable_statements_before_execution() {
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn complex_queries_keep_optimized_plans_without_unsafe_hints() {
+    for sql in [
+        "SELECT a.id FROM a LEFT JOIN b ON a.id=b.id",
+        "SELECT id FROM (SELECT id FROM a) x",
+        "WITH x AS (SELECT id FROM a) SELECT id FROM x",
+        "SELECT id FROM a WHERE EXISTS (SELECT id FROM b WHERE b.id=a.id)",
+        "SELECT id FROM a WHERE id IN (SELECT id FROM b)",
+        "SELECT id FROM a WHERE value > (SELECT avg(value) FROM b)",
+    ] {
+        let output = plan_sql(&snapshot(), sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert!(output.plan.query.root().is_some());
+        assert!(output.response.passes.len() > 1);
+        assert!(output.response.hint_error.is_some(), "{sql}");
+        assert!(output.response.hinted_sql.is_empty());
+        assert!(output.response.hints.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -157,7 +177,7 @@ async fn validates_metadata_and_complexity_without_fake_zero_rows() {
             .await
             .is_err()
     );
-    let from = (0..9)
+    let from = (0..33)
         .map(|index| format!("a x{index}"))
         .collect::<Vec<_>>()
         .join(", ");
@@ -277,7 +297,7 @@ async fn repository_benchmarks_plan_using_real_parquet_metadata() {
         let output = plan_sql(&metadata, &sql).await.unwrap();
         assert!(output.response.hinted_sql.ends_with(&sql));
         let mut scans = vec![];
-        aliases(&output.response.join_tree, &mut scans);
+        aliases(output.response.join_tree.as_ref().unwrap(), &mut scans);
         assert_eq!(scans.len(), names.len());
         assert_eq!(output.response.hints.len(), 1);
     }

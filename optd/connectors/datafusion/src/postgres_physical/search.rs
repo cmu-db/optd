@@ -37,8 +37,8 @@ pub enum PhysicalTree {
 }
 #[derive(Debug, Clone)]
 pub struct Candidate {
-    pub relations: u16,
-    pub required_outer: u16,
+    pub relations: u64,
+    pub required_outer: u64,
     pub ordering: Vec<OrderKey>,
     pub cost: PathCost,
     pub rows: f64,
@@ -48,7 +48,7 @@ pub struct Candidate {
     // outer column; different probe vectors must not be pruned as equivalent.
     pub probe_keys: Vec<(usize, String)>,
 }
-type PropertyKey = (u16, Vec<OrderKey>, Vec<(usize, String)>);
+type PropertyKey = (u64, Vec<OrderKey>, Vec<(usize, String)>);
 type Frontier = BTreeMap<PropertyKey, Vec<Candidate>>;
 fn retain(frontier: &mut Frontier, candidate: Candidate) {
     let key = (
@@ -72,124 +72,141 @@ fn retain(frontier: &mut Frontier, candidate: Candidate) {
 pub fn search(
     leaves: Vec<Vec<Candidate>>,
     settings: &PgSettings,
-    required_order: &[OrderKey],
-    limit: Option<f64>,
-    subset_rows: impl Fn(u16) -> f64,
-    equi_keys: impl Fn(u16, u16) -> usize,
+    (required_order, limit): (&[OrderKey], Option<f64>),
+    subset_rows: impl Fn(u64) -> f64,
+    equi_keys: impl Fn(u64, u64) -> usize,
+    fixed_splits: Option<&[(u64, u64)]>,
     distinct_probes: impl Fn(&Candidate, &Candidate) -> f64,
 ) -> Result<(Candidate, usize), String> {
     let n = leaves.len();
-    if !(1..=8).contains(&n) {
-        return Err("physical planning supports one to eight bindings".into());
+    let max = if fixed_splits.is_some() {
+        crate::postgres_advisor::MAX_RELATIONS
+    } else {
+        8
+    };
+    if !(1..=max).contains(&n) {
+        return Err(format!("physical planning supports one to {max} bindings"));
     }
-    let mut table: Vec<Frontier> = (0..(1usize << n)).map(|_| BTreeMap::new()).collect();
+    let full = (1u64 << n) - 1;
+    let mut table = BTreeMap::<u64, Frontier>::new();
     for (binding, paths) in leaves.into_iter().enumerate() {
         for path in paths {
             if path.relations != 1 << binding
                 || path.required_outer & path.relations != 0
-                || path.required_outer & !((1u16 << n) - 1) != 0
+                || path.required_outer & !full != 0
             {
                 return Err("inconsistent physical source/required-outer bindings".into());
             }
-            retain(&mut table[1 << binding], path);
+            retain(table.entry(1 << binding).or_default(), path);
         }
     }
     let mut evaluated = 0;
-    for size in 2..=n {
-        for mask in 1..(1u16 << n) {
-            if mask.count_ones() as usize != size {
-                continue;
-            }
-            let mut result = Frontier::new();
-            let mut left = (mask - 1) & mask;
-            while left > 0 {
-                let right = mask ^ left;
-                if right == 0 {
-                    left = (left - 1) & mask;
-                    continue;
+    let splits = match fixed_splits {
+        Some(splits) => splits.to_vec(),
+        None => {
+            let mut splits = vec![];
+            for size in 2..=n {
+                for mask in 1..=full {
+                    if mask.count_ones() as usize != size {
+                        continue;
+                    }
+                    let mut left = (mask - 1) & mask;
+                    while left > 0 {
+                        splits.push((left, mask ^ left));
+                        left = (left - 1) & mask;
+                    }
                 }
-                for outer in table[left as usize]
+            }
+            splits
+        }
+    };
+    for (left, right) in splits {
+        let mask = left | right;
+        if left & right != 0 || mask & !full != 0 {
+            return Err("invalid physical join split".into());
+        }
+        let mut result = table.remove(&mask).unwrap_or_default();
+        if let (Some(outer_paths), Some(inner_paths)) = (table.get(&left), table.get(&right)) {
+            for outer in outer_paths
+                .values()
+                .flatten()
+                .filter(|path| path.required_outer == 0)
+            {
+                for inner in inner_paths
                     .values()
                     .flatten()
-                    .filter(|path| path.required_outer == 0)
+                    .filter(|path| path.required_outer & !left == 0)
                 {
-                    for inner in table[right as usize]
-                        .values()
-                        .flatten()
-                        .filter(|path| path.required_outer & !left == 0)
-                    {
-                        evaluated += 1;
-                        if evaluated > 2_000_000 {
-                            return Err("physical candidate evaluation budget exceeded".into());
-                        }
-                        let rows = subset_rows(mask);
-                        let width = outer.width + inner.width;
-                        let parameterized = inner.required_outer != 0;
-                        let keys = equi_keys(left, right);
-                        let work = JoinWork {
-                            outer_rows: outer.rows,
-                            inner_rows: inner.rows,
-                            outer_width: outer.width,
-                            inner_width: inner.width,
-                            output_rows: rows,
-                            keys,
-                        };
-                        let cost = nested_loop(
-                            outer.cost,
-                            inner.cost,
-                            work,
-                            parameterized,
-                            distinct_probes(outer, inner),
-                            settings,
-                        );
+                    evaluated += 1;
+                    if evaluated > 2_000_000 {
+                        return Err("physical candidate evaluation budget exceeded".into());
+                    }
+                    let rows = subset_rows(mask);
+                    let width = outer.width + inner.width;
+                    let parameterized = inner.required_outer != 0;
+                    let keys = equi_keys(left, right);
+                    let work = JoinWork {
+                        outer_rows: outer.rows,
+                        inner_rows: inner.rows,
+                        outer_width: outer.width,
+                        inner_width: inner.width,
+                        output_rows: rows,
+                        keys,
+                    };
+                    let cost = nested_loop(
+                        outer.cost,
+                        inner.cost,
+                        work,
+                        parameterized,
+                        distinct_probes(outer, inner),
+                        settings,
+                    );
+                    retain(
+                        &mut result,
+                        Candidate {
+                            relations: mask,
+                            required_outer: 0,
+                            ordering: outer.ordering.clone(),
+                            cost,
+                            rows,
+                            width,
+                            tree: PhysicalTree::NestedLoop {
+                                outer: Box::new(outer.tree.clone()),
+                                inner: Box::new(inner.tree.clone()),
+                            },
+                            probe_keys: vec![],
+                        },
+                    );
+                    if !parameterized && keys > 0 {
+                        let cost = hash(outer.cost, inner.cost, work, settings);
                         retain(
                             &mut result,
                             Candidate {
                                 relations: mask,
                                 required_outer: 0,
-                                ordering: outer.ordering.clone(),
+                                ordering: vec![],
                                 cost,
                                 rows,
                                 width,
-                                tree: PhysicalTree::NestedLoop {
+                                tree: PhysicalTree::Hash {
                                     outer: Box::new(outer.tree.clone()),
                                     inner: Box::new(inner.tree.clone()),
                                 },
                                 probe_keys: vec![],
                             },
                         );
-                        if !parameterized && keys > 0 {
-                            let cost = hash(outer.cost, inner.cost, work, settings);
-                            retain(
-                                &mut result,
-                                Candidate {
-                                    relations: mask,
-                                    required_outer: 0,
-                                    ordering: vec![],
-                                    cost,
-                                    rows,
-                                    width,
-                                    tree: PhysicalTree::Hash {
-                                        outer: Box::new(outer.tree.clone()),
-                                        inner: Box::new(inner.tree.clone()),
-                                    },
-                                    probe_keys: vec![],
-                                },
-                            );
-                        }
                     }
                 }
-                left = (left - 1) & mask;
             }
-            table[mask as usize] = result;
         }
+        table.insert(mask, result);
     }
     let mut best: Option<Candidate> = None;
     for mut candidate in table
-        .last_mut()
-        .unwrap()
-        .values_mut()
-        .flat_map(|paths| paths.drain(..))
+        .remove(&full)
+        .unwrap_or_default()
+        .into_values()
+        .flatten()
         .filter(|path| path.required_outer == 0)
     {
         if !candidate.ordering.starts_with(required_order) {

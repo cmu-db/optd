@@ -4,12 +4,21 @@ use crate::postgres_advisor::{JoinTree, ScanBinding};
 use optd_core::{OptimizerVisualizerNode, OptimizerVisualizerValue};
 use std::collections::BTreeMap;
 
-pub fn bindings(tree: &JoinTree, output: &mut Vec<ScanBinding>) {
+pub fn bindings_and_splits(
+    tree: &JoinTree,
+    output: &mut Vec<ScanBinding>,
+    splits: &mut Vec<(u64, u64)>,
+) -> u64 {
     match tree {
-        JoinTree::Scan { binding } => output.push(binding.clone()),
+        JoinTree::Scan { binding } => {
+            output.push(binding.clone());
+            1 << binding.occurrence
+        }
         JoinTree::Join { outer, inner } => {
-            bindings(outer, output);
-            bindings(inner, output);
+            let left = bindings_and_splits(outer, output, splits);
+            let right = bindings_and_splits(inner, output, splits);
+            splits.push((left, right));
+            left | right
         }
     }
 }

@@ -15,6 +15,9 @@ use crate::{
 pub use cost::PathCost;
 use optd_core::{OptimizerVisualizerPass, OptimizerVisualizerValue};
 pub use search::PhysicalTree;
+
+/// Maximum scan occurrences considered by the physical candidate search.
+pub const MAX_PHYSICAL_RELATIONS: usize = crate::postgres_advisor::MAX_RELATIONS;
 use serde::Serialize;
 
 /// Chosen physical access/join fragment; metrics are estimates, never actuals.
@@ -35,14 +38,21 @@ pub async fn plan_sql_with_catalog(
 ) -> Result<PlanningOutput, AdvisorError> {
     let mut output = plan_sql(&catalog.snapshot, sql).await?;
     let mut bindings = vec![];
-    format::bindings(&output.response.join_tree, &mut bindings);
+    let Some(tree) = &output.response.join_tree else {
+        return Ok(output);
+    };
+    let mut splits = vec![];
+    format::bindings_and_splits(tree, &mut bindings, &mut splits);
     bindings.sort_by_key(|binding| binding.occurrence);
-    let inputs = input::Inputs::analyze(sql, bindings, &catalog.bundle)
-        .map_err(|error| AdvisorError::new("unsupported_physical", error))?;
-    let (chosen, evaluations, warnings) = build::choose(catalog, &inputs)
-        .await
-        .map_err(|error| AdvisorError::new("unsupported_physical", error))?;
-    output.response.join_tree = format::join_tree(&chosen.tree, &inputs.bindings);
+    let inputs = match input::Inputs::analyze(sql, bindings, &catalog.bundle) {
+        Ok(inputs) => inputs,
+        Err(error) => return Ok(without_physical_hints(output, error)),
+    };
+    let (chosen, evaluations, warnings) = match build::choose(catalog, &inputs, &splits).await {
+        Ok(chosen) => chosen,
+        Err(error) => return Ok(without_physical_hints(output, error)),
+    };
+    output.response.join_tree = Some(format::join_tree(&chosen.tree, &inputs.bindings));
     output.response.hints = format::hints(&chosen.tree, &inputs.bindings);
     output.response.hinted_sql = format!("/*+ {} */\n{sql}", output.response.hints.join(" "));
     output
@@ -74,6 +84,13 @@ pub async fn plan_sql_with_catalog(
         model: "optd-pg-btree-v1-approximate",
     });
     Ok(output)
+}
+// Preserve the relational plan and its independently validated Leading hint.
+fn without_physical_hints(mut output: PlanningOutput, message: String) -> PlanningOutput {
+    output.response.warnings.push(format!(
+        "Physical methods unavailable: {message}. No physical method hints were generated."
+    ));
+    output
 }
 #[cfg(test)]
 mod cost_tests;

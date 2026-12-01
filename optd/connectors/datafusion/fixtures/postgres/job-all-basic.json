@@ -1,0 +1,1813 @@
+{
+  "version": "pg17.9-hint1.7.0-job-all-basic-v1",
+  "catalog": "pg",
+  "schema": "job",
+  "tables": [
+    {
+      "name": "aka_name",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "person_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "name",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "imdb_index",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "name_pcode_cf",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "name_pcode_nf",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "surname_pcode",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "md5sum",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 901342,
+        "size_bytes": 93519872,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 901342,
+            "distinct": 901342
+          },
+          "imdb_index": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 30,
+            "distinct": 30
+          },
+          "md5sum": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 901342,
+            "distinct": 475016
+          },
+          "name": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 901342,
+            "distinct": 475016
+          },
+          "name_pcode_cf": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 901102,
+            "distinct": 12278
+          },
+          "name_pcode_nf": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 787593,
+            "distinct": 10535
+          },
+          "person_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 901342,
+            "distinct": 369821
+          },
+          "surname_pcode": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 620033,
+            "distinct": 2582
+          }
+        }
+      }
+    },
+    {
+      "name": "aka_title",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "movie_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "title",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "imdb_index",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "kind_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "production_year",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "phonetic_code",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "episode_of_id",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "season_nr",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "episode_nr",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "note",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "md5sum",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 361471,
+        "size_bytes": 51052544,
+        "column_statistics": {
+          "episode_nr": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2663,
+            "distinct": 51
+          },
+          "episode_of_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 3024,
+            "distinct": 278
+          },
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 361471,
+            "distinct": 361471
+          },
+          "imdb_index": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 3241,
+            "distinct": 7
+          },
+          "kind_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 361471,
+            "distinct": 6
+          },
+          "md5sum": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 361471,
+            "distinct": 328917
+          },
+          "movie_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 361471,
+            "distinct": 139016
+          },
+          "note": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 333300,
+            "distinct": 1207
+          },
+          "phonetic_code": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 356410,
+            "distinct": 12192
+          },
+          "production_year": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 358266,
+            "distinct": 125
+          },
+          "season_nr": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2675,
+            "distinct": 18
+          },
+          "title": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 361471,
+            "distinct": 251781
+          }
+        }
+      }
+    },
+    {
+      "name": "cast_info",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "person_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "movie_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "person_role_id",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "note",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "nr_order",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "role_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 36241520,
+        "size_bytes": 2070282240,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 36241520,
+            "distinct": 36241520
+          },
+          "movie_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 36241520,
+            "distinct": 969843
+          },
+          "note": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 14246542,
+            "distinct": 3806
+          },
+          "nr_order": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 10721450,
+            "distinct": 142
+          },
+          "person_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 36241520,
+            "distinct": 71969
+          },
+          "person_role_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 17589216,
+            "distinct": 22369
+          },
+          "role_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 36241520,
+            "distinct": 11
+          }
+        }
+      }
+    },
+    {
+      "name": "char_name",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "name",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "imdb_index",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "imdb_id",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "name_pcode_nf",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "surname_pcode",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "md5sum",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 3140164,
+        "size_bytes": 298582016,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 3140164,
+            "distinct": 3140164
+          },
+          "imdb_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 0,
+            "distinct": 0
+          },
+          "imdb_index": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 105,
+            "distinct": 105
+          },
+          "md5sum": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 3140164,
+            "distinct": 3140164
+          },
+          "name": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 3140164,
+            "distinct": 3140164
+          },
+          "name_pcode_nf": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 3139327,
+            "distinct": 12171
+          },
+          "surname_pcode": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2683375,
+            "distinct": 4971
+          }
+        }
+      }
+    },
+    {
+      "name": "comp_cast_type",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "kind",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 3,
+        "size_bytes": 8192,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 3,
+            "distinct": 3
+          },
+          "kind": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 3,
+            "distinct": 3
+          }
+        }
+      }
+    },
+    {
+      "name": "company_name",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "name",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "country_code",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "imdb_id",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "name_pcode_nf",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "name_pcode_sf",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "md5sum",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 234996,
+        "size_bytes": 24903680,
+        "column_statistics": {
+          "country_code": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 210345,
+            "distinct": 170
+          },
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 234996,
+            "distinct": 234996
+          },
+          "imdb_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 0,
+            "distinct": 0
+          },
+          "md5sum": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 234996,
+            "distinct": 234996
+          },
+          "name": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 234996,
+            "distinct": 207600
+          },
+          "name_pcode_nf": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 234949,
+            "distinct": 11528
+          },
+          "name_pcode_sf": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 210345,
+            "distinct": 10658
+          }
+        }
+      }
+    },
+    {
+      "name": "company_type",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "kind",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 3,
+        "size_bytes": 8192,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 3,
+            "distinct": 3
+          },
+          "kind": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 3,
+            "distinct": 3
+          }
+        }
+      }
+    },
+    {
+      "name": "complete_cast",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "movie_id",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "subject_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "status_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 135085,
+        "size_bytes": 6029312,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 135085,
+            "distinct": 135085
+          },
+          "movie_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 135085,
+            "distinct": 85325
+          },
+          "status_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 135085,
+            "distinct": 2
+          },
+          "subject_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 135085,
+            "distinct": 2
+          }
+        }
+      }
+    },
+    {
+      "name": "info_type",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "info",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 112,
+        "size_bytes": 8192,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 112,
+            "distinct": 112
+          },
+          "info": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 112,
+            "distinct": 112
+          }
+        }
+      }
+    },
+    {
+      "name": "keyword",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "keyword",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "phonetic_code",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 134169,
+        "size_bytes": 8257536,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 134169,
+            "distinct": 134169
+          },
+          "keyword": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 134169,
+            "distinct": 134169
+          },
+          "phonetic_code": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 134111,
+            "distinct": 10628
+          }
+        }
+      }
+    },
+    {
+      "name": "kind_type",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "kind",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 6,
+        "size_bytes": 8192,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 6,
+            "distinct": 6
+          },
+          "kind": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 6,
+            "distinct": 6
+          }
+        }
+      }
+    },
+    {
+      "name": "link_type",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "link",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 17,
+        "size_bytes": 8192,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 17,
+            "distinct": 17
+          },
+          "link": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 17,
+            "distinct": 17
+          }
+        }
+      }
+    },
+    {
+      "name": "movie_companies",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "movie_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "company_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "company_type_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "note",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 2609128,
+        "size_bytes": 154206208,
+        "column_statistics": {
+          "company_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2609128,
+            "distinct": 19597
+          },
+          "company_type_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2609128,
+            "distinct": 2
+          },
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2609128,
+            "distinct": 2609128
+          },
+          "movie_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2609128,
+            "distinct": 488485
+          },
+          "note": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1340222,
+            "distinct": 5777
+          }
+        }
+      }
+    },
+    {
+      "name": "movie_info",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "movie_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "info_type_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "info",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "note",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 14860290,
+        "size_bytes": 1324220416,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 14860290,
+            "distinct": 14860290
+          },
+          "info": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 14860290,
+            "distinct": 20674
+          },
+          "info_type_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 14860290,
+            "distinct": 70
+          },
+          "movie_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 14860290,
+            "distinct": 370339
+          },
+          "note": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1390428,
+            "distinct": 1909
+          }
+        }
+      }
+    },
+    {
+      "name": "movie_info_idx",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "movie_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "info_type_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "info",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "note",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 1380034,
+        "size_bytes": 65273856,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1380034,
+            "distinct": 1380034
+          },
+          "info": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1380034,
+            "distinct": 11139
+          },
+          "info_type_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1380034,
+            "distinct": 4
+          },
+          "movie_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1380034,
+            "distinct": 452629
+          },
+          "note": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 0,
+            "distinct": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "movie_keyword",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "movie_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "keyword_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 4523929,
+        "size_bytes": 200540160,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 4523929,
+            "distinct": 4523929
+          },
+          "keyword_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 4523929,
+            "distinct": 15195
+          },
+          "movie_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 4523929,
+            "distinct": 98541
+          }
+        }
+      }
+    },
+    {
+      "name": "movie_link",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "movie_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "linked_movie_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "link_type_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 29996,
+        "size_bytes": 1335296,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 29996,
+            "distinct": 29996
+          },
+          "link_type_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 29996,
+            "distinct": 16
+          },
+          "linked_movie_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 29996,
+            "distinct": 16168
+          },
+          "movie_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 29996,
+            "distinct": 6410
+          }
+        }
+      }
+    },
+    {
+      "name": "name",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "name",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "imdb_index",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "imdb_id",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "gender",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "name_pcode_cf",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "name_pcode_nf",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "surname_pcode",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "md5sum",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 4167855,
+        "size_bytes": 455933952,
+        "column_statistics": {
+          "gender": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2694379,
+            "distinct": 2
+          },
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 4167855,
+            "distinct": 4167855
+          },
+          "imdb_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 0,
+            "distinct": 0
+          },
+          "imdb_index": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 905119,
+            "distinct": 74
+          },
+          "md5sum": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 4167855,
+            "distinct": 4167855
+          },
+          "name": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 4167855,
+            "distinct": 1824463
+          },
+          "name_pcode_cf": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 4167855,
+            "distinct": 12354
+          },
+          "name_pcode_nf": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 4068521,
+            "distinct": 10940
+          },
+          "surname_pcode": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 3234672,
+            "distinct": 2711
+          }
+        }
+      }
+    },
+    {
+      "name": "person_info",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "person_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "info_type_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "info",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "note",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 2969160,
+        "size_bytes": 418447360,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2969160,
+            "distinct": 2969160
+          },
+          "info": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2969160,
+            "distinct": 149072
+          },
+          "info_type_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2969160,
+            "distinct": 22
+          },
+          "note": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 80365,
+            "distinct": 2279
+          },
+          "person_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2969160,
+            "distinct": 115675
+          }
+        }
+      }
+    },
+    {
+      "name": "role_type",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "role",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 11,
+        "size_bytes": 8192,
+        "column_statistics": {
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 11,
+            "distinct": 11
+          },
+          "role": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 11,
+            "distinct": 11
+          }
+        }
+      }
+    },
+    {
+      "name": "title",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "title",
+            "data_type": "Utf8",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "imdb_index",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "kind_id",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "production_year",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "imdb_id",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "phonetic_code",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "episode_of_id",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "season_nr",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "episode_nr",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "series_years",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "md5sum",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 2528206,
+        "size_bytes": 294977536,
+        "column_statistics": {
+          "episode_nr": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1095893,
+            "distinct": 1238
+          },
+          "episode_of_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1532851,
+            "distinct": 14455
+          },
+          "id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2528206,
+            "distinct": 2528206
+          },
+          "imdb_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 0,
+            "distinct": 0
+          },
+          "imdb_index": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 26293,
+            "distinct": 12
+          },
+          "kind_id": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2528206,
+            "distinct": 6
+          },
+          "md5sum": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2528206,
+            "distinct": 2528206
+          },
+          "phonetic_code": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1813229,
+            "distinct": 11751
+          },
+          "production_year": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2458343,
+            "distinct": 122
+          },
+          "season_nr": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1097663,
+            "distinct": 65
+          },
+          "series_years": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 91942,
+            "distinct": 245
+          },
+          "title": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 2528206,
+            "distinct": 142657
+          }
+        }
+      }
+    }
+  ]
+}

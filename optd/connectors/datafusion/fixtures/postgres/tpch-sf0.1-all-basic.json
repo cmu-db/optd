@@ -1,0 +1,1018 @@
+{
+  "version": "pg17.9-hint1.7.0-public-all-basic-v1",
+  "catalog": "pg",
+  "schema": "public",
+  "tables": [
+    {
+      "name": "customer",
+      "schema": {
+        "fields": [
+          {
+            "name": "c_custkey",
+            "data_type": "Int64",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "c_name",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "c_address",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "c_nationkey",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "c_phone",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "c_acctbal",
+            "data_type": {
+              "Decimal128": [
+                15,
+                2
+              ]
+            },
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "c_mktsegment",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "c_comment",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 15000,
+        "size_bytes": 2998272,
+        "column_statistics": {
+          "c_acctbal": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 15000,
+            "distinct": 14887
+          },
+          "c_address": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 15000,
+            "distinct": 15000
+          },
+          "c_comment": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 15000,
+            "distinct": 14988
+          },
+          "c_custkey": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 15000,
+            "distinct": 15000
+          },
+          "c_mktsegment": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 15000,
+            "distinct": 5
+          },
+          "c_name": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 15000,
+            "distinct": 15000
+          },
+          "c_nationkey": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 15000,
+            "distinct": 25
+          },
+          "c_phone": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 15000,
+            "distinct": 15000
+          }
+        }
+      }
+    },
+    {
+      "name": "lineitem",
+      "schema": {
+        "fields": [
+          {
+            "name": "l_orderkey",
+            "data_type": "Int64",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "l_partkey",
+            "data_type": "Int64",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "l_suppkey",
+            "data_type": "Int64",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "l_linenumber",
+            "data_type": "Int64",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "l_quantity",
+            "data_type": {
+              "Decimal128": [
+                15,
+                2
+              ]
+            },
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "l_extendedprice",
+            "data_type": {
+              "Decimal128": [
+                15,
+                2
+              ]
+            },
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "l_discount",
+            "data_type": {
+              "Decimal128": [
+                15,
+                2
+              ]
+            },
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "l_tax",
+            "data_type": {
+              "Decimal128": [
+                15,
+                2
+              ]
+            },
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "l_returnflag",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "l_linestatus",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "l_shipdate",
+            "data_type": "Date32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "l_commitdate",
+            "data_type": "Date32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "l_receiptdate",
+            "data_type": "Date32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "l_shipinstruct",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "l_shipmode",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "l_comment",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 600572,
+        "size_bytes": 90832896,
+        "column_statistics": {
+          "l_comment": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 381312
+          },
+          "l_commitdate": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 2458
+          },
+          "l_discount": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 11
+          },
+          "l_extendedprice": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 102202
+          },
+          "l_linenumber": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 7
+          },
+          "l_linestatus": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 2
+          },
+          "l_orderkey": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 124575
+          },
+          "l_partkey": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 19686
+          },
+          "l_quantity": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 50
+          },
+          "l_receiptdate": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 2519
+          },
+          "l_returnflag": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 3
+          },
+          "l_shipdate": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 2513
+          },
+          "l_shipinstruct": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 4
+          },
+          "l_shipmode": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 7
+          },
+          "l_suppkey": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 1000
+          },
+          "l_tax": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 600572,
+            "distinct": 9
+          }
+        }
+      }
+    },
+    {
+      "name": "nation",
+      "schema": {
+        "fields": [
+          {
+            "name": "n_nationkey",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "n_name",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "n_regionkey",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "n_comment",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 25,
+        "size_bytes": 8192,
+        "column_statistics": {
+          "n_comment": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 25,
+            "distinct": 25
+          },
+          "n_name": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 25,
+            "distinct": 25
+          },
+          "n_nationkey": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 25,
+            "distinct": 25
+          },
+          "n_regionkey": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 25,
+            "distinct": 5
+          }
+        }
+      }
+    },
+    {
+      "name": "orders",
+      "schema": {
+        "fields": [
+          {
+            "name": "o_orderkey",
+            "data_type": "Int64",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "o_custkey",
+            "data_type": "Int64",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "o_orderstatus",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "o_totalprice",
+            "data_type": {
+              "Decimal128": [
+                15,
+                2
+              ]
+            },
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "o_orderdate",
+            "data_type": "Date32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "o_orderpriority",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "o_clerk",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "o_shippriority",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "o_comment",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 150000,
+        "size_bytes": 22216704,
+        "column_statistics": {
+          "o_clerk": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 150000,
+            "distinct": 1000
+          },
+          "o_comment": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 150000,
+            "distinct": 147780
+          },
+          "o_custkey": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 150000,
+            "distinct": 9678
+          },
+          "o_orderdate": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 150000,
+            "distinct": 2406
+          },
+          "o_orderkey": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 150000,
+            "distinct": 150000
+          },
+          "o_orderpriority": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 150000,
+            "distinct": 5
+          },
+          "o_orderstatus": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 150000,
+            "distinct": 3
+          },
+          "o_shippriority": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 150000,
+            "distinct": 1
+          },
+          "o_totalprice": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 150000,
+            "distinct": 149238
+          }
+        }
+      }
+    },
+    {
+      "name": "part",
+      "schema": {
+        "fields": [
+          {
+            "name": "p_partkey",
+            "data_type": "Int64",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "p_name",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "p_mfgr",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "p_brand",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "p_type",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "p_size",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "p_container",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "p_retailprice",
+            "data_type": {
+              "Decimal128": [
+                15,
+                2
+              ]
+            },
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "p_comment",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 20000,
+        "size_bytes": 3129344,
+        "column_statistics": {
+          "p_brand": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 20000,
+            "distinct": 25
+          },
+          "p_comment": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 20000,
+            "distinct": 17510
+          },
+          "p_container": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 20000,
+            "distinct": 40
+          },
+          "p_mfgr": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 20000,
+            "distinct": 5
+          },
+          "p_name": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 20000,
+            "distinct": 20000
+          },
+          "p_partkey": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 20000,
+            "distinct": 20000
+          },
+          "p_retailprice": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 20000,
+            "distinct": 2899
+          },
+          "p_size": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 20000,
+            "distinct": 50
+          },
+          "p_type": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 20000,
+            "distinct": 150
+          }
+        }
+      }
+    },
+    {
+      "name": "partsupp",
+      "schema": {
+        "fields": [
+          {
+            "name": "ps_partkey",
+            "data_type": "Int64",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "ps_suppkey",
+            "data_type": "Int64",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "ps_availqty",
+            "data_type": "Int64",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "ps_supplycost",
+            "data_type": {
+              "Decimal128": [
+                15,
+                2
+              ]
+            },
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "ps_comment",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 80000,
+        "size_bytes": 15400960,
+        "column_statistics": {
+          "ps_availqty": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 80000,
+            "distinct": 9828
+          },
+          "ps_comment": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 80000,
+            "distinct": 79471
+          },
+          "ps_partkey": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 80000,
+            "distinct": 20121
+          },
+          "ps_suppkey": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 80000,
+            "distinct": 1000
+          },
+          "ps_supplycost": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 80000,
+            "distinct": 48625
+          }
+        }
+      }
+    },
+    {
+      "name": "region",
+      "schema": {
+        "fields": [
+          {
+            "name": "r_regionkey",
+            "data_type": "Int32",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "r_name",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "r_comment",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 5,
+        "size_bytes": 8192,
+        "column_statistics": {
+          "r_comment": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 5,
+            "distinct": 5
+          },
+          "r_name": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 5,
+            "distinct": 5
+          },
+          "r_regionkey": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 5,
+            "distinct": 5
+          }
+        }
+      }
+    },
+    {
+      "name": "supplier",
+      "schema": {
+        "fields": [
+          {
+            "name": "s_suppkey",
+            "data_type": "Int64",
+            "nullable": false,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "s_name",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "s_address",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "s_nationkey",
+            "data_type": "Int32",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "s_phone",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "s_acctbal",
+            "data_type": {
+              "Decimal128": [
+                15,
+                2
+              ]
+            },
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          },
+          {
+            "name": "s_comment",
+            "data_type": "Utf8",
+            "nullable": true,
+            "dict_id": 0,
+            "dict_is_ordered": false,
+            "metadata": {}
+          }
+        ],
+        "metadata": {}
+      },
+      "statistics": {
+        "row_count": 1000,
+        "size_bytes": 180224,
+        "column_statistics": {
+          "s_acctbal": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1000,
+            "distinct": 999
+          },
+          "s_address": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1000,
+            "distinct": 1000
+          },
+          "s_comment": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1000,
+            "distinct": 1000
+          },
+          "s_name": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1000,
+            "distinct": 1000
+          },
+          "s_nationkey": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1000,
+            "distinct": 25
+          },
+          "s_phone": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1000,
+            "distinct": 1000
+          },
+          "s_suppkey": {
+            "lower_bound": null,
+            "upper_bound": null,
+            "frequency": 1000,
+            "distinct": 1000
+          }
+        }
+      }
+    }
+  ]
+}

@@ -13,6 +13,46 @@ fn catalog() -> ValidatedImport {
     validate_bundle(bundle, "physical-test".into()).unwrap()
 }
 #[tokio::test]
+async fn large_join_selects_physical_methods_without_changing_leading() {
+    let mut sql = String::from("SELECT r0.x FROM t r0");
+    for i in 1..=8 {
+        sql.push_str(&format!(" JOIN t r{i} ON r{}.x = r{i}.x", i - 1));
+    }
+    let response = plan_sql_with_catalog(&catalog(), &sql)
+        .await
+        .unwrap()
+        .response;
+    let logical = crate::postgres_advisor::plan_sql(&catalog().snapshot, &sql)
+        .await
+        .unwrap();
+    assert_eq!(response.hints.first(), logical.response.hints.first());
+    assert!(response.hinted_sql.ends_with(&sql));
+    assert!(response.physical.is_some(), "{:?}", response.warnings);
+    assert_eq!(response.hints.len(), 18); // Leading + nine scans + eight joins.
+}
+
+#[tokio::test]
+async fn hint_failure_preserves_optimized_relational_plan() {
+    let sql = "SELECT a.x FROM t a JOIN t b USING (x)";
+    let output = plan_sql_with_catalog(&catalog(), sql).await.unwrap();
+    assert!(output.plan.query.root().is_some());
+    assert!(output.response.passes.len() > 1);
+    assert_eq!(output.response.original_sql, sql);
+    assert!(output.response.hint_error.is_none());
+    assert!(output.response.hinted_sql.ends_with(sql));
+    assert_eq!(output.response.hints.len(), 1);
+    assert!(output.response.hints[0].starts_with("Leading("));
+    assert!(
+        output
+            .response
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Physical methods unavailable"))
+    );
+    assert!(output.response.physical.is_none());
+}
+
+#[tokio::test]
 async fn selective_index_and_unselective_sequential_hints_come_from_chosen_candidates() {
     let catalog = catalog();
     let sql = "SELECT x FROM t WHERE x=15  -- byte preserved\n";

@@ -71,7 +71,7 @@ fn compatible(left: u32, right: u32) -> bool {
         || ([25, 1043].contains(&left) && [25, 1043].contains(&right))
         || ([700, 701].contains(&left) && [700, 701].contains(&right))
 }
-fn output_rows(catalog: &ValidatedImport, inputs: &Inputs, base: &[f64], mask: u16) -> f64 {
+fn output_rows(catalog: &ValidatedImport, inputs: &Inputs, base: &[f64], mask: u64) -> f64 {
     let mut rows = base
         .iter()
         .enumerate()
@@ -129,6 +129,7 @@ fn output_rows(catalog: &ValidatedImport, inputs: &Inputs, base: &[f64], mask: u
 pub async fn choose(
     catalog: &ValidatedImport,
     inputs: &Inputs,
+    splits: &[(u64, u64)],
 ) -> Result<(Candidate, usize, Vec<String>), String> {
     let mut warnings = inputs.warnings.clone();
     let mut leaves = vec![];
@@ -352,8 +353,7 @@ pub async fn choose(
     let (chosen, evaluations) = search::search(
         leaves,
         &catalog.bundle.settings,
-        &required,
-        inputs.limit,
+        (&required, inputs.limit),
         |mask| output_rows(catalog, inputs, &base, mask),
         |left, right| {
             inputs
@@ -366,6 +366,7 @@ pub async fn choose(
                 })
                 .count()
         },
+        Some(splits),
         |outer, inner| {
             inner
                 .probe_keys

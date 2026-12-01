@@ -10,7 +10,12 @@ PostgreSQL export and chooses supported B-tree access/hash/nested-loop candidate
 It returns an additive `physical` estimate and final access/join trace fragment;
 see the [physical model, properties and limitations](postgres_physical_planning.md).
 The native API uses this mode for private imports; curated basic-only datasets
-retain the relational join-order mode.
+retain relational planning with optional join-order hints. Physical search follows
+the optimized logical join tree; if it cannot select methods, a warning accompanies
+the independently generated join-order hint. The live datasets cover
+all eight TPC-H SF0.1 and 21 JOB tables using frozen PostgreSQL ANALYZE statistics.
+The frontend exposes all 22/113 benchmark statements, but selection and metadata
+coverage do not guarantee optimizer or hint support.
 
 ## Inputs and outputs
 
@@ -29,7 +34,8 @@ Changing PostgreSQL data does not update a supplied snapshot automatically.
 
 - `catalog_version` and byte-preserved `original_sql`;
 - `hinted_sql` and a list of hint strings;
-- a structured join tree with original scan occurrences and SQL aliases;
+- an optional structured join tree with original scan occurrences and SQL aliases;
+- optional `hint_error: {code, message}` when planning succeeded but hints are unavailable;
 - optimizer pass trees/profiles and warnings.
 
 All cardinalities and costs are **estimates**. Logical costs are optd work proxies,
@@ -38,29 +44,37 @@ Pass durations measure the optimizer itself, not the submitted query's execution
 
 ## Supported SQL boundary
 
-The initial capability supports one SELECT query block over ordinary tables in the
-selected schema, with inner/cross joins. Table aliases are case-aware; repeated
-references to the same table need distinct aliases. Quoted aliases are escaped for
-hint syntax, and comment delimiters/control characters in hint identifiers are
-rejected. Aliases are mapped from SQL occurrences through optimizer scan/rename
-nodes, not reconstructed from visualization labels.
+Planning accepts read-only SELECT queries over ordinary tables in the selected
+schema, including CTEs, derived tables, subqueries and supported outer joins. The
+existing DataFusion-to-optd bridge and optimizer still determine which shapes and
+types can actually be planned. Hint generation is narrower: one inner/cross-join
+block with at most 32 occurrences, distinct aliases, and safely representable
+identifiers. Other successfully optimized shapes return `hint_error` with their
+plan, not guessed hints. Aliases are mapped from SQL occurrences through scan/rename
+nodes, not reconstructed from visualization labels. Quoted aliases remain case-aware.
 
-CTEs, subqueries, set operations, outer/semi/anti joins, table functions, SELECT
-INTO, row locks, multiple statements, existing hint comments, and unsupported scalar
-functions fail explicitly. A conservative function allowlist excludes functions
+Set operations, table functions, SELECT INTO (including nested SELECT INTO),
+data-modifying CTEs, row locks, multiple statements, existing hint comments, and
+unsupported scalar functions fail explicitly. A conservative function allowlist excludes functions
 with external effects. Successful binding also requires support in the existing
 DataFusion-to-optd logical bridge; PostgreSQL dialect parsing does not imply full
 PostgreSQL language/type/operator compatibility.
 
-The API limits SQL to 32 KiB, eight table occurrences, 1,024 expression nodes, and
+The API limits SQL to 32 KiB, 32 table references, 1,024 expression nodes, and
 expression/parser depth 48. Catalogs have at most 256 tables and 256 columns per
 table. These bounds constrain planning work; they are not a preemptive CPU deadline.
 A network service must additionally enforce body limits, request admission and an
 independently terminable planning-worker deadline.
 
-Errors have a machine-readable `code` and a descriptive `message`. Unsupported or
-unmappable rewrites return an error rather than emitting a guessed hint. A one-table
-query returns unchanged SQL without a fake join-order hint.
+Errors have a machine-readable `code` and a descriptive `message`. Validation,
+binding, and optimizer failures remain request errors. After successful relational
+optimization, unmappable rewrites instead
+return the real plan and traces with `hint_error`, empty `hints`, and empty
+`hinted_sql` (HTTP 200). Missing scan mapping also makes `join_tree` null. Clients
+must display the plan independently and hide hinted-SQL copy/download controls on
+hint failure; no guessed hint or stale SQL is substituted. This does not expand the
+supported SQL boundary above. A successfully mapped one-table query still returns
+unchanged SQL without a fake join-order hint.
 
 ## Local HTTP service
 
@@ -89,10 +103,10 @@ Public hosting/authentication/HTTPS require a separate deployment configuration.
 
 Optimization bodies are limited to 64 KiB and SQL to 32 KiB. Private import bodies
 are limited to 4 MiB. At most two planning/import child processes are admitted;
-extra submissions receive a busy error. An eight-second supervisor
+extra submissions receive a busy error. A 60-second planning supervisor
 deadline terminates and reaps the actual process, including synchronous optimizer
 CPU work. Worker input/output are bounded independently. An async timeout alone
-would not provide this guarantee. Imports have the same enforceable deadline.
+would not provide this guarantee. Imports retain a separate eight-second enforced deadline.
 Each local scope expires one hour after creation; a one-minute maintenance sweep
 also evicts idle expired scopes (access revocation is immediate at expiry).
 At most 16 scopes, eight versions

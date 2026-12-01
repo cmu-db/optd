@@ -54,7 +54,8 @@ const BODY_LIMIT: usize = 64 * 1024;
 const WORKER_INPUT_LIMIT: usize = 20 * 1024 * 1024;
 const IMPORT_OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
-const WORKER_DEADLINE: Duration = Duration::from_secs(8);
+const WORKER_DEADLINE: Duration = Duration::from_secs(60);
+const IMPORT_DEADLINE: Duration = Duration::from_secs(8);
 const HISTORY_DEADLINE: Duration = Duration::from_millis(300);
 const HISTORY_CAPACITY: usize = 1000;
 
@@ -131,14 +132,14 @@ fn datasets() -> BTreeMap<String, Dataset> {
     [
         (
             "tpch-sf0.1",
-            "TPC-H SF 0.1: q3 tables",
-            include_str!("../../fixtures/postgres/tpch-sf0.1-basic.json"),
+            "TPC-H SF 0.1: all 8 tables",
+            include_str!("../../fixtures/postgres/tpch-sf0.1-all-basic.json"),
             include_str!("../../tests/slt/tpch/explain_flat/q3.slt"),
         ),
         (
             "job-1a",
-            "JOB: 1a tables",
-            include_str!("../../fixtures/postgres/job-1a-basic.json"),
+            "JOB: all 21 tables",
+            include_str!("../../fixtures/postgres/job-all-basic.json"),
             include_str!("../../tests/slt/job/explain_flat/1a.slt"),
         ),
     ]
@@ -431,7 +432,7 @@ async fn list_datasets(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         );
     }
     Ok(Json(
-        json!({"datasets":datasets,"capabilities":{"target":"PostgreSQL17/pg_hint_plan1.7","hints":["Leading"],"planning_only":true,"max_relations":8,"private_imports":true}}),
+        json!({"datasets":datasets,"capabilities":{"target":"PostgreSQL17/pg_hint_plan1.7","hints":["Leading"],"planning_only":true,"max_relations":optd_datafusion::postgres_advisor::MAX_RELATIONS,"max_hint_relations":optd_datafusion::postgres_advisor::MAX_RELATIONS,"max_physical_relations":optd_datafusion::postgres_physical::MAX_PHYSICAL_RELATIONS,"private_imports":true}}),
     ))
 }
 async fn import_catalog(
@@ -466,7 +467,7 @@ async fn import_catalog(
             "--import-worker",
             Some(&version),
             Some(body.to_vec()),
-            WORKER_DEADLINE,
+            IMPORT_DEADLINE,
             IMPORT_OUTPUT_LIMIT,
         )
         .await;

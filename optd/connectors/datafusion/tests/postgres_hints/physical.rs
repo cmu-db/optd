@@ -153,7 +153,7 @@ async fn postgres_physical_access_and_join_candidates_are_honored() {
                 }
             }
         }
-        collect(&response.join_tree, &mut bindings);
+        collect(response.join_tree.as_ref().unwrap(), &mut bindings);
         bindings.sort_by_key(|binding| binding.occurrence);
         assert_methods(&recommendation.tree, &plan[0]["Plan"], &bindings);
         if name == "ordered-limit" {
@@ -165,7 +165,7 @@ async fn postgres_physical_access_and_join_candidates_are_honored() {
         }
         assert_eq!(
             actual_tree(&plan[0]["Plan"]),
-            expected_tree(&response.join_tree)
+            expected_tree(response.join_tree.as_ref().unwrap())
         );
         let used = diagnostics
             .split("used hint:")

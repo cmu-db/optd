@@ -42,13 +42,16 @@ else
     docker build --tag "$image" "$build_dir"
 fi
 [[ ${1:-test} == build ]] && exit 0
-[[ ${1:-test} == test && $# -le 1 ]] || { echo 'usage: bash scripts/postgres-advisor/local.sh [build|test]' >&2; exit 1; }
+[[ ( ${1:-test} == test || ${1:-test} == collect-all || ${1:-test} == validate-job-pk ) && $# -le 1 ]] || { echo 'usage: bash scripts/postgres-advisor/local.sh [build|test|collect-all|validate-job-pk]' >&2; exit 1; }
+mode=${1:-test}
+memory=4g
+[[ $mode == test ]] || memory=12g
 for dataset in tpch/sf-0.1 job; do
     [[ -d $repo/optd/connectors/datafusion/data/$dataset ]] || { echo "missing repository fixtures: $dataset" >&2; exit 1; }
 done
 nonce=$(openssl rand -hex 16)
-cid=$(docker run --rm --detach --network none --memory 4g --cpus 2 \
-    --tmpfs /var/lib/postgresql/data:rw,size=4g \
+cid=$(docker run --rm --detach --network none --memory "$memory" --cpus 2 \
+    --tmpfs /var/lib/postgresql/data:rw,size="$memory" \
     --label "org.optd.test.nonce=$nonce" \
     -e POSTGRES_USER=optd -e POSTGRES_DB=advisor -e "POSTGRES_PASSWORD=$nonce" "$image")
 for ((attempt=0; attempt<60; attempt++)); do
@@ -76,14 +79,26 @@ done
 pg public -f - < "$repo/optd/connectors/datafusion/scripts/tpch_postgres_indexes.sql"
 pg public -c 'ANALYZE; CREATE SCHEMA job;'
 pg job -f - < "$repo/scripts/job_schema_duckdb.sql"
-# Curated complete source tables, not fabricated/sample tuples or a full-JOB claim.
-for table in company_type info_type movie_companies movie_info_idx title; do
+tables=(company_type info_type movie_companies movie_info_idx title)
+if [[ $mode != test ]]; then
+    tables=()
+    for file in "$repo"/optd/connectors/datafusion/data/job/*.parquet; do
+        tables+=("$(basename "$file" .parquet)")
+    done
+    [[ ${#tables[@]} == 21 ]] || { echo 'expected all 21 JOB tables' >&2; exit 1; }
+fi
+for table in "${tables[@]}"; do
     load job "$repo/optd/connectors/datafusion/data/job" "$table"
     pg job -c "ANALYZE $table;"
 done
-pg job -c 'CREATE INDEX movie_companies_movie_id_idx ON movie_companies(movie_id); CREATE INDEX movie_companies_type_idx ON movie_companies(company_type_id); CREATE INDEX movie_info_idx_movie_id_idx ON movie_info_idx(movie_id); CREATE INDEX movie_info_idx_info_type_idx ON movie_info_idx(info_type_id);'
+if [[ $mode != validate-job-pk ]]; then
+    pg job -c 'CREATE INDEX movie_companies_movie_id_idx ON movie_companies(movie_id); CREATE INDEX movie_companies_type_idx ON movie_companies(company_type_id); CREATE INDEX movie_info_idx_movie_id_idx ON movie_info_idx(movie_id); CREATE INDEX movie_info_idx_info_type_idx ON movie_info_idx(info_type_id);'
+fi
 cd "$repo"
 evidence="$repo/.pi/pg-advisor/$nonce"
 mkdir -p "$evidence"
+filter=(--skip postgres_collect_all_benchmark_statistics --skip postgres_validate_all_job_pk)
+[[ $mode != collect-all ]] || filter=(postgres_collect_all_benchmark_statistics)
+[[ $mode != validate-job-pk ]] || filter=(postgres_validate_all_job_pk)
 OPTD_ADVISOR_TEST_CONTAINER="$cid" OPTD_ADVISOR_TEST_NONCE="$nonce" OPTD_ADVISOR_EVIDENCE_DIR="$evidence" \
-    cargo test --release -p optd-datafusion --test postgres_hints --locked -- --ignored --nocapture
+    cargo test --release -p optd-datafusion --test postgres_hints --locked -- "${filter[@]}" --ignored --nocapture

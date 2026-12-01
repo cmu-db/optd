@@ -32,7 +32,8 @@ use serde::{Deserialize, Serialize};
 use crate::runner::{default_pass_manager, optimizer_context_from_logical_plan_with_catalog};
 
 const MAX_SQL_BYTES: usize = 32 * 1024;
-const MAX_RELATIONS: usize = 8;
+/// Maximum table references admitted for logical planning and `Leading` hints.
+pub const MAX_RELATIONS: usize = 32;
 const MAX_EXPRESSIONS: usize = 1024;
 const MAX_EXPRESSION_DEPTH: usize = 48;
 
@@ -92,9 +93,13 @@ impl JoinTree {
 pub struct PlanningResponse {
     pub catalog_version: String,
     pub original_sql: String,
+    /// Empty when hint generation failed; consult `hint_error` instead.
     pub hinted_sql: String,
     pub hints: Vec<String>,
-    pub join_tree: JoinTree,
+    pub join_tree: Option<JoinTree>,
+    /// Optimization succeeded, but a safe hint recommendation is unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint_error: Option<AdvisorError>,
     pub passes: Vec<OptimizerVisualizerPass>,
     pub warnings: Vec<String>,
     /// Optional PostgreSQL-oriented access/join fragment, separate from native IR.
@@ -109,7 +114,7 @@ pub struct PlanningOutput {
     pub response: PlanningResponse,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AdvisorError {
     pub code: &'static str,
     pub message: String,
@@ -188,9 +193,9 @@ pub async fn plan_sql(
     let mut aliases = BTreeSet::new();
     for binding in &validator.bindings {
         if !aliases.insert(binding.alias.clone()) {
-            return Err(AdvisorError::new(
+            validator.hint_error = Some(AdvisorError::new(
                 "ambiguous_alias",
-                "each table occurrence needs a distinct alias",
+                "hint generation requires distinct aliases across all occurrences",
             ));
         }
     }
@@ -265,18 +270,31 @@ pub async fn plan_sql(
         .root()
         .ok_or_else(|| AdvisorError::new("empty_plan", "optimizer produced no root"))?;
     let mut seen = BTreeSet::new();
-    let join_tree = recover_tree(root, &optimizer.query, None, &validator.bindings, &mut seen)?;
-    if seen.len() != validator.bindings.len() {
-        return Err(AdvisorError::new(
-            "unhintable_rewrite",
-            "optimized scans do not cover original table occurrences",
-        ));
+    let recovered = match validator.hint_error {
+        Some(error) => Err(error),
+        None => recover_tree(root, &optimizer.query, None, &validator.bindings, &mut seen),
     }
-    let hints = match &join_tree {
-        JoinTree::Join { .. } => vec![format!("Leading({})", join_tree.hint_pair())],
-        JoinTree::Scan { .. } => vec![],
+    .and_then(|tree| {
+        if seen.len() == validator.bindings.len() {
+            Ok(tree)
+        } else {
+            Err(AdvisorError::new(
+                "unhintable_rewrite",
+                "optimized scans do not cover original table occurrences",
+            ))
+        }
+    });
+    let (join_tree, hint_error) = match recovered {
+        Ok(tree) => (Some(tree), None),
+        Err(error) => (None, Some(error)),
     };
-    let hinted_sql = if hints.is_empty() {
+    let hints = match &join_tree {
+        Some(tree @ JoinTree::Join { .. }) => vec![format!("Leading({})", tree.hint_pair())],
+        _ => vec![],
+    };
+    let hinted_sql = if hint_error.is_some() {
+        String::new()
+    } else if hints.is_empty() {
         sql.to_owned()
     } else {
         format!("/*+ {} */\n{sql}", hints.join(" "))
@@ -289,6 +307,7 @@ pub async fn plan_sql(
             hinted_sql,
             hints,
             join_tree,
+            hint_error,
             passes,
             warnings,
             physical: None,
@@ -358,6 +377,7 @@ struct QueryValidator<'a> {
     queries: usize,
     expressions: usize,
     depth: usize,
+    hint_error: Option<AdvisorError>,
 }
 impl<'a> QueryValidator<'a> {
     fn new(schema: &'a str) -> Self {
@@ -367,6 +387,7 @@ impl<'a> QueryValidator<'a> {
             queries: 0,
             expressions: 0,
             depth: 0,
+            hint_error: None,
         }
     }
 }
@@ -380,14 +401,16 @@ impl Visitor for QueryValidator<'_> {
                 "set operations are not yet hintable",
             ));
         };
-        if self.queries != 1
-            || query.with.is_some()
-            || select.into.is_some()
-            || !query.locks.is_empty()
-        {
+        if select.into.is_some() || !query.locks.is_empty() {
             return ControlFlow::Break(AdvisorError::new(
                 "unsupported_block",
-                "CTEs, subqueries and SELECT INTO are not supported",
+                "SELECT INTO and row locks are not supported",
+            ));
+        }
+        if self.queries != 1 || query.with.is_some() {
+            self.hint_error = Some(AdvisorError::new(
+                "unsupported_hint_block",
+                "CTEs and subqueries can be optimized, but query-block-aware SQL hints are not supported",
             ));
         }
         for from in &select.from {
@@ -396,7 +419,7 @@ impl Visitor for QueryValidator<'_> {
                     join.join_operator,
                     JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
                 ) {
-                    return ControlFlow::Break(AdvisorError::new(
+                    self.hint_error = Some(AdvisorError::new(
                         "unsupported_join",
                         "only inner/cross joins are currently hintable",
                     ));
@@ -406,6 +429,13 @@ impl Visitor for QueryValidator<'_> {
         ControlFlow::Continue(())
     }
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+        if matches!(factor, TableFactor::Derived { .. }) {
+            self.hint_error = Some(AdvisorError::new(
+                "unsupported_hint_block",
+                "derived tables are not supported by the hint formatter",
+            ));
+            return ControlFlow::Continue(());
+        }
         let TableFactor::Table {
             name,
             alias,
@@ -432,19 +462,23 @@ impl Visitor for QueryValidator<'_> {
         }
         let table = parts.last().unwrap().clone();
         let alias = match alias {
-            Some(alias) if alias.columns.is_empty() => normalized_ident(&alias.name),
+            Some(alias) => {
+                if !alias.columns.is_empty() {
+                    self.hint_error = Some(AdvisorError::new(
+                        "unsupported_alias",
+                        "column alias lists are not hintable",
+                    ));
+                }
+                normalized_ident(&alias.name)
+            }
             None => Ok(table.clone()),
-            _ => Err(AdvisorError::new(
-                "unsupported_alias",
-                "column alias lists are not supported",
-            )),
         };
         let alias = match alias {
             Ok(alias) => alias,
             Err(error) => return ControlFlow::Break(error),
         };
         if alias.contains("/*") || alias.contains("*/") || alias.chars().any(char::is_control) {
-            return ControlFlow::Break(AdvisorError::new(
+            self.hint_error = Some(AdvisorError::new(
                 "unsafe_alias",
                 "alias cannot be represented safely inside a hint comment",
             ));
@@ -459,7 +493,7 @@ impl Visitor for QueryValidator<'_> {
         if self.bindings.len() > MAX_RELATIONS {
             return ControlFlow::Break(AdvisorError::new(
                 "relation_limit",
-                "at most eight table occurrences are supported",
+                "at most 32 table references are supported for planning",
             ));
         }
         ControlFlow::Continue(())

@@ -43,6 +43,18 @@ impl OwnedPostgres {
         Self { container }
     }
     fn sql(&self, schema: &str, sql: &str) -> (String, String) {
+        self.try_sql(schema, sql)
+            .unwrap_or_else(|error| panic!("controlled fixture SQL failed: {error}"))
+    }
+    fn try_sql(&self, schema: &str, sql: &str) -> Result<(String, String), String> {
+        self.try_sql_with_geqo(schema, sql, None)
+    }
+    fn try_sql_with_geqo(
+        &self,
+        schema: &str,
+        sql: &str,
+        geqo: Option<bool>,
+    ) -> Result<(String, String), String> {
         assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
         assert!(matches!(schema, "public" | "job"));
         let output = Command::new("docker")
@@ -70,17 +82,29 @@ impl OwnedPostgres {
                 "SET pg_hint_plan.debug_print=on",
                 "-c",
                 "SET pg_hint_plan.message_level=notice",
-                "-c",
-                sql,
             ])
+            .args(
+                geqo.map(|enabled| {
+                    [
+                        "-c",
+                        if enabled {
+                            "SET geqo=on"
+                        } else {
+                            "SET geqo=off"
+                        },
+                    ]
+                })
+                .into_iter()
+                .flatten(),
+            )
+            .args(["-c", sql])
             .output()
             .unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(
-            output.status.success(),
-            "controlled fixture SQL failed: {stderr}"
-        );
-        (String::from_utf8(output.stdout).unwrap(), stderr)
+        if !output.status.success() {
+            return Err(stderr);
+        }
+        Ok((String::from_utf8(output.stdout).unwrap(), stderr))
     }
     fn json(&self, schema: &str, sql: &str) -> (Value, String) {
         let (stdout, stderr) = self.sql(schema, sql);
@@ -239,6 +263,34 @@ fn snapshot(pg: &OwnedPostgres, schema: &str, names: &[&str]) -> (PlanningSnapsh
     )
 }
 
+#[test]
+#[ignore = "requires explicitly owned full local fixture; never run in Actions"]
+fn postgres_collect_all_benchmark_statistics() {
+    let pg = OwnedPostgres::connect();
+    for (schema, expected) in [("public", 8), ("job", 21)] {
+        let (names, _) = pg.json(schema, &format!("SELECT jsonb_agg(tablename ORDER BY tablename) FROM pg_tables WHERE schemaname='{schema}'"));
+        let names: Vec<String> = serde_json::from_value(names).unwrap();
+        assert_eq!(names.len(), expected);
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (mut snapshot, raw) = snapshot(&pg, schema, &refs);
+        snapshot.version = format!("pg17.9-hint1.7.0-{schema}-all-basic-v1");
+        assert!(
+            snapshot.tables.iter().all(|table| table
+                .statistics
+                .as_ref()
+                .unwrap()
+                .row_count
+                .unwrap()
+                > 0)
+        );
+        persist(
+            &format!("{schema}-all-basic.json"),
+            &serde_json::to_value(snapshot).unwrap(),
+        );
+        persist(&format!("{schema}-all-basic-source.json"), &raw);
+    }
+}
+
 fn expected_tree(tree: &JoinTree) -> Value {
     match tree {
         JoinTree::Scan { binding } => json!(binding.alias),
@@ -278,6 +330,65 @@ fn fixture_query(slt: &str) -> String {
         .0
         .replace("''", "'")
 }
+#[tokio::test]
+#[ignore = "full owned local JOB fixture with primary-key indexes only; never GitHub Actions"]
+async fn postgres_validate_all_job_pk() {
+    use optd_datafusion::{
+        postgres_import::validate_bundle, postgres_physical::plan_sql_with_catalog,
+    };
+    let pg = OwnedPostgres::connect();
+    let (index_counts, _) = pg.json("job", "SELECT json_build_array(count(*),count(*) FILTER (WHERE NOT i.indisprimary)) FROM pg_index i JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname='job'");
+    assert_eq!(index_counts, json!([21, 0]));
+    let catalog = validate_bundle(pg.export("job"), "job-pk-validation".into()).unwrap();
+    assert_eq!(catalog.bundle.relations.len(), 21);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/slt/job/explain_flat");
+    let mut files: Vec<_> = std::fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_stem().unwrap().as_encoded_bytes();
+            path.extension().is_some_and(|ext| ext == "slt")
+                && name.len() >= 2
+                && name[..name.len() - 1].iter().all(u8::is_ascii_digit)
+                && name[name.len() - 1].is_ascii_lowercase()
+        })
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 113);
+    for file in files {
+        let id = file.file_stem().unwrap().to_str().unwrap();
+        let sql = fixture_query(&std::fs::read_to_string(&file).unwrap());
+        // Diagnostic only: disable GEQO equally for native and hinted plans.
+        let explain = |query: &str| match pg.try_sql_with_geqo(
+            "job",
+            &format!("EXPLAIN (VERBOSE, SETTINGS, FORMAT JSON) {query}"),
+            Some(false),
+        ) {
+            Ok((stdout, diagnostics)) => {
+                json!({"plan": serde_json::from_str::<Value>(&stdout).unwrap(), "diagnostics": diagnostics, "used_leading": used_leading(&diagnostics)})
+            }
+            Err(error) => json!({"error":error}),
+        };
+        let evidence = match plan_sql_with_catalog(&catalog, &sql).await {
+            Ok(output) => {
+                let response = output.response;
+                let hinted = (!response.hints.is_empty()).then(|| explain(&response.hinted_sql));
+                println!(
+                    "JOB {id}: {} hints, physical={}, hinted EXPLAIN={}",
+                    response.hints.len(),
+                    response.physical.is_some(),
+                    hinted
+                        .as_ref()
+                        .is_some_and(|value| value.get("plan").is_some())
+                );
+                json!({"geqo":"off", "optd":response, "native":explain(&sql), "hinted":hinted})
+            }
+            Err(error) => json!({"geqo":"off", "optd_error":error, "native":explain(&sql)}),
+        };
+        persist(&format!("job-pk-{id}.json"), &evidence);
+    }
+}
+
 fn results(pg: &OwnedPostgres, schema: &str, sql: &str) -> String {
     // Execute the original statement directly: wrapping it in jsonb_agg would
     // introduce another query block and could alter hint applicability.
@@ -426,35 +537,45 @@ async fn postgres_hints_enforce_real_tpch_job_and_preserve_results() {
             fixture_query(include_str!("slt/job/explain_flat/1a.slt")),
         ),
     ] {
-        let (metadata, raw) = snapshot(&pg, schema, &names);
-        assert_eq!(metadata.tables.len(), names.len());
-        let output = plan_sql(&metadata, &query).await.unwrap();
-        let (baseline_plan, _) = pg.json(schema, &format!("EXPLAIN (FORMAT JSON) {query}"));
-        let (hinted_plan, diagnostics) = pg.json(
-            schema,
-            &format!("EXPLAIN (FORMAT JSON) {}", output.response.hinted_sql),
-        );
-        assert_eq!(
-            actual_tree(&hinted_plan[0]["Plan"]),
-            expected_tree(&output.response.join_tree),
-            "{diagnostics}"
-        );
-        assert!(
-            used_leading(&diagnostics),
-            "hint was not reported used: {diagnostics}"
-        );
-        let baseline_result = results(&pg, schema, &query);
-        let hinted_result = results(&pg, schema, &output.response.hinted_sql);
-        assert_eq!(baseline_result, hinted_result);
-        persist(
-            &format!("{schema}-snapshot.json"),
-            &serde_json::to_value(&metadata).unwrap(),
-        );
-        persist(
-            &format!("{schema}-evidence.json"),
-            &json!({"versions":versions, "raw_metadata": raw, "response":output.response,
+        let (fresh, raw) = snapshot(&pg, schema, &names);
+        assert_eq!(fresh.tables.len(), names.len());
+        let frozen: PlanningSnapshot = serde_json::from_str(if schema == "public" {
+            include_str!("../fixtures/postgres/tpch-sf0.1-basic.json")
+        } else {
+            include_str!("../fixtures/postgres/job-1a-basic.json")
+        })
+        .unwrap();
+        // Saved web artifacts consume these exact committed inputs, not fresh
+        // ANALYZE results. Validate both on the nonce-owned benchmark fixture.
+        for (variant, metadata) in [("fresh", fresh), ("frozen", frozen)] {
+            let output = plan_sql(&metadata, &query).await.unwrap();
+            let (baseline_plan, _) = pg.json(schema, &format!("EXPLAIN (FORMAT JSON) {query}"));
+            let (hinted_plan, diagnostics) = pg.json(
+                schema,
+                &format!("EXPLAIN (FORMAT JSON) {}", output.response.hinted_sql),
+            );
+            assert_eq!(
+                actual_tree(&hinted_plan[0]["Plan"]),
+                expected_tree(output.response.join_tree.as_ref().unwrap()),
+                "{diagnostics}"
+            );
+            assert!(
+                used_leading(&diagnostics),
+                "hint was not reported used: {diagnostics}"
+            );
+            let baseline_result = results(&pg, schema, &query);
+            let hinted_result = results(&pg, schema, &output.response.hinted_sql);
+            assert_eq!(baseline_result, hinted_result);
+            persist(
+                &format!("{schema}-{variant}-snapshot.json"),
+                &serde_json::to_value(&metadata).unwrap(),
+            );
+            persist(
+                &format!("{schema}-{variant}-evidence.json"),
+                &json!({"versions":versions, "raw_metadata": raw, "response":output.response,
             "baseline_plan":baseline_plan, "hinted_plan":hinted_plan, "diagnostics":diagnostics,
             "result_equivalent":true, "comparison":"direct deterministic controlled-query output"}),
-        );
+            );
+        }
     }
 }

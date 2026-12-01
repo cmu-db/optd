@@ -108,10 +108,10 @@ fn ordering_alternative_survives_a_cheaper_unordered_subset_path() {
     let (chosen, _) = search::search(
         vec![vec![sequential, ordered]],
         &bundle.settings,
-        &[key()],
-        None,
+        (&[key()], None),
         |_| 100000.0,
         |_, _| 0,
+        None,
         |_, _| 1.0,
     )
     .unwrap();
@@ -126,20 +126,20 @@ fn startup_and_total_pareto_frontier_changes_the_limit_choice() {
     let (full, _) = search::search(
         leaves.clone(),
         &bundle.settings,
-        &[],
-        None,
+        (&[], None),
         |_| 100000.0,
         |_, _| 0,
+        None,
         |_, _| 1.0,
     )
     .unwrap();
     let (limited, _) = search::search(
         leaves,
         &bundle.settings,
-        &[],
-        Some(1.0),
+        (&[], Some(1.0)),
         |_| 100000.0,
         |_, _| 0,
+        None,
         |_, _| 1.0,
     )
     .unwrap();
@@ -163,10 +163,10 @@ fn parameterized_inner_requires_its_actual_outer_and_never_stands_alone() {
         search::search(
             vec![vec![parameterized.clone()]],
             &bundle.settings,
-            &[],
-            None,
+            (&[], None),
             |_| 1.0,
             |_, _| 0,
+            None,
             |_, _| 1.0
         )
         .is_err()
@@ -178,10 +178,10 @@ fn parameterized_inner_requires_its_actual_outer_and_never_stands_alone() {
     let (chosen, _) = search::search(
         vec![vec![outer], vec![inner, parameterized]],
         &bundle.settings,
-        &[],
-        None,
+        (&[], None),
         |_| 2.0,
         |_, _| 1,
+        Some(&[(1, 2)]),
         |_, _| 2.0,
     )
     .unwrap();
