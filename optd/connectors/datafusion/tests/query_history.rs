@@ -242,7 +242,10 @@ async fn full_capture_is_explicit_and_set_reset_configuration_is_live() {
     );
 }
 
-#[tokio::test]
+// The synchronous catalog DDL callback waits on another runtime. Keep a worker
+// available for SQLx connection-return tasks after failed history transactions;
+// a current-thread runtime can starve the pool until its acquire timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn history_database_failure_does_not_change_results_or_replay_writes() {
     let (runner, db, _directory) = setup(Some(QueryHistoryOptions::default())).await;
     db.execute_unprepared("DROP TABLE optd_query_instance")
@@ -261,7 +264,11 @@ async fn history_database_failure_does_not_change_results_or_replay_writes() {
     let ddl = runner
         .execute_sql_with_history("CREATE TABLE once_only AS SELECT 9 AS a")
         .await;
-    assert!(ddl.result.is_ok());
+    assert!(
+        ddl.result.is_ok(),
+        "DDL failed after history error: {:?}",
+        ddl.result.as_ref().err()
+    );
     assert!(!ddl.history.unwrap().issues.is_empty());
     assert_eq!(
         rows(runner.execute_sql("SELECT a FROM once_only").await.unwrap()),
