@@ -1062,10 +1062,10 @@ pub(crate) fn convert_expr(
                 })
             })
         }
-        ExprData::Cast { expr, ty } => Ok(DFExpr::Cast(datafusion::logical_expr::Cast {
-            expr: Box::new(convert_expr(expr, ctx, outer_refs, column_qualifiers)?),
-            data_type: ty.clone(),
-        })),
+        ExprData::Cast { expr, ty } => Ok(DFExpr::Cast(datafusion::logical_expr::Cast::new(
+            Box::new(convert_expr(expr, ctx, outer_refs, column_qualifiers)?),
+            ty.clone(),
+        ))),
         ExprData::ScalarFunction { function, args } => {
             use optd_core::ScalarFunction;
             let df_args: Vec<DFExpr> = args

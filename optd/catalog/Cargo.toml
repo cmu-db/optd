@@ -6,7 +6,7 @@ description = "Snapshot-aware catalog primitives and persistence adapters for Op
 license = "MIT"
 
 [dependencies]
-arrow-schema = "58.3.0"
+arrow-schema = "60.2.0"
 async-trait = "0.1"
 itertools = "0.14"
 optd-core = { path = "../core" }

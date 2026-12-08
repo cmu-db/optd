@@ -9,7 +9,7 @@ serde = ["dep:serde", "dep:serde_json", "arrow-schema/serde", "optd-sketches/ser
 
 [dependencies]
 anstyle = "1.0"
-arrow-schema = "58.3.0"
+arrow-schema = "60.2.0"
 fixedbitset = "0.5"
 optd-sketches = { path = "../sketches", default-features = false }
 serde = { version = "1.0", features = ["derive", "rc"], optional = true }

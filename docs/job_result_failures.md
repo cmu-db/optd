@@ -26,6 +26,28 @@ Use this command to run the enabled JOB result suite:
 cargo nextest run --release -p optd-datafusion --test slt -E 'test(/job\/results/)'
 ```
 
+## DataFusion 56 Result Expectations
+
+During the DataFusion 56 upgrade, JOB `29a`, `29b`, and `29c` returned non-NULL
+results where the old fixtures expected three NULLs. Independent execution with
+DuckDB CLI 2.0.1 against the same pinned JOB Parquet files agreed exactly with
+optd/DataFusion 56:
+
+- `29a` and `29b`: `Queen`, `Andrews, Julie`, `Shrek 2`.
+- `29c`: `Lola`, `Andrews, Julie`, `Hoodwinked!`.
+
+Those result fixtures were corrected based on agreement between engines, not
+regenerated from optd alone. This comparison does not establish why the old
+expectations were NULL.
+
+All 51 enabled result cases corresponding to changed explain snapshots were
+cross-checked with DuckDB. `15a` required quoting the alias `at` only in the
+DuckDB invocation because that name is reserved there. The disabled `19d` result
+case was not executed. The 52 refreshed explain snapshots preserve query text,
+non-join node fields, inner-join types, equality classes, and residual join
+conditions; their join structure/order and node IDs changed. Result agreement
+does not imply performance equivalence.
+
 ## Failure Summary
 
 | Status | Case | Location | Error class | Likely owner |

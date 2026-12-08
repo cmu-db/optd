@@ -125,105 +125,105 @@ SELECT explain_flat('SELECT MIN(mi_idx.info) AS rating, MIN(t.title) AS western_
 121)------"input": 15
 122)----},
 123)----{
-124)------"id": 8,
-125)------"kind": "scan",
-126)------"title": "⊞ Scan",
-127)------"table_name": "kind_type",
-128)------"columns": [
-129)--------"id(#14)",
-130)--------"kind(#15)"
-131)------]
-132)----},
-133)----{
-134)------"id": 9,
-135)------"kind": "rename",
-136)------"title": "ρ Rename(kt)",
-137)------"defs": [
-138)--------"id(#16) <- id(#14)",
-139)--------"kind(#17) <- kind(#15)"
-140)------],
-141)------"input": 8
-142)----},
-143)----{
-144)------"id": 57,
-145)------"kind": "selection",
-146)------"title": "σ Selection",
-147)------"predicate": "(kind(#17) = CAST(\"movie\" AS Utf8View))",
-148)------"input": 9
-149)----},
-150)----{
-151)------"id": 20,
-152)------"kind": "scan",
-153)------"title": "⊞ Scan",
-154)------"table_name": "title",
-155)------"columns": [
-156)--------"id(#44)",
-157)--------"title(#45)",
-158)--------"imdb_index(#46)",
-159)--------"kind_id(#47)",
-160)--------"production_year(#48)",
-161)--------"imdb_id(#49)",
-162)--------"phonetic_code(#50)",
-163)--------"episode_of_id(#51)",
-164)--------"season_nr(#52)",
-165)--------"episode_nr(#53)",
-166)--------"series_years(#54)",
-167)--------"md5sum(#55)"
-168)------]
-169)----},
-170)----{
-171)------"id": 21,
-172)------"kind": "rename",
-173)------"title": "ρ Rename(t)",
-174)------"defs": [
-175)--------"id(#56) <- id(#44)",
-176)--------"title(#57) <- title(#45)",
-177)--------"imdb_index(#58) <- imdb_index(#46)",
-178)--------"kind_id(#59) <- kind_id(#47)",
-179)--------"production_year(#60) <- production_year(#48)",
-180)--------"imdb_id(#61) <- imdb_id(#49)",
-181)--------"phonetic_code(#62) <- phonetic_code(#50)",
-182)--------"episode_of_id(#63) <- episode_of_id(#51)",
-183)--------"season_nr(#64) <- season_nr(#52)",
-184)--------"episode_nr(#65) <- episode_nr(#53)",
-185)--------"series_years(#66) <- series_years(#54)",
-186)--------"md5sum(#67) <- md5sum(#55)"
-187)------],
-188)------"input": 20
-189)----},
-190)----{
-191)------"id": 28,
-192)------"kind": "selection",
-193)------"title": "σ Selection",
-194)------"predicate": "((CAST(production_year(#60) AS Int64) > 2010) AND (((title(#57) LIKE CAST(\"%murder%\" AS Utf8View)) OR (title(#57) LIKE CAST(\"%Murder%\" AS Utf8View))) OR (title(#57) LIKE CAST(\"%Mord%\" AS Utf8View))))",
-195)------"input": 21
-196)----},
-197)----{
-198)------"id": 100,
-199)------"kind": "join",
-200)------"title": "⋈ InnerJoin",
-201)------"join_type": "Inner",
-202)------"condition": "(id(#16) = kind_id(#59))",
-203)------"outer": 57,
-204)------"inner": 28
+124)------"id": 136,
+125)------"kind": "join",
+126)------"title": "⋈ InnerJoin",
+127)------"join_type": "Inner",
+128)------"condition": "(id(#6) = info_type_id(#35))",
+129)------"outer": 78,
+130)------"inner": 40
+131)----},
+132)----{
+133)------"id": 8,
+134)------"kind": "scan",
+135)------"title": "⊞ Scan",
+136)------"table_name": "kind_type",
+137)------"columns": [
+138)--------"id(#14)",
+139)--------"kind(#15)"
+140)------]
+141)----},
+142)----{
+143)------"id": 9,
+144)------"kind": "rename",
+145)------"title": "ρ Rename(kt)",
+146)------"defs": [
+147)--------"id(#16) <- id(#14)",
+148)--------"kind(#17) <- kind(#15)"
+149)------],
+150)------"input": 8
+151)----},
+152)----{
+153)------"id": 57,
+154)------"kind": "selection",
+155)------"title": "σ Selection",
+156)------"predicate": "(kind(#17) = CAST(\"movie\" AS Utf8View))",
+157)------"input": 9
+158)----},
+159)----{
+160)------"id": 20,
+161)------"kind": "scan",
+162)------"title": "⊞ Scan",
+163)------"table_name": "title",
+164)------"columns": [
+165)--------"id(#44)",
+166)--------"title(#45)",
+167)--------"imdb_index(#46)",
+168)--------"kind_id(#47)",
+169)--------"production_year(#48)",
+170)--------"imdb_id(#49)",
+171)--------"phonetic_code(#50)",
+172)--------"episode_of_id(#51)",
+173)--------"season_nr(#52)",
+174)--------"episode_nr(#53)",
+175)--------"series_years(#54)",
+176)--------"md5sum(#55)"
+177)------]
+178)----},
+179)----{
+180)------"id": 21,
+181)------"kind": "rename",
+182)------"title": "ρ Rename(t)",
+183)------"defs": [
+184)--------"id(#56) <- id(#44)",
+185)--------"title(#57) <- title(#45)",
+186)--------"imdb_index(#58) <- imdb_index(#46)",
+187)--------"kind_id(#59) <- kind_id(#47)",
+188)--------"production_year(#60) <- production_year(#48)",
+189)--------"imdb_id(#61) <- imdb_id(#49)",
+190)--------"phonetic_code(#62) <- phonetic_code(#50)",
+191)--------"episode_of_id(#63) <- episode_of_id(#51)",
+192)--------"season_nr(#64) <- season_nr(#52)",
+193)--------"episode_nr(#65) <- episode_nr(#53)",
+194)--------"series_years(#66) <- series_years(#54)",
+195)--------"md5sum(#67) <- md5sum(#55)"
+196)------],
+197)------"input": 20
+198)----},
+199)----{
+200)------"id": 28,
+201)------"kind": "selection",
+202)------"title": "σ Selection",
+203)------"predicate": "((CAST(production_year(#60) AS Int64) > 2010) AND (((title(#57) LIKE CAST(\"%murder%\" AS Utf8View)) OR (title(#57) LIKE CAST(\"%Murder%\" AS Utf8View))) OR (title(#57) LIKE CAST(\"%Mord%\" AS Utf8View))))",
+204)------"input": 21
 205)----},
 206)----{
-207)------"id": 112,
+207)------"id": 100,
 208)------"kind": "join",
 209)------"title": "⋈ InnerJoin",
 210)------"join_type": "Inner",
-211)------"condition": "(id(#56) = movie_id(#34))",
-212)------"outer": 40,
-213)------"inner": 100
+211)------"condition": "(id(#16) = kind_id(#59))",
+212)------"outer": 57,
+213)------"inner": 28
 214)----},
 215)----{
-216)------"id": 141,
+216)------"id": 147,
 217)------"kind": "join",
 218)------"title": "⋈ InnerJoin",
 219)------"join_type": "Inner",
-220)------"condition": "(id(#6) = info_type_id(#35))",
-221)------"outer": 78,
-222)------"inner": 112
+220)------"condition": "(id(#56) = movie_id(#34))",
+221)------"outer": 136,
+222)------"inner": 100
 223)----},
 224)----{
 225)------"id": 0,
@@ -300,7 +300,7 @@ SELECT explain_flat('SELECT MIN(mi_idx.info) AS rating, MIN(t.title) AS western_
 296)------"title": "⋈ InnerJoin",
 297)------"join_type": "Inner",
 298)------"condition": "((movie_id(#24) = movie_id(#34)) AND (id(#56) = movie_id(#24)))",
-299)------"outer": 141,
+299)------"outer": 147,
 300)------"inner": 104
 301)----},
 302)----{
