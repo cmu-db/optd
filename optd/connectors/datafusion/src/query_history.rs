@@ -10,8 +10,8 @@ use datafusion::{
     sql::{
         parser::Statement as DfStatement,
         sqlparser::ast::{
-            BinaryOperator, Expr, Query, SetExpr, Statement, UnaryOperator, Value, Visit, VisitMut,
-            Visitor, VisitorMut,
+            BinaryOperator, Expr, Query, SetExpr, Statement, UnaryOperator, Value, ValueWithSpan,
+            Visit, VisitMut, Visitor, VisitorMut,
         },
     },
 };
@@ -19,8 +19,9 @@ use optd_catalog::query_history::QueryTemplate;
 use serde_json::json;
 
 /// Normalizer/serializer identity. Bump when extraction or canonical SQL changes,
-/// including incompatible changes to the pinned sqlparser 0.61 Display serializer.
-pub const NORMALIZATION_VERSION: i32 = 1;
+/// Version 2 uses DataFusion 56's sqlparser 0.63 Display serializer. Keep its
+/// fingerprints separate from version 1 (sqlparser 0.61), even when SQL is unchanged.
+pub const NORMALIZATION_VERSION: i32 = 2;
 
 /// Values extracted from a copy of the request. Callers must explicitly opt in to
 /// persisting these strings; template-only history must discard them.
@@ -31,7 +32,7 @@ pub struct NormalizedSql {
 }
 
 /// Uses the same dialect and parser limits as DataFusion. Non-query statements and
-/// existing bind parameters are conservatively unhandled in v1, not rewritten.
+/// existing bind parameters are conservatively unhandled, not rewritten.
 /// Syntax errors are returned for classification; never replace the actual query's
 /// error or attempt to execute this template.
 pub fn normalize_sql(
@@ -68,8 +69,8 @@ pub fn normalize_sql(
 struct FindBinding;
 impl Visitor for FindBinding {
     type Break = ();
-    fn pre_visit_value(&mut self, value: &Value) -> ControlFlow<Self::Break> {
-        if matches!(value, Value::Placeholder(_)) {
+    fn pre_visit_value(&mut self, value: &ValueWithSpan) -> ControlFlow<Self::Break> {
+        if matches!(value.value, Value::Placeholder(_)) {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -193,6 +194,18 @@ mod tests {
         assert_eq!(
             a.template.parameter_shape,
             json!(["integer_literal", "string_literal"])
+        );
+    }
+
+    #[test]
+    fn parser_upgrade_separates_persisted_template_identities() {
+        let current = normalize("SELECT * FROM t WHERE a = 1").unwrap();
+        assert_eq!(current.template.normalization_version, 2);
+        let mut previous = current.template.clone();
+        previous.normalization_version = 1;
+        assert_ne!(
+            current.template.fingerprint().unwrap(),
+            previous.fingerprint().unwrap()
         );
     }
 

@@ -1,0 +1,18 @@
+# DataFusion 56's SLT formatter preserves decimal scale and full precision.
+# Exercise the optd cast import/export boundary and direct physical aggregation.
+
+query RR
+SELECT CAST(1.2 AS DECIMAL(10, 2)), CAST(1234567890123.45 AS DECIMAL(20, 4));
+----
+1.20 1234567890123.4500
+
+query RR
+SELECT SUM(amount), MIN(amount)
+FROM (VALUES (CAST(1.2 AS DECIMAL(10, 2))), (CAST(2.3 AS DECIMAL(10, 2)))) AS t(amount);
+----
+3.50 1.20
+
+query R
+SELECT CAST(NULL AS DECIMAL(10, 2));
+----
+NULL

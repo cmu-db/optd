@@ -8,8 +8,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::compute::SortOptions;
-use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{Field, Metadata, Schema, SchemaRef};
 use datafusion::execution::context::SessionContext;
+use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::empty::EmptyExec;
@@ -23,12 +24,12 @@ use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
-use datafusion::physical_planner::create_aggregate_expr_and_maybe_filter;
 use datafusion_catalog::ScanArgs;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{DFSchema, DFSchemaRef, JoinSide, NullEquality, TableReference};
 use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_optimizer::simplify_expressions::ExprSimplifier;
+use datafusion_physical_expr::aggregate::LoweredAggregateBuilder;
 use datafusion_physical_expr::expressions::Column as PhysicalColumn;
 use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use optd_core::{
@@ -346,18 +347,21 @@ async fn convert_operator(
                         &ColumnQualifiers::new(),
                     )?
                     .alias(ctx.column(*column).name.clone());
-                    let (agg, filter, _) = create_aggregate_expr_and_maybe_filter(
+                    let lowered = LoweredAggregateBuilder::new(
                         &logical,
                         input.df_schema.as_ref(),
                         input_schema.as_ref(),
                         session.state().execution_props(),
-                    )?;
-                    if filter.is_some() {
+                        &PhysicalPlanningContext::default(),
+                    )
+                    .with_human_display(logical.human_display().to_string())
+                    .build()?;
+                    if lowered.filter.is_some() {
                         return Err(ToPhysicalError::Unsupported(
                             "aggregate FILTER clause".into(),
                         ));
                     }
-                    Ok(agg)
+                    Ok(lowered.aggregate)
                 })
                 .collect::<ToPhysicalResult<Vec<_>>>()?;
             let filters = vec![None; aggregate_exprs.len()];
@@ -928,10 +932,11 @@ fn physical_expr_from_logical(
     physical_schema: &Schema,
 ) -> ToPhysicalResult<Arc<dyn PhysicalExpr>> {
     let state = session.state();
-    let simplify_context = datafusion::logical_expr::simplify::SimplifyContext::default()
+    let simplify_context = datafusion::logical_expr::simplify::SimplifyContext::builder()
         .with_schema(Arc::new(input_schema.clone()))
         .with_config_options(Arc::clone(state.config_options()))
-        .with_query_execution_start_time(state.execution_props().query_execution_start_time);
+        .with_query_execution_start_time(state.execution_props().query_execution_start_time)
+        .build();
     let simplifier = ExprSimplifier::new(simplify_context);
     let logical = simplifier.simplify(logical)?;
     let physical = state.create_physical_expr(logical, input_schema)?;
@@ -944,7 +949,7 @@ fn align_physical_columns_to_schema(
 ) -> ToPhysicalResult<Arc<dyn PhysicalExpr>> {
     Ok(expr
         .transform_down(|expr| {
-            if let Some(column) = expr.as_any().downcast_ref::<PhysicalColumn>() {
+            if let Some(column) = expr.downcast_ref::<PhysicalColumn>() {
                 let index = column.index();
                 let physical_name = physical_schema.field(index).name();
                 Ok(Transformed::yes(
@@ -1157,7 +1162,7 @@ fn join_filter(
         fields.push(right.exec.schema().field(idx).clone());
         right_indices.push(idx);
     }
-    let df_schema = DFSchema::new_with_metadata(qualified, Default::default())?;
+    let df_schema = DFSchema::new_with_metadata(qualified, Metadata::default())?;
     let schema = Arc::new(Schema::new(fields));
     let expression = physical_expr(expr, ctx, catalog, session, &df_schema, &schema)?;
     let column_indices = left_indices
@@ -1279,7 +1284,7 @@ fn df_schema_for_columns(
         .collect::<Vec<_>>();
     Ok(Arc::new(DFSchema::new_with_metadata(
         qualified_fields,
-        Default::default(),
+        Metadata::default(),
     )?))
 }
 

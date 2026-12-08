@@ -757,7 +757,7 @@ fn convert_expr(
         },
         DFExpr::Cast(cast) => ExprData::Cast {
             expr: convert_expr(&cast.expr, ctx, bindings)?,
-            ty: cast.data_type.clone(),
+            ty: cast.field.data_type().clone(),
         },
         DFExpr::Alias(alias) => {
             // Strip the alias — optd doesn't have named expressions.

@@ -1,5 +1,4 @@
 use std::{
-    any::Any,
     process::Command,
     sync::{
         Arc,
@@ -352,9 +351,6 @@ struct GatedSchema {
 }
 #[async_trait::async_trait]
 impl SchemaProvider for GatedSchema {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn table_names(&self) -> Vec<String> {
         self.inner.table_names()
     }

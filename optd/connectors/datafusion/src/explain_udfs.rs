@@ -123,9 +123,6 @@ impl<T> std::hash::Hash for IgnoredForEq<T> {
 }
 
 impl ScalarUDFImpl for ExplainUdf {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
     fn name(&self) -> &str {
         self.name
     }
