@@ -224,82 +224,82 @@ SELECT explain_flat('SELECT MIN(cn1.name) AS first_company, MIN(cn2.name) AS sec
 220)------"input": 30
 221)----},
 222)----{
-223)------"id": 17,
-224)------"kind": "scan",
-225)------"title": "⊞ Scan",
-226)------"table_name": "link_type",
-227)------"columns": [
-228)--------"id(#44)",
-229)--------"link(#45)"
-230)------]
-231)----},
-232)----{
-233)------"id": 18,
-234)------"kind": "rename",
-235)------"title": "ρ Rename(lt)",
-236)------"defs": [
-237)--------"id(#46) <- id(#44)",
-238)--------"link(#47) <- link(#45)"
-239)------],
-240)------"input": 17
-241)----},
-242)----{
-243)------"id": 104,
-244)------"kind": "selection",
-245)------"title": "σ Selection",
-246)------"predicate": "((link(#47) = CAST(\"sequel\" AS Utf8View)) OR (link(#47) = CAST(\"follows\" AS Utf8View)) OR (link(#47) = CAST(\"followed by\" AS Utf8View)))",
-247)------"input": 18
-248)----},
-249)----{
-250)------"id": 32,
-251)------"kind": "scan",
-252)------"title": "⊞ Scan",
-253)------"table_name": "movie_link",
-254)------"columns": [
-255)--------"id(#88)",
-256)--------"movie_id(#89)",
-257)--------"linked_movie_id(#90)",
-258)--------"link_type_id(#91)"
-259)------]
-260)----},
-261)----{
-262)------"id": 33,
-263)------"kind": "rename",
-264)------"title": "ρ Rename(ml)",
-265)------"defs": [
-266)--------"id(#92) <- id(#88)",
-267)--------"movie_id(#93) <- movie_id(#89)",
-268)--------"linked_movie_id(#94) <- linked_movie_id(#90)",
-269)--------"link_type_id(#95) <- link_type_id(#91)"
-270)------],
-271)------"input": 32
-272)----},
-273)----{
-274)------"id": 212,
-275)------"kind": "join",
-276)------"title": "⋈ InnerJoin",
-277)------"join_type": "Inner",
-278)------"condition": "(id(#46) = link_type_id(#95))",
-279)------"outer": 104,
-280)------"inner": 33
+223)------"id": 362,
+224)------"kind": "join",
+225)------"title": "⋈ InnerJoin",
+226)------"join_type": "Inner",
+227)------"condition": "(id(#34) = info_type_id(#85))",
+228)------"outer": 146,
+229)------"inner": 65
+230)----},
+231)----{
+232)------"id": 17,
+233)------"kind": "scan",
+234)------"title": "⊞ Scan",
+235)------"table_name": "link_type",
+236)------"columns": [
+237)--------"id(#44)",
+238)--------"link(#45)"
+239)------]
+240)----},
+241)----{
+242)------"id": 18,
+243)------"kind": "rename",
+244)------"title": "ρ Rename(lt)",
+245)------"defs": [
+246)--------"id(#46) <- id(#44)",
+247)--------"link(#47) <- link(#45)"
+248)------],
+249)------"input": 17
+250)----},
+251)----{
+252)------"id": 104,
+253)------"kind": "selection",
+254)------"title": "σ Selection",
+255)------"predicate": "((link(#47) = CAST(\"sequel\" AS Utf8View)) OR (link(#47) = CAST(\"follows\" AS Utf8View)) OR (link(#47) = CAST(\"followed by\" AS Utf8View)))",
+256)------"input": 18
+257)----},
+258)----{
+259)------"id": 32,
+260)------"kind": "scan",
+261)------"title": "⊞ Scan",
+262)------"table_name": "movie_link",
+263)------"columns": [
+264)--------"id(#88)",
+265)--------"movie_id(#89)",
+266)--------"linked_movie_id(#90)",
+267)--------"link_type_id(#91)"
+268)------]
+269)----},
+270)----{
+271)------"id": 33,
+272)------"kind": "rename",
+273)------"title": "ρ Rename(ml)",
+274)------"defs": [
+275)--------"id(#92) <- id(#88)",
+276)--------"movie_id(#93) <- movie_id(#89)",
+277)--------"linked_movie_id(#94) <- linked_movie_id(#90)",
+278)--------"link_type_id(#95) <- link_type_id(#91)"
+279)------],
+280)------"input": 32
 281)----},
 282)----{
-283)------"id": 287,
+283)------"id": 212,
 284)------"kind": "join",
 285)------"title": "⋈ InnerJoin",
 286)------"join_type": "Inner",
-287)------"condition": "(linked_movie_id(#94) = movie_id(#84))",
-288)------"outer": 65,
-289)------"inner": 212
+287)------"condition": "(id(#46) = link_type_id(#95))",
+288)------"outer": 104,
+289)------"inner": 33
 290)----},
 291)----{
-292)------"id": 367,
+292)------"id": 385,
 293)------"kind": "join",
 294)------"title": "⋈ InnerJoin",
 295)------"join_type": "Inner",
-296)------"condition": "(id(#34) = info_type_id(#85))",
-297)------"outer": 146,
-298)------"inner": 287
+296)------"condition": "(linked_movie_id(#94) = movie_id(#84))",
+297)------"outer": 362,
+298)------"inner": 212
 299)----},
 300)----{
 301)------"id": 3371,
@@ -308,7 +308,7 @@ SELECT explain_flat('SELECT MIN(cn1.name) AS first_company, MIN(cn2.name) AS sec
 304)------"join_type": "Inner",
 305)------"condition": "(id(#108) = movie_id(#93))",
 306)------"outer": 3102,
-307)------"inner": 367
+307)------"inner": 385
 308)----},
 309)----{
 310)------"id": 13193,
