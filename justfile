@@ -28,6 +28,8 @@ job_data_dir := env_var_or_default("JOB_DATA_DIR", "optd/connectors/datafusion/d
 help:
     @printf '%s\n' \
         'Build and verification:' \
+        '  just setup [dataset]      Check tools and fetch verified fixtures (all by default, or job or tpch)' \
+        '  just smoke-test           Run core cost tests and one SLT per dataset (run just setup first)' \
         '  just build-binaries       Build all DataFusion connector binaries in release mode' \
         '  just test                 Run the release-mode workspace test suite' \
         '  just test-core            Run optd-core tests' \
@@ -68,6 +70,44 @@ help:
         '  POSTGRES_EXTRA_ARGS="--limit 5 --resume --continue-on-error" just regression-postgres' \
         '  NORMALIZATION=none|wrappers|row-preserving|joins|all just regression-compare' \
         '  PLOT_PYTHON="conda run -n c0bench python" just regression-compare'
+
+# Check tools and fetch verified fixtures for all, job, or tpch.
+setup dataset='all': test-prerequisites
+    scripts/setup_test_data.sh {{quote(dataset)}}
+
+# Run core cost tests and one SLT per dataset. Run just setup first.
+smoke-test: test-prerequisites
+    RUSTUP_AUTO_INSTALL=0 {{cargo}} nextest run --locked --release --no-tests fail -p optd-core --lib -E 'test(cost::tests)'
+    RUSTUP_AUTO_INSTALL=0 {{cargo}} nextest run --locked --release --no-tests fail -p optd-datafusion --test slt -E 'test(=tests/slt/tpch/results/q1.slt)'
+    RUSTUP_AUTO_INSTALL=0 {{cargo}} nextest run --locked --release --no-tests fail -p optd-datafusion --test slt -E 'test(=tests/slt/job/explain_flat/1b.slt)'
+
+[private]
+test-prerequisites:
+    #!/bin/sh
+    set -eu
+    export RUSTUP_AUTO_INSTALL=0
+    fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+    command -v rustup >/dev/null || fail 'Install rustup from https://rustup.rs/ and add its bin directory to PATH.'
+    toolchain=$(awk -F '"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2; exit }' rust-toolchain.toml)
+    [ -n "$toolchain" ] || fail 'Set the pinned Rust channel in rust-toolchain.toml.'
+    pinned_rustc=$(rustup which --toolchain "$toolchain" rustc 2>/dev/null) || fail "Install the Rust version pinned in rust-toolchain.toml: rustup toolchain install $toolchain"
+    [ "$(rustup which rustc 2>/dev/null)" = "$pinned_rustc" ] || fail "Remove Rust overrides so rust-toolchain.toml selects $toolchain. Check RUSTUP_TOOLCHAIN and rustup override list."
+    {{cargo}} --version >/dev/null 2>&1 || fail "Add Cargo to PATH or run: rustup component add cargo --toolchain $toolchain"
+
+    protoc=${PROTOC-protoc}
+    version=$("$protoc" --version 2>/dev/null) || fail 'Install protoc 3.15 or newer with its standard protobuf includes. Add protoc to PATH or set PROTOC.'
+    printf '%s\n' "$version" | awk -F '[ .]+' '$1 == "libprotoc" { ok = $2 + 0 > 3 || ($2 + 0 == 3 && $3 + 0 >= 15) } END { exit !ok }' \
+        || fail "Install protoc 3.15 or newer. Found $version."
+    set --
+    if [ "${PROTOC_INCLUDE+x}" ]; then
+        [ -d "$PROTOC_INCLUDE" ] || fail 'Set PROTOC_INCLUDE to the directory containing google/protobuf, or unset it.'
+        set -- "-I$PROTOC_INCLUDE"
+    fi
+    "$protoc" "$@" --descriptor_set_out=/dev/null google/protobuf/any.proto google/protobuf/empty.proto >/dev/null 2>&1 \
+        || fail 'Install the standard protobuf includes for protoc or set PROTOC_INCLUDE to the directory containing google/protobuf.'
+
+    {{cargo}} nextest --version >/dev/null 2>&1 || fail 'Install cargo-nextest: cargo install cargo-nextest --locked'
 
 # Build all DataFusion connector binaries in release mode.
 build: build-binaries

@@ -25,6 +25,8 @@ jobs:
     name: ubuntu / rust-toolchain / workspace
     steps:
       - uses: actions/checkout@v4
+      - name: Test fixture setup offline
+        run: ./scripts/test_setup_test_data.sh
       - name: Read Rust toolchain
         id: rust-toolchain
         run: echo "toolchain=$(rustup show active-toolchain | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -40,14 +42,12 @@ jobs:
           tool: nextest
       - uses: Swatinem/rust-cache@v2
       - name: Cache TPC-H data
-        id: cache-tpch
         uses: actions/cache@v4
         with:
           path: optd/connectors/datafusion/data/tpch/sf-0.1
-          key: ${{ runner.os }}-hf-tpch-sf-0.1-${{ hashFiles('scripts/download_tpch_hf.sh') }}
-      - name: Download TPC-H data
-        if: steps.cache-tpch.outputs.cache-hit != 'true'
-        run: bash ./scripts/download_tpch_hf.sh
+          key: ${{ runner.os }}-hf-tpch-sf-0.1-${{ hashFiles('scripts/setup_test_data.sh', 'scripts/tpch.sha256') }}
+      - name: Set up and verify TPC-H data
+        run: ./scripts/setup_test_data.sh tpch
       - name: cargo nextest
         run: cargo nextest run --workspace --locked -E 'not binary(slt) and not (package(optd-catalog) and test(/^postgres_/))'
 
@@ -119,21 +119,19 @@ jobs:
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Install cargo-nextest
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
+      - name: Install just and cargo-nextest
         uses: taiki-e/install-action@v2
         with:
-          tool: nextest
+          tool: just,nextest
       - uses: Swatinem/rust-cache@v2
       - name: Cache TPC-H data
-        id: cache-tpch
         uses: actions/cache@v4
         with:
           path: optd/connectors/datafusion/data/tpch/sf-0.1
-          key: ${{ runner.os }}-hf-tpch-sf-0.1-${{ hashFiles('scripts/download_tpch_hf.sh') }}
-      - name: Download TPC-H data
-        if: steps.cache-tpch.outputs.cache-hit != 'true'
-        run: bash ./scripts/download_tpch_hf.sh
+          key: ${{ runner.os }}-hf-tpch-sf-0.1-${{ hashFiles('scripts/setup_test_data.sh', 'scripts/tpch.sha256') }}
+      - name: Set up and verify TPC-H data
+        run: just setup tpch
       - name: cargo nextest slt features
         run: cargo nextest run --release -p optd-datafusion --test slt --locked -E 'test(/tests\/slt\/features\//)'
       - name: cargo nextest tpch
@@ -163,14 +161,12 @@ jobs:
         run: cargo llvm-cov clean --workspace
       - uses: Swatinem/rust-cache@v2
       - name: Cache TPC-H data
-        id: cache-tpch
         uses: actions/cache@v4
         with:
           path: optd/connectors/datafusion/data/tpch/sf-0.1
-          key: ${{ runner.os }}-hf-tpch-sf-0.1-${{ hashFiles('scripts/download_tpch_hf.sh') }}
-      - name: Download TPC-H data
-        if: steps.cache-tpch.outputs.cache-hit != 'true'
-        run: bash ./scripts/download_tpch_hf.sh
+          key: ${{ runner.os }}-hf-tpch-sf-0.1-${{ hashFiles('scripts/setup_test_data.sh', 'scripts/tpch.sha256') }}
+      - name: Set up and verify TPC-H data
+        run: ./scripts/setup_test_data.sh tpch
       - name: cargo llvm-cov rust tests
         run: cargo llvm-cov nextest --workspace --locked -E 'not binary(slt) and not (package(optd-catalog) and test(/^postgres_/))' --no-report
       - name: cargo llvm-cov tpch explain

@@ -129,10 +129,10 @@ docker exec "${container}" pg_isready -q -U "${user}" -d "${database}" || {
 
 if [[ "${download}" == true ]]; then
     case "${suite}" in
-        all|tpch) scripts/download_tpch_hf.sh "${tpch_data_dir}" ;;
+        all|tpch) scripts/setup_test_data.sh tpch "${tpch_data_dir}" ;;
     esac
     case "${suite}" in
-        all|job) scripts/download_job_hf.sh "${job_data_dir}" ;;
+        all|job) scripts/setup_test_data.sh job "${job_data_dir}" ;;
     esac
 fi
 
