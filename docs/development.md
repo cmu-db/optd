@@ -3,6 +3,9 @@
 This document contains contributor details that are useful for implementation work but too specific
 to load as repository-wide agent instructions.
 
+For a new checkout, follow the [local test setup](../README.md#run-local-tests). Run `just setup`
+before `just smoke-test`. To run only core tests, skip the benchmark data download.
+
 ## Workspace
 
 The workspace uses Rust 2024 with the pinned toolchain in `rust-toolchain.toml`.

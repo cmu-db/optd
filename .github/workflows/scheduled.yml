@@ -6,7 +6,8 @@ on:
   pull_request:
     types: [labeled, synchronize, reopened]
   schedule:
-    - cron: '7 7 * * *'
+    - cron: '7 7 * * 1' # Monday tests onboarding without restored caches.
+    - cron: '7 7 * * 0,2-6'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
@@ -80,6 +81,8 @@ jobs:
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-slt')
     runs-on: ubuntu-latest
     name: ubuntu / rust-toolchain / slt / full
+    env:
+      COLD_START: ${{ github.event.schedule == '7 7 * * 1' }}
     steps:
       - uses: actions/checkout@v4
       - name: Read Rust toolchain
@@ -90,25 +93,28 @@ jobs:
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Install cargo-nextest
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libprotobuf-dev
+      - name: Install just and cargo-nextest
         uses: taiki-e/install-action@v2
         with:
-          tool: nextest
+          tool: just,nextest
       - uses: Swatinem/rust-cache@v2
+        if: env.COLD_START != 'true'
       - name: Cache TPC-H data
+        if: env.COLD_START != 'true'
         uses: actions/cache@v4
         with:
           path: optd/connectors/datafusion/data/tpch/sf-0.1
           key: ${{ runner.os }}-hf-tpch-sf-0.1-${{ hashFiles('scripts/setup_test_data.sh', 'scripts/tpch.sha256') }}
-      - name: Set up and verify TPC-H data
-        run: ./scripts/setup_test_data.sh tpch
       - name: Cache JOB Parquet data
+        if: env.COLD_START != 'true'
         uses: actions/cache@v4
         with:
           path: optd/connectors/datafusion/data/job
           key: ${{ runner.os }}-hf-job-${{ hashFiles('scripts/setup_test_data.sh', 'scripts/job.sha256') }}
-      - name: Download and verify JOB data
-        run: ./scripts/setup_test_data.sh job
+      - name: Verify contributor setup
+        run: |
+          just setup
+          just smoke-test
       - name: cargo nextest full SLT
         run: cargo nextest run --release -p optd-datafusion --test slt --locked
