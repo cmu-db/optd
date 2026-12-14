@@ -38,14 +38,12 @@ jobs:
           tool: nextest
       - uses: Swatinem/rust-cache@v2
       - name: Cache TPC-H data
-        id: cache-tpch
         uses: actions/cache@v4
         with:
           path: optd/connectors/datafusion/data/tpch/sf-0.1
-          key: ${{ runner.os }}-hf-tpch-sf-0.1-${{ hashFiles('scripts/download_tpch_hf.sh') }}
-      - name: Download TPC-H data
-        if: steps.cache-tpch.outputs.cache-hit != 'true'
-        run: bash ./scripts/download_tpch_hf.sh
+          key: ${{ runner.os }}-hf-tpch-sf-0.1-${{ hashFiles('scripts/setup_test_data.sh', 'scripts/tpch.sha256') }}
+      - name: Set up and verify TPC-H data
+        run: ./scripts/setup_test_data.sh tpch
       - name: cargo nextest
         run: cargo nextest run --workspace --locked -E 'not binary(slt) and not (package(optd-catalog) and test(/^postgres_/))'
 
@@ -67,14 +65,12 @@ jobs:
         run: cargo update
       - uses: Swatinem/rust-cache@v2
       - name: Cache TPC-H data
-        id: cache-tpch
         uses: actions/cache@v4
         with:
           path: optd/connectors/datafusion/data/tpch/sf-0.1
-          key: ${{ runner.os }}-hf-tpch-sf-0.1-${{ hashFiles('scripts/download_tpch_hf.sh') }}
-      - name: Download TPC-H data
-        if: steps.cache-tpch.outputs.cache-hit != 'true'
-        run: bash ./scripts/download_tpch_hf.sh
+          key: ${{ runner.os }}-hf-tpch-sf-0.1-${{ hashFiles('scripts/setup_test_data.sh', 'scripts/tpch.sha256') }}
+      - name: Set up and verify TPC-H data
+        run: ./scripts/setup_test_data.sh tpch
       - name: cargo nextest
         run: cargo nextest run --workspace --locked -E 'not binary(slt) and not (package(optd-catalog) and test(/^postgres_/))'
         env:
@@ -101,22 +97,18 @@ jobs:
           tool: nextest
       - uses: Swatinem/rust-cache@v2
       - name: Cache TPC-H data
-        id: cache-tpch
         uses: actions/cache@v4
         with:
           path: optd/connectors/datafusion/data/tpch/sf-0.1
-          key: ${{ runner.os }}-hf-tpch-sf-0.1-${{ hashFiles('scripts/download_tpch_hf.sh') }}
-      - name: Download TPC-H data
-        if: steps.cache-tpch.outputs.cache-hit != 'true'
-        run: bash ./scripts/download_tpch_hf.sh
+          key: ${{ runner.os }}-hf-tpch-sf-0.1-${{ hashFiles('scripts/setup_test_data.sh', 'scripts/tpch.sha256') }}
+      - name: Set up and verify TPC-H data
+        run: ./scripts/setup_test_data.sh tpch
       - name: Cache JOB Parquet data
-        id: cache-job
         uses: actions/cache@v4
         with:
           path: optd/connectors/datafusion/data/job
-          key: ${{ runner.os }}-hf-job-${{ hashFiles('scripts/download_job_hf.sh') }}
-      - name: Download JOB data
-        if: steps.cache-job.outputs.cache-hit != 'true'
-        run: bash ./scripts/download_job_hf.sh
+          key: ${{ runner.os }}-hf-job-${{ hashFiles('scripts/setup_test_data.sh', 'scripts/job.sha256') }}
+      - name: Download and verify JOB data
+        run: ./scripts/setup_test_data.sh job
       - name: cargo nextest full SLT
         run: cargo nextest run --release -p optd-datafusion --test slt --locked

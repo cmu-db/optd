@@ -6,7 +6,7 @@ use datafusion::prelude::SessionContext;
 use datafusion_sqllogictest::{DFSqlLogicTestError, TestContext};
 use optd_datafusion::config::OptdExtensionConfig;
 use optd_datafusion::runner::OptdRunner;
-use optd_datafusion::setup::{setup_job_session, setup_tpch_session};
+use optd_datafusion::setup::{JOB_DATA_DIR, TPCH_DATA_DIR, setup_job_session, setup_tpch_session};
 #[cfg(not(feature = "duckdb"))]
 use optd_datafusion::slt_reference::duckdb_feature_error;
 use optd_datafusion::slt_reference::{
@@ -188,14 +188,53 @@ fn update_slt(path: impl AsRef<Path>, expected_engine: ExpectedEngine) -> Result
     result
 }
 
+fn check_fixtures(dataset: &str, dir: &str, manifest: &str) -> Result<(), Failed> {
+    let dir = Path::new(dir);
+    let receipt = dir.join(".verified.sha256");
+    let stale = || {
+        Failed::from(format!(
+            "Missing, unverified or stale fixtures in {}. Run ./scripts/setup_test_data.sh {dataset} from the repository root.",
+            dir.display()
+        ))
+    };
+    if dir.is_symlink()
+        || receipt.is_symlink()
+        || fs::read_to_string(&receipt).as_deref().ok() != Some(manifest)
+    {
+        return Err(stale());
+    }
+    let verified = receipt
+        .metadata()
+        .and_then(|m| m.modified())
+        .map_err(|_| stale())?;
+    for line in manifest.lines() {
+        let (_, file) = line.split_once("  ").ok_or_else(stale)?;
+        let meta = dir.join(file).symlink_metadata().map_err(|_| stale())?;
+        if !meta.is_file() || meta.modified().map_err(|_| stale())? > verified {
+            return Err(stale());
+        }
+    }
+    Ok(())
+}
+
 async fn session_for_slt_file(
     path: &Path,
 ) -> Result<(SessionContext, Option<TestContext>), Failed> {
     let session = if path.components().any(|c| c.as_os_str() == "tpch") {
+        check_fixtures(
+            "tpch",
+            TPCH_DATA_DIR,
+            include_str!("../../../../scripts/tpch.sha256"),
+        )?;
         setup_tpch_session()
             .await
             .map_err(|e| Failed::from(e.to_string()))?
     } else if path.components().any(|c| c.as_os_str() == "job") {
+        check_fixtures(
+            "job",
+            JOB_DATA_DIR,
+            include_str!("../../../../scripts/job.sha256"),
+        )?;
         setup_job_session()
             .await
             .map_err(|e| Failed::from(e.to_string()))?

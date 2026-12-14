@@ -3,7 +3,7 @@
 //! Download the pinned data with:
 //!
 //! ```text
-//! ./scripts/download_tpch_hf.sh
+//! ./scripts/setup_test_data.sh
 //! ```
 
 use std::path::PathBuf;
@@ -56,7 +56,7 @@ pub async fn register_tpch_tables(ctx: &SessionContext) -> DFResult<()> {
         TPCH_TABLES,
         TPCH_DATA_DIR,
         "TPC-H",
-        "./scripts/download_tpch_hf.sh",
+        "./scripts/setup_test_data.sh tpch",
     )
     .await
 }
@@ -75,7 +75,7 @@ pub async fn register_job_tables(ctx: &SessionContext) -> DFResult<()> {
         JOB_TABLES,
         JOB_DATA_DIR,
         "JOB",
-        "./scripts/download_job_hf.sh",
+        "./scripts/setup_test_data.sh job",
     )
     .await
 }
@@ -85,7 +85,7 @@ async fn register_parquet_tables(
     tables: &[&str],
     data_dir: &str,
     dataset_name: &str,
-    generate_command: &str,
+    setup_command: &str,
 ) -> DFResult<()> {
     for table in tables {
         let path = parquet_path(data_dir, table);
@@ -93,7 +93,7 @@ async fn register_parquet_tables(
             return Err(DataFusionError::External(Box::new(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!(
-                    "missing {dataset_name} parquet data at {}. Generate it with: {generate_command}",
+                    "missing {dataset_name} parquet data at {}. Run {setup_command} from the repository root.",
                     path.display(),
                 ),
             ))));

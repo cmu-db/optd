@@ -7,7 +7,7 @@ JOB_TITLE="$ROOT_DIR/optd/connectors/datafusion/data/job/title.parquet"
 
 if [[ ! -f "$JOB_TITLE" ]]; then
     echo "Missing JOB data at $JOB_TITLE" >&2
-    echo "Generate it with: ./scripts/download_job_hf.sh" >&2
+    echo "Run ./scripts/setup_test_data.sh job" >&2
     exit 1
 fi
 

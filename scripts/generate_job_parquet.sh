@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-output_dir="${1:-optd/connectors/datafusion/data/job}"
+output_dir="${1:-optd/connectors/datafusion/data/job-generated}"
 work_dir="${2:-optd/connectors/datafusion/data/job-source}"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 schema_sql="${repo_root}/scripts/job_schema_duckdb.sql"

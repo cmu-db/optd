@@ -22,7 +22,7 @@ The DataFusion sqllogictest TPC-H suite reads local Parquet files instead of gen
 test time. Download the same pinned Parquet files used by CI:
 
 ```sh
-./scripts/download_tpch_hf.sh
+./scripts/setup_test_data.sh tpch
 ```
 
 The downloaded `optd/connectors/datafusion/data/` contents are ignored by git.

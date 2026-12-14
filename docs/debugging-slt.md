@@ -5,6 +5,9 @@ verification selection, see `docs/development.md`.
 
 ## Reproduce Narrowly
 
+For JOB or TPC-H, run `./scripts/setup_test_data.sh job` or `./scripts/setup_test_data.sh tpch`
+first. A [fixture mismatch](data_generation.md) can change both query results and EXPLAIN output.
+
 Run SLT in release mode because debug execution is slow. Start with the narrowest file or filter that
 reproduces the behavior:
 

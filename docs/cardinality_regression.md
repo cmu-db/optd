@@ -76,7 +76,7 @@ Download the benchmark data first, then point the command at one `.sql`/`.slt` f
 For SLT files, the first `query` block is measured.
 
 ```sh
-./scripts/download_tpch_hf.sh
+./scripts/setup_test_data.sh tpch
 DATASET=tpch \
   TPCH_QUERIES=optd/connectors/datafusion/tests/slt/tpch/results \
   OPTD_OUTPUT=target/cardinality-regression/tpch \
@@ -85,7 +85,7 @@ DATASET=tpch \
 
 Set `OPTD_EXTRA_ARGS="--limit N --target-partitions N"` for a smoke run or to control DataFusion
 execution parallelism. JOB uses `DATASET=job`, `JOB_QUERIES`, and requires
-`./scripts/download_job_hf.sh`. With `DATASET=all` (the default), the combined report adds a `suite`
+`./scripts/setup_test_data.sh job`. With `DATASET=all` (the default), the combined report adds a `suite`
 field to every measurement so identically named queries remain distinguishable. The `just` workflow
 uses `optd_cardinality_regression.py` to execute each query in an isolated child process, checkpoint
 `report.json` after every success, and resume completed `(suite, query)` pairs. This prevents one

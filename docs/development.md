@@ -47,7 +47,7 @@ numeric results or weakening comparisons.
 
 Builds need `protoc` with proto3 optional-field support (3.15 or newer), including
 its standard protobuf includes. Benchmark tests need the pinned fixtures from
-`scripts/download_tpch_hf.sh` and, for full SLTs, `scripts/download_job_hf.sh`.
+`./scripts/setup_test_data.sh tpch` or, for full SLTs, `./scripts/setup_test_data.sh`.
 PostgreSQL catalog tests require `OPTD_TEST_POSTGRES_URL` pointing to a disposable
 local instance; without it, report those tests as unverified, not PostgreSQL coverage.
 
@@ -76,9 +76,11 @@ cargo test -p optd-core
 cargo test -p optd-core --no-default-features
 ```
 
-DataFusion and workspace tests:
+DataFusion and workspace tests. Prepare the [pinned fixtures](data_generation.md) before running
+full SLTs. Rerun setup to verify existing files before investigating snapshot differences.
 
 ```sh
+./scripts/setup_test_data.sh
 cargo nextest run --release -p optd-datafusion --test slt
 cargo nextest run --release --workspace
 ```
