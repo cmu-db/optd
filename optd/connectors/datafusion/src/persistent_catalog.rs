@@ -1,7 +1,6 @@
 //! DataFusion catalog providers that mirror DDL into `optd-catalog`.
 
 use std::{
-    any::Any,
     fmt,
     future::Future,
     sync::{
@@ -47,9 +46,7 @@ pub(crate) fn persistent_binding(
     name: &str,
 ) -> Option<PersistentBinding> {
     let provider = session.catalog(name)?;
-    let persistent = provider
-        .as_any()
-        .downcast_ref::<PersistentCatalogProvider>()?;
+    let persistent = provider.downcast_ref::<PersistentCatalogProvider>()?;
     Some(PersistentBinding {
         db: persistent.db.clone(),
         catalog_id: persistent.catalog_id,
@@ -87,7 +84,7 @@ pub async fn install_persistent_catalog(
     let inner = session.catalog(catalog_name).ok_or_else(|| {
         DataFusionError::Execution(format!("DataFusion catalog '{catalog_name}' not found"))
     })?;
-    if let Some(persistent) = inner.as_any().downcast_ref::<PersistentCatalogProvider>() {
+    if let Some(persistent) = inner.downcast_ref::<PersistentCatalogProvider>() {
         register_statistics_udfs(session, catalog_name, persistent.db.clone());
         return Ok(());
     }
@@ -136,7 +133,6 @@ pub fn idempotent_import_guard(
         DataFusionError::Execution(format!("DataFusion catalog '{catalog_name}' not found"))
     })?;
     let persistent = current
-        .as_any()
         .downcast_ref::<PersistentCatalogProvider>()
         .ok_or_else(|| {
             DataFusionError::Execution(format!(
@@ -169,7 +165,7 @@ pub fn uninstall_persistent_catalog(
     let current = session.catalog(catalog_name).ok_or_else(|| {
         DataFusionError::Execution(format!("DataFusion catalog '{catalog_name}' not found"))
     })?;
-    let Some(persistent) = current.as_any().downcast_ref::<PersistentCatalogProvider>() else {
+    let Some(persistent) = current.downcast_ref::<PersistentCatalogProvider>() else {
         return Ok(false);
     };
     session.register_catalog(catalog_name, Arc::clone(&persistent.inner));
@@ -207,10 +203,6 @@ impl fmt::Debug for PersistentCatalogProvider {
 }
 
 impl CatalogProvider for PersistentCatalogProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn schema_names(&self) -> Vec<String> {
         self.inner.schema_names()
     }
@@ -383,10 +375,6 @@ impl SchemaProvider for PersistentSchemaProvider {
         self.inner.owner_name()
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn table_names(&self) -> Vec<String> {
         self.inner.table_names()
     }
@@ -409,7 +397,7 @@ impl SchemaProvider for PersistentSchemaProvider {
         let previous = self
             .inner
             .register_table(name.clone(), Arc::clone(&table))?;
-        let storage = if table.as_any().is::<ListingTable>() {
+        let storage = if table.is::<ListingTable>() {
             BaseTableStorage::Files
         } else {
             BaseTableStorage::Relational
@@ -1110,14 +1098,35 @@ mod tests {
             "INSERT INTO numbers VALUES (2)",
             "UPDATE numbers SET x = 3 WHERE x = 2",
             "DELETE FROM numbers WHERE x = 3",
+            "INSERT OVERWRITE numbers VALUES (2)",
         ] {
             session.sql(sql).await.unwrap().collect().await.unwrap();
         }
-        for sql in [
-            "INSERT OVERWRITE numbers VALUES (2)",
-            "TRUNCATE TABLE numbers",
-        ] {
-            let result = match session.sql(sql).await {
+        let overwritten = session
+            .sql("SELECT CAST(x AS BIGINT) FROM numbers")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            overwritten
+                .iter()
+                .map(|batch| batch.num_rows())
+                .sum::<usize>(),
+            1
+        );
+        assert_eq!(
+            overwritten[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            2
+        );
+        {
+            let result = match session.sql("TRUNCATE TABLE numbers").await {
                 Ok(frame) => frame.collect().await,
                 Err(error) => Err(error),
             };
@@ -1199,9 +1208,6 @@ mod tests {
     }
 
     impl datafusion_catalog::CatalogProvider for CountingCatalog {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
         fn schema_names(&self) -> Vec<String> {
             self.inner.schema_names()
         }

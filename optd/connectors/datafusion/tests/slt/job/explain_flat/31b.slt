@@ -374,84 +374,84 @@ SELECT explain_flat('SELECT MIN(mi.info) AS movie_budget, MIN(mi_idx.info) AS mo
 370)------"inner": 188
 371)----},
 372)----{
-373)------"id": 5588,
-374)------"kind": "join",
-375)------"title": "⋈ InnerJoin",
-376)------"join_type": "Inner",
-377)------"condition": "((movie_id(#9) = movie_id(#76)) AND (movie_id(#58) = movie_id(#76)) AND (movie_id(#76) = movie_id(#48)) AND (id(#108) = movie_id(#58)) AND (id(#108) = movie_id(#9)) AND (id(#108) = movie_id(#48)))",
-378)------"outer": 3928,
-379)------"inner": 1764
-380)----},
-381)----{
-382)------"id": 8,
-383)------"kind": "scan",
-384)------"title": "⊞ Scan",
-385)------"table_name": "info_type",
-386)------"columns": [
-387)--------"id(#32)",
-388)--------"info(#33)"
-389)------]
-390)----},
-391)----{
-392)------"id": 9,
-393)------"kind": "rename",
-394)------"title": "ρ Rename(it2)",
-395)------"defs": [
-396)--------"id(#34) <- id(#32)",
-397)--------"info(#35) <- info(#33)"
-398)------],
-399)------"input": 8
-400)----},
-401)----{
-402)------"id": 98,
-403)------"kind": "selection",
-404)------"title": "σ Selection",
-405)------"predicate": "(info(#35) = CAST(\"votes\" AS Utf8View))",
-406)------"input": 9
-407)----},
-408)----{
-409)------"id": 20,
-410)------"kind": "scan",
-411)------"title": "⊞ Scan",
-412)------"table_name": "movie_info_idx",
-413)------"columns": [
-414)--------"id(#62)",
-415)--------"movie_id(#63)",
-416)--------"info_type_id(#64)",
-417)--------"info(#65)",
-418)--------"note(#66)"
-419)------]
-420)----},
-421)----{
-422)------"id": 21,
-423)------"kind": "rename",
-424)------"title": "ρ Rename(mi_idx)",
-425)------"defs": [
-426)--------"id(#67) <- id(#62)",
-427)--------"movie_id(#68) <- movie_id(#63)",
-428)--------"info_type_id(#69) <- info_type_id(#64)",
-429)--------"info(#70) <- info(#65)",
-430)--------"note(#71) <- note(#66)"
-431)------],
-432)------"input": 20
+373)------"id": 8,
+374)------"kind": "scan",
+375)------"title": "⊞ Scan",
+376)------"table_name": "info_type",
+377)------"columns": [
+378)--------"id(#32)",
+379)--------"info(#33)"
+380)------]
+381)----},
+382)----{
+383)------"id": 9,
+384)------"kind": "rename",
+385)------"title": "ρ Rename(it2)",
+386)------"defs": [
+387)--------"id(#34) <- id(#32)",
+388)--------"info(#35) <- info(#33)"
+389)------],
+390)------"input": 8
+391)----},
+392)----{
+393)------"id": 98,
+394)------"kind": "selection",
+395)------"title": "σ Selection",
+396)------"predicate": "(info(#35) = CAST(\"votes\" AS Utf8View))",
+397)------"input": 9
+398)----},
+399)----{
+400)------"id": 20,
+401)------"kind": "scan",
+402)------"title": "⊞ Scan",
+403)------"table_name": "movie_info_idx",
+404)------"columns": [
+405)--------"id(#62)",
+406)--------"movie_id(#63)",
+407)--------"info_type_id(#64)",
+408)--------"info(#65)",
+409)--------"note(#66)"
+410)------]
+411)----},
+412)----{
+413)------"id": 21,
+414)------"kind": "rename",
+415)------"title": "ρ Rename(mi_idx)",
+416)------"defs": [
+417)--------"id(#67) <- id(#62)",
+418)--------"movie_id(#68) <- movie_id(#63)",
+419)--------"info_type_id(#69) <- info_type_id(#64)",
+420)--------"info(#70) <- info(#65)",
+421)--------"note(#71) <- note(#66)"
+422)------],
+423)------"input": 20
+424)----},
+425)----{
+426)------"id": 286,
+427)------"kind": "join",
+428)------"title": "⋈ InnerJoin",
+429)------"join_type": "Inner",
+430)------"condition": "(id(#34) = info_type_id(#69))",
+431)------"outer": 98,
+432)------"inner": 21
 433)----},
 434)----{
-435)------"id": 286,
+435)------"id": 2818,
 436)------"kind": "join",
 437)------"title": "⋈ InnerJoin",
 438)------"join_type": "Inner",
-439)------"condition": "(id(#34) = info_type_id(#69))",
-440)------"outer": 98,
-441)------"inner": 21
+439)------"condition": "((movie_id(#9) = movie_id(#68)) AND (movie_id(#58) = movie_id(#68)) AND (movie_id(#68) = movie_id(#48)))",
+440)------"outer": 1764,
+441)------"inner": 286
 442)----},
 443)----{
-444)------"id": 9423,
+444)------"id": 5595,
 445)------"kind": "join",
 446)------"title": "⋈ InnerJoin",
 447)------"join_type": "Inner",
-448)------"condition": "((movie_id(#9) = movie_id(#68)) AND (movie_id(#58) = movie_id(#68)) AND (movie_id(#68) = movie_id(#48)) AND (movie_id(#68) = movie_id(#76)) AND (id(#108) = movie_id(#68)))",
-449)------"outer": 5588,
-450)------"inner": 286
+448)------"condition": "((movie_id(#9) = movie_id(#76)) AND (movie_id(#58) = movie_id(#76)) AND (movie_id(#68) = movie_id(#76)) AND (movie_id(#76) = movie_id(#48)) AND (id(#108) = movie_id(#58)) AND (id(#108) = movie_id(#68)) AND (id(#108) = movie_id(#9)) AND (id(#108) = movie_id(#48)))",
+449)------"outer": 3928,
+450)------"inner": 2818
 451)----},
 452)----{
 453)------"id": 9557,
@@ -464,7 +464,7 @@ SELECT explain_flat('SELECT MIN(mi.info) AS movie_budget, MIN(mi_idx.info) AS mo
 460)--------"min(n.name)(#122) := min(name(#88))",
 461)--------"min(t.title)(#123) := min(title(#109))"
 462)------],
-463)------"input": 9423
+463)------"input": 5595
 464)----},
 465)----{
 466)------"id": 9558,

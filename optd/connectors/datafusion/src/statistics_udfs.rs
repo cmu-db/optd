@@ -61,16 +61,12 @@ pub(crate) fn unregister_statistics_udfs(ctx: &SessionContext, catalog_name: &st
     let bound_cardest = state
         .scalar_functions()
         .get(CARDEST_UDF)
-        .and_then(|udf| {
-            udf.inner()
-                .as_any()
-                .downcast_ref::<CardinalityEstimateUdf>()
-        })
+        .and_then(|udf| udf.inner().downcast_ref::<CardinalityEstimateUdf>())
         .is_some_and(|udf| udf.catalog_name == catalog_name);
     let bound_collect = state
         .scalar_functions()
         .get(COLLECT_STATS_UDF)
-        .and_then(|udf| udf.inner().as_any().downcast_ref::<CollectStatisticsUdf>())
+        .and_then(|udf| udf.inner().downcast_ref::<CollectStatisticsUdf>())
         .is_some_and(|udf| udf.catalog_name == catalog_name);
     if bound_cardest {
         ctx.deregister_udf(CARDEST_UDF);
@@ -118,10 +114,6 @@ fn state_for_execution(state: &SessionState, options: &ConfigOptions) -> Arc<Ses
 }
 
 impl ScalarUDFImpl for CardinalityEstimateUdf {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
     fn name(&self) -> &str {
         CARDEST_UDF
     }
@@ -164,10 +156,6 @@ impl ScalarUDFImpl for CardinalityEstimateUdf {
 }
 
 impl ScalarUDFImpl for CollectStatisticsUdf {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
     fn name(&self) -> &str {
         COLLECT_STATS_UDF
     }

@@ -39,9 +39,6 @@ struct FailingDelete {
 
 #[async_trait::async_trait]
 impl datafusion_catalog::TableProvider for FailingDelete {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
     fn schema(&self) -> SchemaRef {
         self.inner.schema()
     }
@@ -51,7 +48,7 @@ impl datafusion_catalog::TableProvider for FailingDelete {
     async fn scan(
         &self,
         state: &dyn datafusion_catalog::Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[datafusion::logical_expr::Expr],
         limit: Option<usize>,
     ) -> DFResult<std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -63,7 +60,10 @@ impl datafusion_catalog::TableProvider for FailingDelete {
         filters: Vec<datafusion::logical_expr::Expr>,
     ) -> DFResult<std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         if self.mutate_first {
-            let _ = self.inner.delete_from(state, filters).await?;
+            // DataFusion 56 defers MemTable mutations until execution. Run the
+            // delete before reporting failure so this still models a partial write.
+            let plan = self.inner.delete_from(state, filters).await?;
+            datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
         }
         Err(DataFusionError::Execution(
             "test provider write outcome uncertain".into(),
@@ -644,11 +644,11 @@ async fn observed_untracked_stale_plans_do_not_report_metadata_failure() {
 #[tokio::test(flavor = "multi_thread")]
 async fn observed_noop_and_unsupported_writes_keep_native_results() {
     let (_temp, session, db) = setup().await;
-    for (sql, supported) in [
-        ("UPDATE numbers SET x=9 WHERE x=999", true),
-        ("DELETE FROM numbers WHERE x=999", true),
-        ("INSERT OVERWRITE numbers VALUES (2,2)", false),
-        ("TRUNCATE TABLE numbers", false),
+    for (sql, supported, expected_x) in [
+        ("UPDATE numbers SET x=9 WHERE x=999", true, 1),
+        ("DELETE FROM numbers WHERE x=999", true, 1),
+        ("INSERT OVERWRITE numbers VALUES (2,2)", true, 2),
+        ("TRUNCATE TABLE numbers", false, 2),
     ] {
         seed(&session, &db, "datafusion", "numbers").await;
         let output = execute_observed_sql(&session, sql).await.unwrap();
@@ -666,6 +666,23 @@ async fn observed_noop_and_unsupported_writes_keep_native_results() {
             InvalidationStatus::Applied { .. }
         ));
         assert_eq!(count(&session, "numbers").await, 1);
+        let rows = session
+            .sql("SELECT x FROM numbers")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            rows[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            expected_x,
+            "{sql}"
+        );
     }
 }
 

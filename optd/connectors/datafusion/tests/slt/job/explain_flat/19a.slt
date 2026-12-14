@@ -52,341 +52,341 @@ SELECT explain_flat('SELECT MIN(n.name) AS voicing_actress, MIN(t.title) AS voic
 48)------"input": 27
 49)----},
 50)----{
-51)------"id": 11,
+51)------"id": 23,
 52)------"kind": "scan",
 53)------"title": "⊞ Scan",
-54)------"table_name": "info_type",
+54)------"table_name": "role_type",
 55)------"columns": [
-56)--------"id(#58)",
-57)--------"info(#59)"
+56)--------"id(#100)",
+57)--------"role(#101)"
 58)------]
 59)----},
 60)----{
-61)------"id": 12,
+61)------"id": 24,
 62)------"kind": "rename",
-63)------"title": "ρ Rename(it)",
+63)------"title": "ρ Rename(rt)",
 64)------"defs": [
-65)--------"id(#60) <- id(#58)",
-66)--------"info(#61) <- info(#59)"
+65)--------"id(#102) <- id(#100)",
+66)--------"role(#103) <- role(#101)"
 67)------],
-68)------"input": 11
+68)------"input": 23
 69)----},
 70)----{
-71)------"id": 74,
+71)------"id": 40,
 72)------"kind": "selection",
 73)------"title": "σ Selection",
-74)------"predicate": "(info(#61) = CAST(\"release dates\" AS Utf8View))",
-75)------"input": 12
+74)------"predicate": "(role(#103) = CAST(\"actress\" AS Utf8View))",
+75)------"input": 24
 76)----},
 77)----{
-78)------"id": 17,
+78)------"id": 5,
 79)------"kind": "scan",
 80)------"title": "⊞ Scan",
-81)------"table_name": "movie_info",
+81)------"table_name": "cast_info",
 82)------"columns": [
-83)--------"id(#72)",
-84)--------"movie_id(#73)",
-85)--------"info_type_id(#74)",
-86)--------"info(#75)",
-87)--------"note(#76)"
-88)------]
-89)----},
-90)----{
-91)------"id": 18,
-92)------"kind": "rename",
-93)------"title": "ρ Rename(mi)",
-94)------"defs": [
-95)--------"id(#77) <- id(#72)",
-96)--------"movie_id(#78) <- movie_id(#73)",
-97)--------"info_type_id(#79) <- info_type_id(#74)",
-98)--------"info(#80) <- info(#75)",
-99)--------"note(#81) <- note(#76)"
-100)------],
-101)------"input": 17
-102)----},
-103)----{
-104)------"id": 55,
-105)------"kind": "selection",
-106)------"title": "σ Selection",
-107)------"predicate": "(IS_NOT_NULL(info(#80)) AND ((info(#80) LIKE CAST(\"Japan:%200%\" AS Utf8View)) OR (info(#80) LIKE CAST(\"USA:%200%\" AS Utf8View))))",
-108)------"input": 18
-109)----},
-110)----{
-111)------"id": 201,
-112)------"kind": "join",
-113)------"title": "⋈ InnerJoin",
-114)------"join_type": "Inner",
-115)------"condition": "(id(#60) = info_type_id(#79))",
-116)------"outer": 74,
-117)------"inner": 55
-118)----},
-119)----{
-120)------"id": 8,
-121)------"kind": "scan",
-122)------"title": "⊞ Scan",
-123)------"table_name": "company_name",
-124)------"columns": [
-125)--------"id(#44)",
-126)--------"name(#45)",
-127)--------"country_code(#46)",
-128)--------"imdb_id(#47)",
-129)--------"name_pcode_nf(#48)",
-130)--------"name_pcode_sf(#49)",
-131)--------"md5sum(#50)"
-132)------]
-133)----},
-134)----{
-135)------"id": 9,
-136)------"kind": "rename",
-137)------"title": "ρ Rename(cn)",
-138)------"defs": [
-139)--------"id(#51) <- id(#44)",
-140)--------"name(#52) <- name(#45)",
-141)--------"country_code(#53) <- country_code(#46)",
-142)--------"imdb_id(#54) <- imdb_id(#47)",
-143)--------"name_pcode_nf(#55) <- name_pcode_nf(#48)",
-144)--------"name_pcode_sf(#56) <- name_pcode_sf(#49)",
-145)--------"md5sum(#57) <- md5sum(#50)"
-146)------],
-147)------"input": 8
-148)----},
-149)----{
-150)------"id": 85,
-151)------"kind": "selection",
-152)------"title": "σ Selection",
-153)------"predicate": "(country_code(#53) = CAST(\"[us]\" AS Utf8View))",
-154)------"input": 9
-155)----},
-156)----{
-157)------"id": 14,
-158)------"kind": "scan",
-159)------"title": "⊞ Scan",
-160)------"table_name": "movie_companies",
-161)------"columns": [
-162)--------"id(#62)",
-163)--------"movie_id(#63)",
-164)--------"company_id(#64)",
-165)--------"company_type_id(#65)",
-166)--------"note(#66)"
-167)------]
-168)----},
-169)----{
-170)------"id": 15,
-171)------"kind": "rename",
-172)------"title": "ρ Rename(mc)",
-173)------"defs": [
-174)--------"id(#67) <- id(#62)",
-175)--------"movie_id(#68) <- movie_id(#63)",
-176)--------"company_id(#69) <- company_id(#64)",
-177)--------"company_type_id(#70) <- company_type_id(#65)",
-178)--------"note(#71) <- note(#66)"
-179)------],
-180)------"input": 14
-181)----},
-182)----{
-183)------"id": 64,
-184)------"kind": "selection",
-185)------"title": "σ Selection",
-186)------"predicate": "(IS_NOT_NULL(note(#71)) AND ((note(#71) LIKE CAST(\"%(USA)%\" AS Utf8View)) OR (note(#71) LIKE CAST(\"%(worldwide)%\" AS Utf8View))))",
-187)------"input": 15
-188)----},
-189)----{
-190)------"id": 133,
-191)------"kind": "join",
-192)------"title": "⋈ InnerJoin",
-193)------"join_type": "Inner",
-194)------"condition": "(id(#51) = company_id(#69))",
-195)------"outer": 85,
-196)------"inner": 64
-197)----},
-198)----{
-199)------"id": 229,
-200)------"kind": "join",
-201)------"title": "⋈ InnerJoin",
-202)------"join_type": "Inner",
-203)------"condition": "(movie_id(#68) = movie_id(#78))",
-204)------"outer": 201,
-205)------"inner": 133
-206)----},
-207)----{
-208)------"id": 1061,
-209)------"kind": "join",
-210)------"title": "⋈ InnerJoin",
-211)------"join_type": "Inner",
-212)------"condition": "((id(#116) = movie_id(#78)) AND (id(#116) = movie_id(#68)))",
-213)------"outer": 34,
-214)------"inner": 229
-215)----},
-216)----{
-217)------"id": 23,
-218)------"kind": "scan",
-219)------"title": "⊞ Scan",
-220)------"table_name": "role_type",
-221)------"columns": [
-222)--------"id(#100)",
-223)--------"role(#101)"
-224)------]
-225)----},
-226)----{
-227)------"id": 24,
-228)------"kind": "rename",
-229)------"title": "ρ Rename(rt)",
-230)------"defs": [
-231)--------"id(#102) <- id(#100)",
-232)--------"role(#103) <- role(#101)"
-233)------],
-234)------"input": 23
-235)----},
-236)----{
-237)------"id": 40,
-238)------"kind": "selection",
-239)------"title": "σ Selection",
-240)------"predicate": "(role(#103) = CAST(\"actress\" AS Utf8View))",
-241)------"input": 24
-242)----},
-243)----{
-244)------"id": 5,
-245)------"kind": "scan",
-246)------"title": "⊞ Scan",
-247)------"table_name": "cast_info",
-248)------"columns": [
-249)--------"id(#30)",
-250)--------"person_id(#31)",
-251)--------"movie_id(#32)",
-252)--------"person_role_id(#33)",
-253)--------"note(#34)",
-254)--------"nr_order(#35)",
-255)--------"role_id(#36)"
-256)------]
-257)----},
-258)----{
-259)------"id": 6,
-260)------"kind": "rename",
-261)------"title": "ρ Rename(ci)",
-262)------"defs": [
-263)--------"id(#37) <- id(#30)",
-264)--------"person_id(#38) <- person_id(#31)",
-265)--------"movie_id(#39) <- movie_id(#32)",
-266)--------"person_role_id(#40) <- person_role_id(#33)",
-267)--------"note(#41) <- note(#34)",
-268)--------"nr_order(#42) <- nr_order(#35)",
-269)--------"role_id(#43) <- role_id(#36)"
-270)------],
-271)------"input": 5
-272)----},
-273)----{
-274)------"id": 96,
-275)------"kind": "selection",
-276)------"title": "σ Selection",
-277)------"predicate": "((note(#41) = CAST(\"(voice)\" AS Utf8View)) OR (note(#41) = CAST(\"(voice: Japanese version)\" AS Utf8View)) OR (note(#41) = CAST(\"(voice) (uncredited)\" AS Utf8View)) OR (note(#41) = CAST(\"(voice: English version)\" AS Utf8View)))",
-278)------"input": 6
-279)----},
-280)----{
-281)------"id": 484,
-282)------"kind": "join",
-283)------"title": "⋈ InnerJoin",
-284)------"join_type": "Inner",
-285)------"condition": "(id(#102) = role_id(#43))",
-286)------"outer": 40,
-287)------"inner": 96
-288)----},
-289)----{
-290)------"id": 1683,
-291)------"kind": "join",
-292)------"title": "⋈ InnerJoin",
-293)------"join_type": "Inner",
-294)------"condition": "((movie_id(#68) = movie_id(#39)) AND (movie_id(#78) = movie_id(#39)) AND (id(#116) = movie_id(#39)))",
-295)------"outer": 1061,
-296)------"inner": 484
-297)----},
-298)----{
-299)------"id": 20,
-300)------"kind": "scan",
-301)------"title": "⊞ Scan",
-302)------"table_name": "name",
-303)------"columns": [
-304)--------"id(#82)",
-305)--------"name(#83)",
-306)--------"imdb_index(#84)",
-307)--------"imdb_id(#85)",
-308)--------"gender(#86)",
-309)--------"name_pcode_cf(#87)",
-310)--------"name_pcode_nf(#88)",
-311)--------"surname_pcode(#89)",
-312)--------"md5sum(#90)"
-313)------]
-314)----},
-315)----{
-316)------"id": 21,
-317)------"kind": "rename",
-318)------"title": "ρ Rename(n)",
-319)------"defs": [
-320)--------"id(#91) <- id(#82)",
-321)--------"name(#92) <- name(#83)",
-322)--------"imdb_index(#93) <- imdb_index(#84)",
-323)--------"imdb_id(#94) <- imdb_id(#85)",
-324)--------"gender(#95) <- gender(#86)",
-325)--------"name_pcode_cf(#96) <- name_pcode_cf(#87)",
-326)--------"name_pcode_nf(#97) <- name_pcode_nf(#88)",
-327)--------"surname_pcode(#98) <- surname_pcode(#89)",
-328)--------"md5sum(#99) <- md5sum(#90)"
-329)------],
-330)------"input": 20
-331)----},
-332)----{
-333)------"id": 47,
-334)------"kind": "selection",
-335)------"title": "σ Selection",
-336)------"predicate": "((gender(#95) = CAST(\"f\" AS Utf8View)) AND (name(#92) LIKE CAST(\"%Ang%\" AS Utf8View)))",
-337)------"input": 21
-338)----},
-339)----{
-340)------"id": 2279,
-341)------"kind": "join",
-342)------"title": "⋈ InnerJoin",
-343)------"join_type": "Inner",
-344)------"condition": "(id(#91) = person_id(#38))",
-345)------"outer": 1683,
-346)------"inner": 47
-347)----},
-348)----{
-349)------"id": 2,
-350)------"kind": "scan",
-351)------"title": "⊞ Scan",
-352)------"table_name": "char_name",
-353)------"columns": [
-354)--------"id(#16)",
-355)--------"name(#17)",
-356)--------"imdb_index(#18)",
-357)--------"imdb_id(#19)",
-358)--------"name_pcode_nf(#20)",
-359)--------"surname_pcode(#21)",
-360)--------"md5sum(#22)"
-361)------]
-362)----},
-363)----{
-364)------"id": 3,
-365)------"kind": "rename",
-366)------"title": "ρ Rename(chn)",
-367)------"defs": [
-368)--------"id(#23) <- id(#16)",
-369)--------"name(#24) <- name(#17)",
-370)--------"imdb_index(#25) <- imdb_index(#18)",
-371)--------"imdb_id(#26) <- imdb_id(#19)",
-372)--------"name_pcode_nf(#27) <- name_pcode_nf(#20)",
-373)--------"surname_pcode(#28) <- surname_pcode(#21)",
-374)--------"md5sum(#29) <- md5sum(#22)"
-375)------],
-376)------"input": 2
+83)--------"id(#30)",
+84)--------"person_id(#31)",
+85)--------"movie_id(#32)",
+86)--------"person_role_id(#33)",
+87)--------"note(#34)",
+88)--------"nr_order(#35)",
+89)--------"role_id(#36)"
+90)------]
+91)----},
+92)----{
+93)------"id": 6,
+94)------"kind": "rename",
+95)------"title": "ρ Rename(ci)",
+96)------"defs": [
+97)--------"id(#37) <- id(#30)",
+98)--------"person_id(#38) <- person_id(#31)",
+99)--------"movie_id(#39) <- movie_id(#32)",
+100)--------"person_role_id(#40) <- person_role_id(#33)",
+101)--------"note(#41) <- note(#34)",
+102)--------"nr_order(#42) <- nr_order(#35)",
+103)--------"role_id(#43) <- role_id(#36)"
+104)------],
+105)------"input": 5
+106)----},
+107)----{
+108)------"id": 96,
+109)------"kind": "selection",
+110)------"title": "σ Selection",
+111)------"predicate": "((note(#41) = CAST(\"(voice)\" AS Utf8View)) OR (note(#41) = CAST(\"(voice: Japanese version)\" AS Utf8View)) OR (note(#41) = CAST(\"(voice) (uncredited)\" AS Utf8View)) OR (note(#41) = CAST(\"(voice: English version)\" AS Utf8View)))",
+112)------"input": 6
+113)----},
+114)----{
+115)------"id": 484,
+116)------"kind": "join",
+117)------"title": "⋈ InnerJoin",
+118)------"join_type": "Inner",
+119)------"condition": "(id(#102) = role_id(#43))",
+120)------"outer": 40,
+121)------"inner": 96
+122)----},
+123)----{
+124)------"id": 8,
+125)------"kind": "scan",
+126)------"title": "⊞ Scan",
+127)------"table_name": "company_name",
+128)------"columns": [
+129)--------"id(#44)",
+130)--------"name(#45)",
+131)--------"country_code(#46)",
+132)--------"imdb_id(#47)",
+133)--------"name_pcode_nf(#48)",
+134)--------"name_pcode_sf(#49)",
+135)--------"md5sum(#50)"
+136)------]
+137)----},
+138)----{
+139)------"id": 9,
+140)------"kind": "rename",
+141)------"title": "ρ Rename(cn)",
+142)------"defs": [
+143)--------"id(#51) <- id(#44)",
+144)--------"name(#52) <- name(#45)",
+145)--------"country_code(#53) <- country_code(#46)",
+146)--------"imdb_id(#54) <- imdb_id(#47)",
+147)--------"name_pcode_nf(#55) <- name_pcode_nf(#48)",
+148)--------"name_pcode_sf(#56) <- name_pcode_sf(#49)",
+149)--------"md5sum(#57) <- md5sum(#50)"
+150)------],
+151)------"input": 8
+152)----},
+153)----{
+154)------"id": 85,
+155)------"kind": "selection",
+156)------"title": "σ Selection",
+157)------"predicate": "(country_code(#53) = CAST(\"[us]\" AS Utf8View))",
+158)------"input": 9
+159)----},
+160)----{
+161)------"id": 14,
+162)------"kind": "scan",
+163)------"title": "⊞ Scan",
+164)------"table_name": "movie_companies",
+165)------"columns": [
+166)--------"id(#62)",
+167)--------"movie_id(#63)",
+168)--------"company_id(#64)",
+169)--------"company_type_id(#65)",
+170)--------"note(#66)"
+171)------]
+172)----},
+173)----{
+174)------"id": 15,
+175)------"kind": "rename",
+176)------"title": "ρ Rename(mc)",
+177)------"defs": [
+178)--------"id(#67) <- id(#62)",
+179)--------"movie_id(#68) <- movie_id(#63)",
+180)--------"company_id(#69) <- company_id(#64)",
+181)--------"company_type_id(#70) <- company_type_id(#65)",
+182)--------"note(#71) <- note(#66)"
+183)------],
+184)------"input": 14
+185)----},
+186)----{
+187)------"id": 64,
+188)------"kind": "selection",
+189)------"title": "σ Selection",
+190)------"predicate": "(IS_NOT_NULL(note(#71)) AND ((note(#71) LIKE CAST(\"%(USA)%\" AS Utf8View)) OR (note(#71) LIKE CAST(\"%(worldwide)%\" AS Utf8View))))",
+191)------"input": 15
+192)----},
+193)----{
+194)------"id": 133,
+195)------"kind": "join",
+196)------"title": "⋈ InnerJoin",
+197)------"join_type": "Inner",
+198)------"condition": "(id(#51) = company_id(#69))",
+199)------"outer": 85,
+200)------"inner": 64
+201)----},
+202)----{
+203)------"id": 561,
+204)------"kind": "join",
+205)------"title": "⋈ InnerJoin",
+206)------"join_type": "Inner",
+207)------"condition": "(movie_id(#68) = movie_id(#39))",
+208)------"outer": 484,
+209)------"inner": 133
+210)----},
+211)----{
+212)------"id": 20,
+213)------"kind": "scan",
+214)------"title": "⊞ Scan",
+215)------"table_name": "name",
+216)------"columns": [
+217)--------"id(#82)",
+218)--------"name(#83)",
+219)--------"imdb_index(#84)",
+220)--------"imdb_id(#85)",
+221)--------"gender(#86)",
+222)--------"name_pcode_cf(#87)",
+223)--------"name_pcode_nf(#88)",
+224)--------"surname_pcode(#89)",
+225)--------"md5sum(#90)"
+226)------]
+227)----},
+228)----{
+229)------"id": 21,
+230)------"kind": "rename",
+231)------"title": "ρ Rename(n)",
+232)------"defs": [
+233)--------"id(#91) <- id(#82)",
+234)--------"name(#92) <- name(#83)",
+235)--------"imdb_index(#93) <- imdb_index(#84)",
+236)--------"imdb_id(#94) <- imdb_id(#85)",
+237)--------"gender(#95) <- gender(#86)",
+238)--------"name_pcode_cf(#96) <- name_pcode_cf(#87)",
+239)--------"name_pcode_nf(#97) <- name_pcode_nf(#88)",
+240)--------"surname_pcode(#98) <- surname_pcode(#89)",
+241)--------"md5sum(#99) <- md5sum(#90)"
+242)------],
+243)------"input": 20
+244)----},
+245)----{
+246)------"id": 47,
+247)------"kind": "selection",
+248)------"title": "σ Selection",
+249)------"predicate": "((gender(#95) = CAST(\"f\" AS Utf8View)) AND (name(#92) LIKE CAST(\"%Ang%\" AS Utf8View)))",
+250)------"input": 21
+251)----},
+252)----{
+253)------"id": 796,
+254)------"kind": "join",
+255)------"title": "⋈ InnerJoin",
+256)------"join_type": "Inner",
+257)------"condition": "(id(#91) = person_id(#38))",
+258)------"outer": 561,
+259)------"inner": 47
+260)----},
+261)----{
+262)------"id": 2,
+263)------"kind": "scan",
+264)------"title": "⊞ Scan",
+265)------"table_name": "char_name",
+266)------"columns": [
+267)--------"id(#16)",
+268)--------"name(#17)",
+269)--------"imdb_index(#18)",
+270)--------"imdb_id(#19)",
+271)--------"name_pcode_nf(#20)",
+272)--------"surname_pcode(#21)",
+273)--------"md5sum(#22)"
+274)------]
+275)----},
+276)----{
+277)------"id": 3,
+278)------"kind": "rename",
+279)------"title": "ρ Rename(chn)",
+280)------"defs": [
+281)--------"id(#23) <- id(#16)",
+282)--------"name(#24) <- name(#17)",
+283)--------"imdb_index(#25) <- imdb_index(#18)",
+284)--------"imdb_id(#26) <- imdb_id(#19)",
+285)--------"name_pcode_nf(#27) <- name_pcode_nf(#20)",
+286)--------"surname_pcode(#28) <- surname_pcode(#21)",
+287)--------"md5sum(#29) <- md5sum(#22)"
+288)------],
+289)------"input": 2
+290)----},
+291)----{
+292)------"id": 799,
+293)------"kind": "join",
+294)------"title": "⋈ InnerJoin",
+295)------"join_type": "Inner",
+296)------"condition": "(id(#23) = person_role_id(#40))",
+297)------"outer": 796,
+298)------"inner": 3
+299)----},
+300)----{
+301)------"id": 11,
+302)------"kind": "scan",
+303)------"title": "⊞ Scan",
+304)------"table_name": "info_type",
+305)------"columns": [
+306)--------"id(#58)",
+307)--------"info(#59)"
+308)------]
+309)----},
+310)----{
+311)------"id": 12,
+312)------"kind": "rename",
+313)------"title": "ρ Rename(it)",
+314)------"defs": [
+315)--------"id(#60) <- id(#58)",
+316)--------"info(#61) <- info(#59)"
+317)------],
+318)------"input": 11
+319)----},
+320)----{
+321)------"id": 74,
+322)------"kind": "selection",
+323)------"title": "σ Selection",
+324)------"predicate": "(info(#61) = CAST(\"release dates\" AS Utf8View))",
+325)------"input": 12
+326)----},
+327)----{
+328)------"id": 17,
+329)------"kind": "scan",
+330)------"title": "⊞ Scan",
+331)------"table_name": "movie_info",
+332)------"columns": [
+333)--------"id(#72)",
+334)--------"movie_id(#73)",
+335)--------"info_type_id(#74)",
+336)--------"info(#75)",
+337)--------"note(#76)"
+338)------]
+339)----},
+340)----{
+341)------"id": 18,
+342)------"kind": "rename",
+343)------"title": "ρ Rename(mi)",
+344)------"defs": [
+345)--------"id(#77) <- id(#72)",
+346)--------"movie_id(#78) <- movie_id(#73)",
+347)--------"info_type_id(#79) <- info_type_id(#74)",
+348)--------"info(#80) <- info(#75)",
+349)--------"note(#81) <- note(#76)"
+350)------],
+351)------"input": 17
+352)----},
+353)----{
+354)------"id": 55,
+355)------"kind": "selection",
+356)------"title": "σ Selection",
+357)------"predicate": "(IS_NOT_NULL(info(#80)) AND ((info(#80) LIKE CAST(\"Japan:%200%\" AS Utf8View)) OR (info(#80) LIKE CAST(\"USA:%200%\" AS Utf8View))))",
+358)------"input": 18
+359)----},
+360)----{
+361)------"id": 201,
+362)------"kind": "join",
+363)------"title": "⋈ InnerJoin",
+364)------"join_type": "Inner",
+365)------"condition": "(id(#60) = info_type_id(#79))",
+366)------"outer": 74,
+367)------"inner": 55
+368)----},
+369)----{
+370)------"id": 844,
+371)------"kind": "join",
+372)------"title": "⋈ InnerJoin",
+373)------"join_type": "Inner",
+374)------"condition": "((movie_id(#68) = movie_id(#78)) AND (movie_id(#78) = movie_id(#39)))",
+375)------"outer": 799,
+376)------"inner": 201
 377)----},
 378)----{
-379)------"id": 2285,
+379)------"id": 1011,
 380)------"kind": "join",
 381)------"title": "⋈ InnerJoin",
 382)------"join_type": "Inner",
-383)------"condition": "(id(#23) = person_role_id(#40))",
-384)------"outer": 2279,
-385)------"inner": 3
+383)------"condition": "((id(#116) = movie_id(#78)) AND (id(#116) = movie_id(#68)) AND (id(#116) = movie_id(#39)))",
+384)------"outer": 34,
+385)------"inner": 844
 386)----},
 387)----{
 388)------"id": 0,
@@ -426,7 +426,7 @@ SELECT explain_flat('SELECT MIN(n.name) AS voicing_actress, MIN(t.title) AS voic
 422)------"title": "⋈ InnerJoin",
 423)------"join_type": "Inner",
 424)------"condition": "((person_id(#38) = person_id(#9)) AND (id(#91) = person_id(#9)))",
-425)------"outer": 2285,
+425)------"outer": 1011,
 426)------"inner": 1
 427)----},
 428)----{

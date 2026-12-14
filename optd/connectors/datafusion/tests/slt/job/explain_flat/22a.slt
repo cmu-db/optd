@@ -116,84 +116,84 @@ SELECT explain_flat('SELECT MIN(cn.name) AS movie_company, MIN(mi_idx.info) AS r
 112)------"input": 24
 113)----},
 114)----{
-115)------"id": 2,
-116)------"kind": "scan",
-117)------"title": "⊞ Scan",
-118)------"table_name": "company_type",
-119)------"columns": [
-120)--------"id(#14)",
-121)--------"kind(#15)"
-122)------]
-123)----},
-124)----{
-125)------"id": 3,
-126)------"kind": "rename",
-127)------"title": "ρ Rename(ct)",
-128)------"defs": [
-129)--------"id(#16) <- id(#14)",
-130)--------"kind(#17) <- kind(#15)"
-131)------],
-132)------"input": 2
-133)----},
-134)----{
-135)------"id": 17,
-136)------"kind": "scan",
-137)------"title": "⊞ Scan",
-138)------"table_name": "movie_companies",
-139)------"columns": [
-140)--------"id(#36)",
-141)--------"movie_id(#37)",
-142)--------"company_id(#38)",
-143)--------"company_type_id(#39)",
-144)--------"note(#40)"
-145)------]
-146)----},
-147)----{
-148)------"id": 18,
-149)------"kind": "rename",
-150)------"title": "ρ Rename(mc)",
-151)------"defs": [
-152)--------"id(#41) <- id(#36)",
-153)--------"movie_id(#42) <- movie_id(#37)",
-154)--------"company_id(#43) <- company_id(#38)",
-155)--------"company_type_id(#44) <- company_type_id(#39)",
-156)--------"note(#45) <- note(#40)"
-157)------],
-158)------"input": 17
-159)----},
-160)----{
-161)------"id": 66,
-162)------"kind": "selection",
-163)------"title": "σ Selection",
-164)------"predicate": "((note(#45) NOT LIKE CAST(\"%(USA)%\" AS Utf8View)) AND (note(#45) LIKE CAST(\"%(200%)%\" AS Utf8View)))",
-165)------"input": 18
-166)----},
-167)----{
-168)------"id": 157,
-169)------"kind": "join",
-170)------"title": "⋈ InnerJoin",
-171)------"join_type": "Inner",
-172)------"condition": "(id(#16) = company_type_id(#44))",
-173)------"outer": 3,
-174)------"inner": 66
+115)------"id": 649,
+116)------"kind": "join",
+117)------"title": "⋈ InnerJoin",
+118)------"join_type": "Inner",
+119)------"condition": "(id(#24) = info_type_id(#63))",
+120)------"outer": 99,
+121)------"inner": 49
+122)----},
+123)----{
+124)------"id": 2,
+125)------"kind": "scan",
+126)------"title": "⊞ Scan",
+127)------"table_name": "company_type",
+128)------"columns": [
+129)--------"id(#14)",
+130)--------"kind(#15)"
+131)------]
+132)----},
+133)----{
+134)------"id": 3,
+135)------"kind": "rename",
+136)------"title": "ρ Rename(ct)",
+137)------"defs": [
+138)--------"id(#16) <- id(#14)",
+139)--------"kind(#17) <- kind(#15)"
+140)------],
+141)------"input": 2
+142)----},
+143)----{
+144)------"id": 17,
+145)------"kind": "scan",
+146)------"title": "⊞ Scan",
+147)------"table_name": "movie_companies",
+148)------"columns": [
+149)--------"id(#36)",
+150)--------"movie_id(#37)",
+151)--------"company_id(#38)",
+152)--------"company_type_id(#39)",
+153)--------"note(#40)"
+154)------]
+155)----},
+156)----{
+157)------"id": 18,
+158)------"kind": "rename",
+159)------"title": "ρ Rename(mc)",
+160)------"defs": [
+161)--------"id(#41) <- id(#36)",
+162)--------"movie_id(#42) <- movie_id(#37)",
+163)--------"company_id(#43) <- company_id(#38)",
+164)--------"company_type_id(#44) <- company_type_id(#39)",
+165)--------"note(#45) <- note(#40)"
+166)------],
+167)------"input": 17
+168)----},
+169)----{
+170)------"id": 66,
+171)------"kind": "selection",
+172)------"title": "σ Selection",
+173)------"predicate": "((note(#45) NOT LIKE CAST(\"%(USA)%\" AS Utf8View)) AND (note(#45) LIKE CAST(\"%(200%)%\" AS Utf8View)))",
+174)------"input": 18
 175)----},
 176)----{
-177)------"id": 337,
+177)------"id": 157,
 178)------"kind": "join",
 179)------"title": "⋈ InnerJoin",
 180)------"join_type": "Inner",
-181)------"condition": "(movie_id(#42) = movie_id(#62))",
-182)------"outer": 49,
-183)------"inner": 157
+181)------"condition": "(id(#16) = company_type_id(#44))",
+182)------"outer": 3,
+183)------"inner": 66
 184)----},
 185)----{
-186)------"id": 659,
+186)------"id": 728,
 187)------"kind": "join",
 188)------"title": "⋈ InnerJoin",
 189)------"join_type": "Inner",
-190)------"condition": "(id(#24) = info_type_id(#63))",
-191)------"outer": 99,
-192)------"inner": 337
+190)------"condition": "(movie_id(#42) = movie_id(#62))",
+191)------"outer": 649,
+192)------"inner": 157
 193)----},
 194)----{
 195)------"id": 0,
@@ -238,7 +238,7 @@ SELECT explain_flat('SELECT MIN(cn.name) AS movie_company, MIN(mi_idx.info) AS r
 234)------"title": "⋈ InnerJoin",
 235)------"join_type": "Inner",
 236)------"condition": "(id(#7) = company_id(#43))",
-237)------"outer": 659,
+237)------"outer": 728,
 238)------"inner": 125
 239)----},
 240)----{
