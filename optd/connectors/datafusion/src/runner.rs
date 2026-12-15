@@ -715,7 +715,7 @@ mod tests {
     use crate::persistent_catalog::install_persistent_catalog;
     use crate::setup::session_context_with_information_schema;
     use crate::test_utils::test_sqlite_connection;
-    use datafusion::arrow::array::{ArrayRef, Int64Array};
+    use datafusion::arrow::array::{Array, ArrayRef, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::datasource::MemTable;
@@ -1048,6 +1048,119 @@ mod tests {
             batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
             2
         );
+    }
+
+    async fn correlated_aggregate_runner() -> OptdRunner {
+        let runner = physical_runner();
+        for sql in [
+            "CREATE TABLE l (k BIGINT)",
+            "INSERT INTO l VALUES (1), (3), (3), (NULL)",
+            "CREATE TABLE r (v BIGINT)",
+            "INSERT INTO r VALUES (1), (2), (2)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        runner
+    }
+
+    async fn assert_physical_int_rows(runner: &OptdRunner, sql: &str, expected: &[&[Option<i64>]]) {
+        let (schema, batches, path) = runner.try_via_ir_with_path(sql).await.unwrap();
+        assert_eq!(path, IrExecutionPath::Physical, "{sql}");
+        let rows: Vec<Vec<Option<i64>>> = batches
+            .iter()
+            .flat_map(|batch| {
+                let columns: Vec<_> = batch
+                    .columns()
+                    .iter()
+                    .map(|column| column.as_any().downcast_ref::<Int64Array>().unwrap())
+                    .collect();
+                (0..batch.num_rows()).map(move |row| {
+                    columns
+                        .iter()
+                        .map(|c| (!c.is_null(row)).then(|| c.value(row)))
+                        .collect()
+                })
+            })
+            .collect();
+        if let Some(row) = expected.first() {
+            assert_eq!(schema.fields().len(), row.len(), "{sql}");
+        }
+        assert_eq!(rows, expected, "{sql}");
+    }
+
+    const CORRELATED_EXISTS: &str = "SELECT k FROM l WHERE EXISTS \
+        (SELECT COUNT(*) FROM r WHERE v = k) ORDER BY k NULLS LAST";
+
+    #[tokio::test]
+    async fn correlated_aggregate_exists_is_physical() {
+        let runner = correlated_aggregate_runner().await;
+        assert_physical_int_rows(
+            &runner,
+            CORRELATED_EXISTS,
+            &[&[Some(1)], &[Some(3)], &[Some(3)], &[None]],
+        )
+        .await;
+        assert_physical_int_rows(
+            &runner,
+            "SELECT k FROM l WHERE NOT EXISTS (SELECT COUNT(*) FROM r WHERE v = k)",
+            &[],
+        )
+        .await;
+        assert_physical_int_rows(&runner, "SELECT k FROM l WHERE EXISTS (SELECT COUNT(*) FROM r WHERE v = k GROUP BY v) ORDER BY k", &[&[Some(1)]]).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "left: Logical")]
+    async fn correlated_aggregate_path_assertion_detects_logical_execution() {
+        let runner = correlated_aggregate_runner().await;
+        runner
+            .execute_sql("SET optd.physical_planning = false")
+            .await
+            .unwrap();
+        assert_physical_int_rows(
+            &runner,
+            "SELECT k FROM l ORDER BY k NULLS LAST",
+            &[&[Some(1)], &[Some(3)], &[Some(3)], &[None]],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn correlated_aggregate_scalars_are_physical() {
+        let runner = correlated_aggregate_runner().await;
+        for (expression, expected) in [
+            (
+                "COUNT(*) FROM r WHERE v < k",
+                [Some(0), Some(3), Some(3), Some(0)],
+            ),
+            ("SUM(v) FROM r WHERE v < k", [None, Some(5), Some(5), None]),
+            (
+                "COUNT(*) FROM r WHERE v = k GROUP BY v",
+                [Some(1), None, None, None],
+            ),
+            (
+                "COUNT(*) FROM r WHERE v = k",
+                [Some(1), Some(0), Some(0), Some(0)],
+            ),
+            ("SUM(v) FROM r WHERE v = k", [Some(1), None, None, None]),
+            (
+                "COUNT(*) + 1 FROM r WHERE v < k",
+                [Some(1), Some(4), Some(4), Some(1)],
+            ),
+            (
+                "COUNT(*) FROM r WHERE v < k OR k IS NULL",
+                [Some(0), Some(3), Some(3), Some(3)],
+            ),
+        ] {
+            let sql = format!("SELECT k, (SELECT {expression}) FROM l ORDER BY k NULLS LAST");
+            let [a, b, c, d] = expected;
+            assert_physical_int_rows(
+                &runner,
+                &sql,
+                &[&[Some(1), a], &[Some(3), b], &[Some(3), c], &[None, d]],
+            )
+            .await;
+        }
     }
 
     #[tokio::test]
