@@ -3,9 +3,11 @@
 //! This is the v1 optd implementation point for the top-down unnesting strategy
 //! described by Neumann, "Improving Unnesting of Complex Queries" (BTW 2025).
 //! The implemented subset is deliberately conservative: it decorrelates
-//! subquery-derived joins by lifting safe correlated predicates, preserves scalar
-//! aggregate semantics with left outer joins, and leaves shapes that need full
-//! domain/window/tri-valued marker support unchanged.
+//! subquery-derived joins by lifting safe correlated predicates or introducing
+//! a binding domain for one aggregate. More general nested propagation and
+//! correlated limits are not supported.
+
+mod aggregate;
 
 use std::collections::{HashMap, HashSet};
 
@@ -46,7 +48,7 @@ fn run_holistic_unnesting(ctx: &mut OptimizerContext) -> OptimizeResult<PassResu
         for site in &sites {
             let accessing = access_index.accessing(site.join);
             if let Some(rewrite) = rewrite_target_join(root, site, accessing, ctx)? {
-                ctx.query.set_root(rewrite.op);
+                ctx.query.set_root(rewrite);
                 ctx.analyses.clear();
                 changed = true;
                 progressed = true;
@@ -102,7 +104,6 @@ impl AccessIndex {
 struct UnnestingState {
     cclasses: ColumnEqClasses,
     repr: HashMap<Column, Column>,
-    changed: bool,
 }
 
 impl UnnestingState {
@@ -110,7 +111,6 @@ impl UnnestingState {
         Self {
             cclasses: ColumnEqClasses::default(),
             repr: HashMap::new(),
-            changed: false,
         }
     }
 }
@@ -227,20 +227,6 @@ impl ColumnRewrite {
             | ExprData::ScalarSubquery { .. } => expr,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-struct UnnestResult {
-    op: Operator,
-    state: UnnestingState,
-    succeeded: bool,
-    count_defaults: Vec<Column>,
-}
-
-#[derive(Debug, Clone)]
-struct OperatorRewriteResult {
-    op: Operator,
-    count_defaults: Vec<Column>,
 }
 
 fn collect_dependent_join_sites(
@@ -362,81 +348,34 @@ fn rewrite_target_join(
     site: &DependentJoinSite,
     accessing: &[Operator],
     ctx: &mut OptimizerContext,
-) -> OptimizeResult<Option<OperatorRewriteResult>> {
+) -> OptimizeResult<Option<Operator>> {
     if op == site.join {
-        return eliminate_dependent_join(site, accessing, ctx).map(|result| {
-            let _state_changed = result.state.changed;
-            if result.succeeded {
-                Some(OperatorRewriteResult {
-                    op: result.op,
-                    count_defaults: result.count_defaults,
-                })
-            } else {
-                None
-            }
-        });
+        if let Some(rewritten) = aggregate::rewrite(site, ctx)? {
+            return Ok(Some(rewritten));
+        }
+        let OperatorData::Join(join) = site.join.get(&ctx.query).clone() else {
+            return Ok(None);
+        };
+        if matches!(join.join_type, JoinType::Single) {
+            return Ok(None);
+        }
+        let mut state = UnnestingState::for_site(site);
+        if let Some(op) = try_simple_elimination(site, join, &mut state, ctx)? {
+            return Ok(Some(op));
+        }
+        return finish_when_accessing_empty(site, accessing, &mut state, ctx);
     }
 
-    let data = op.get(&ctx.query).clone();
     let mut changed = false;
-    let mut count_defaults = Vec::new();
-    let rebuilt = data.try_map_inputs(|input| {
+    let rebuilt = op.get(&ctx.query).clone().try_map_inputs(|input| {
         if changed {
             return Ok(input);
         }
         let rewritten = rewrite_target_join(input, site, accessing, ctx)?;
         changed = rewritten.is_some();
-        if let Some(rewritten) = rewritten {
-            count_defaults = rewritten.count_defaults;
-            Ok(rewritten.op)
-        } else {
-            Ok(input)
-        }
+        Ok(rewritten.unwrap_or(input))
     })?;
-
-    if changed {
-        let rebuilt = default_scalar_count_after_outer_join(rebuilt, &mut count_defaults, ctx);
-        Ok(Some(OperatorRewriteResult {
-            op: rebuilt.add(&mut ctx.query),
-            count_defaults,
-        }))
-    } else {
-        Ok(None)
-    }
-}
-
-fn eliminate_dependent_join(
-    site: &DependentJoinSite,
-    accessing: &[Operator],
-    ctx: &mut OptimizerContext,
-) -> OptimizeResult<UnnestResult> {
-    let join = match site.join.get(&ctx.query).clone() {
-        OperatorData::Join(join) => join,
-        _ => {
-            return Ok(UnnestResult {
-                op: site.join,
-                state: UnnestingState::for_site(site),
-                succeeded: false,
-                count_defaults: Vec::new(),
-            });
-        }
-    };
-
-    let mut state = UnnestingState::for_site(site);
-    let op = if let Some(op) = try_simple_elimination(site, join, &mut state, ctx)? {
-        op
-    } else if let Some(op) = finish_when_accessing_empty(site, accessing, &mut state, ctx)? {
-        op
-    } else {
-        site.join
-    };
-
-    Ok(UnnestResult {
-        op,
-        succeeded: op != site.join,
-        count_defaults: rewrite_count_defaults(op, site.join, &ctx.query),
-        state,
-    })
+    Ok(changed.then(|| rebuilt.add(&mut ctx.query)))
 }
 
 fn try_simple_elimination(
@@ -445,7 +384,10 @@ fn try_simple_elimination(
     state: &mut UnnestingState,
     ctx: &mut OptimizerContext,
 ) -> OptimizeResult<Option<Operator>> {
-    if !is_subquery_derived_join(&join.join_type) || free_columns_for(ctx, join.inner)?.is_empty() {
+    if !is_subquery_derived_join(&join.join_type)
+        || free_columns_for(ctx, join.inner)?.is_empty()
+        || !free_columns_for(ctx, join.outer)?.is_empty()
+    {
         return Ok(None);
     }
 
@@ -463,209 +405,26 @@ fn try_simple_elimination(
     for predicate in &rewrite.predicates {
         register_equality_predicate(*predicate, &mut state.cclasses, &ctx.query);
     }
-    let join_type = if matches!(join.join_type, JoinType::Single) && rewrite.saw_aggregation {
-        JoinType::LeftOuter
-    } else {
-        join.join_type
-    };
+    if !free_columns_for(ctx, inner)?.is_empty()
+        || !columns_available(ctx, inner, &rewrite.inner_columns)?
+    {
+        return Ok(None);
+    }
     let on = make_and(
         std::iter::once(join.on).chain(rewrite.predicates).collect(),
         &mut ctx.query,
     );
 
-    state.changed = true;
-
-    Ok(Some(
-        OperatorData::Join(Join {
-            join_type,
-            on,
-            outer: join.outer,
-            inner,
-        })
-        .add(&mut ctx.query),
-    ))
-}
-
-fn rewrite_count_defaults(
-    rewritten: Operator,
-    original: Operator,
-    query: &crate::QueryContext,
-) -> Vec<Column> {
-    if rewritten == original {
-        return Vec::new();
-    }
-
-    let OperatorData::Join(join) = rewritten.get(query) else {
-        return Vec::new();
-    };
-    if !matches!(join.join_type, JoinType::LeftOuter) {
-        return Vec::new();
-    }
-
-    collect_count_aggregate_columns(join.inner, query)
-}
-
-fn default_scalar_count_after_outer_join(
-    operator: OperatorData,
-    count_defaults: &mut Vec<Column>,
-    ctx: &mut OptimizerContext,
-) -> OperatorData {
-    if count_defaults.is_empty() {
-        return operator;
-    }
-
-    match operator {
-        OperatorData::Map(mut map) => {
-            let observed = map
-                .computations
-                .iter()
-                .any(|(_, expr)| expr_references_any(*expr, count_defaults, ctx));
-            map.computations = map
-                .computations
-                .into_iter()
-                .map(|(column, expr)| {
-                    (
-                        column,
-                        coalesce_count_defaults_in_expr(expr, count_defaults, &mut ctx.query),
-                    )
-                })
-                .collect();
-            if observed {
-                count_defaults.clear();
-            }
-            OperatorData::Map(map)
-        }
-        OperatorData::Selection(mut selection) => {
-            selection.predicate = coalesce_count_defaults_in_expr(
-                selection.predicate,
-                count_defaults,
-                &mut ctx.query,
-            );
-            OperatorData::Selection(selection)
-        }
-        OperatorData::Sort(mut sort) => {
-            sort.keys = sort
-                .keys
-                .into_iter()
-                .map(|mut key| {
-                    key.expr =
-                        coalesce_count_defaults_in_expr(key.expr, count_defaults, &mut ctx.query);
-                    key
-                })
-                .collect();
-            OperatorData::Sort(sort)
-        }
-        OperatorData::Join(mut join) => {
-            join.on = coalesce_count_defaults_in_expr(join.on, count_defaults, &mut ctx.query);
-            OperatorData::Join(join)
-        }
-        operator => operator,
-    }
-}
-
-fn coalesce_count_defaults_in_expr(
-    expr: Expr,
-    count_defaults: &[Column],
-    query: &mut crate::QueryContext,
-) -> Expr {
-    match expr.get(query).clone() {
-        ExprData::ColumnRef(column) if count_defaults.contains(&column) => {
-            let value = ExprData::ColumnRef(column).add(query);
-            let zero = ExprData::Literal(crate::ScalarValue::Int64(0)).add(query);
-            ExprData::ScalarFunction {
-                function: crate::ScalarFunction::Coalesce,
-                args: vec![value, zero],
-            }
-            .add(query)
-        }
-        ExprData::Unary { op, expr: input } => ExprData::Unary {
-            op,
-            expr: coalesce_count_defaults_in_expr(input, count_defaults, query),
-        }
-        .add(query),
-        ExprData::Binary { op, left, right } => ExprData::Binary {
-            op,
-            left: coalesce_count_defaults_in_expr(left, count_defaults, query),
-            right: coalesce_count_defaults_in_expr(right, count_defaults, query),
-        }
-        .add(query),
-        ExprData::Nary { op, exprs } => ExprData::Nary {
-            op,
-            exprs: exprs
-                .into_iter()
-                .map(|expr| coalesce_count_defaults_in_expr(expr, count_defaults, query))
-                .collect(),
-        }
-        .add(query),
-        ExprData::Cast { expr: input, ty } => ExprData::Cast {
-            expr: coalesce_count_defaults_in_expr(input, count_defaults, query),
-            ty,
-        }
-        .add(query),
-        ExprData::CaseWhen {
-            when_then,
-            else_expr,
-        } => ExprData::CaseWhen {
-            when_then: when_then
-                .into_iter()
-                .map(|(when, then)| {
-                    (
-                        coalesce_count_defaults_in_expr(when, count_defaults, query),
-                        coalesce_count_defaults_in_expr(then, count_defaults, query),
-                    )
-                })
-                .collect(),
-            else_expr: else_expr
-                .map(|else_expr| coalesce_count_defaults_in_expr(else_expr, count_defaults, query)),
-        }
-        .add(query),
-        ExprData::ScalarFunction { function, args } => ExprData::ScalarFunction {
-            function,
-            args: args
-                .into_iter()
-                .map(|expr| coalesce_count_defaults_in_expr(expr, count_defaults, query))
-                .collect(),
-        }
-        .add(query),
-        ExprData::Like {
-            negated,
-            expr: input,
-            pattern,
-            case_insensitive,
-        } => ExprData::Like {
-            negated,
-            expr: coalesce_count_defaults_in_expr(input, count_defaults, query),
-            pattern: coalesce_count_defaults_in_expr(pattern, count_defaults, query),
-            case_insensitive,
-        }
-        .add(query),
-        ExprData::Literal(_)
-        | ExprData::ColumnRef(_)
-        | ExprData::Exists { .. }
-        | ExprData::InSubquery { .. }
-        | ExprData::ScalarSubquery { .. } => expr,
-    }
-}
-
-fn expr_references_any(expr: Expr, columns: &[Column], ctx: &mut OptimizerContext) -> bool {
-    expr_used_columns(&ctx.query, &mut ctx.analyses, expr)
-        .map(|used| used.into_iter().any(|column| columns.contains(&column)))
-        .unwrap_or(false)
-}
-
-fn collect_count_aggregate_columns(op: Operator, query: &crate::QueryContext) -> Vec<Column> {
-    match op.get(query) {
-        OperatorData::Aggregation(aggregation) => aggregation
-            .aggregates
-            .iter()
-            .filter_map(|(column, aggregate)| is_count_aggregate(aggregate).then_some(*column))
-            .collect(),
-        data => data
-            .inputs()
-            .into_iter()
-            .flat_map(|input| collect_count_aggregate_columns(input, query))
-            .collect(),
-    }
+    let candidate = OperatorData::Join(Join {
+        join_type: join.join_type,
+        on,
+        outer: join.outer,
+        inner,
+    })
+    .add(&mut ctx.query);
+    Ok(free_columns_for(ctx, candidate)?
+        .is_empty()
+        .then_some(candidate))
 }
 
 fn finish_when_accessing_empty(
@@ -734,7 +493,6 @@ struct InnerRewrite {
     input: Option<Operator>,
     predicates: Vec<Expr>,
     inner_columns: Vec<Column>,
-    saw_aggregation: bool,
 }
 
 impl InnerRewrite {
@@ -752,7 +510,6 @@ impl InnerRewrite {
     fn merge_child(&mut self, child: InnerRewrite) {
         self.predicates.extend(child.predicates);
         extend_unique_columns(&mut self.inner_columns, child.inner_columns);
-        self.saw_aggregation |= child.saw_aggregation;
     }
 }
 
@@ -765,29 +522,6 @@ fn lift_correlated_predicates(
     match op.get(&ctx.query).clone() {
         OperatorData::Selection(selection) => {
             lift_from_selection(op, selection, lift_outer_only, cclasses, ctx)
-        }
-        OperatorData::Aggregation(aggregation) => {
-            let child =
-                lift_correlated_predicates(aggregation.input, lift_outer_only, cclasses, ctx)?;
-            if child.predicates.is_empty() {
-                return Ok(InnerRewrite::unchanged(op));
-            }
-
-            let input = child.input(aggregation.input);
-            let mut keys = aggregation.keys;
-            expose_columns_as_grouping_keys(&mut keys, &child.inner_columns, &mut ctx.query);
-            let new_op = OperatorData::Aggregation(crate::Aggregation {
-                keys,
-                aggregates: aggregation.aggregates,
-                input,
-            })
-            .add(&mut ctx.query);
-
-            Ok(InnerRewrite {
-                input: Some(new_op),
-                saw_aggregation: true,
-                ..child
-            })
         }
         OperatorData::Map(map) => lift_from_unary(
             op,
@@ -853,23 +587,6 @@ fn lift_correlated_predicates(
             lift_outer_only,
             cclasses,
         ),
-        OperatorData::Join(join) if matches!(join.join_type, JoinType::Single) => lift_from_binary(
-            op,
-            join.outer,
-            join.inner,
-            ctx,
-            |outer, inner, ctx| {
-                OperatorData::Join(Join {
-                    join_type: join.join_type,
-                    on: join.on,
-                    outer,
-                    inner,
-                })
-                .add(ctx)
-            },
-            false,
-            cclasses,
-        ),
         OperatorData::Join(_) => Ok(InnerRewrite::unchanged(op)),
         OperatorData::CrossProduct(cross) => lift_from_binary(
             op,
@@ -907,20 +624,6 @@ fn lift_from_projection(
         input: Some(rebuilt),
         ..child
     })
-}
-
-fn expose_columns_as_grouping_keys(
-    keys: &mut Vec<Expr>,
-    columns: &[Column],
-    query: &mut crate::QueryContext,
-) {
-    for column in columns {
-        if !keys.iter().any(
-            |key| matches!(key.get(query), ExprData::ColumnRef(existing) if existing == column),
-        ) {
-            keys.push(ExprData::ColumnRef(*column).add(query));
-        }
-    }
 }
 
 fn lift_from_selection(
@@ -976,7 +679,6 @@ fn lift_from_selection(
         input: Some(input),
         predicates: lift,
         inner_columns,
-        ..InnerRewrite::default()
     };
     result.merge_child(child);
     Ok(result)
@@ -1046,12 +748,6 @@ fn expose_columns(
     }
 
     match op.get(&ctx.query).clone() {
-        OperatorData::Aggregation(mut aggregation) => {
-            let input = expose_columns(aggregation.input, columns, ctx)?;
-            aggregation.input = input;
-            expose_columns_as_grouping_keys(&mut aggregation.keys, columns, &mut ctx.query);
-            Ok(OperatorData::Aggregation(aggregation).add(&mut ctx.query))
-        }
         OperatorData::Projection(mut projection) => {
             let input = expose_columns(projection.input, columns, ctx)?;
             projection.input = input;
@@ -1237,40 +933,31 @@ mod tests {
     };
     use arrow_schema::DataType;
 
-    fn expr_contains_coalesce(expr: crate::Expr, query: &QueryContext) -> bool {
-        match expr.get(query) {
-            ExprData::ScalarFunction {
-                function: crate::ScalarFunction::Coalesce,
-                ..
-            } => true,
-            ExprData::Unary { expr, .. } => expr_contains_coalesce(*expr, query),
-            ExprData::Binary { left, right, .. } => {
-                expr_contains_coalesce(*left, query) || expr_contains_coalesce(*right, query)
-            }
-            ExprData::Nary { exprs, .. } => exprs
-                .iter()
-                .any(|expr| expr_contains_coalesce(*expr, query)),
-            ExprData::Cast { expr, .. } => expr_contains_coalesce(*expr, query),
-            ExprData::CaseWhen {
-                when_then,
-                else_expr,
-            } => {
-                when_then.iter().any(|(when, then)| {
-                    expr_contains_coalesce(*when, query) || expr_contains_coalesce(*then, query)
-                }) || else_expr.is_some_and(|else_expr| expr_contains_coalesce(else_expr, query))
-            }
-            ExprData::ScalarFunction { args, .. } => {
-                args.iter().any(|expr| expr_contains_coalesce(*expr, query))
-            }
-            ExprData::Like { expr, pattern, .. } => {
-                expr_contains_coalesce(*expr, query) || expr_contains_coalesce(*pattern, query)
-            }
-            ExprData::Literal(_)
-            | ExprData::ColumnRef(_)
-            | ExprData::Exists { .. }
-            | ExprData::InSubquery { .. }
-            | ExprData::ScalarSubquery { .. } => false,
-        }
+    fn binding_join(
+        opt: &mut crate::OptimizerContext,
+        root: crate::Operator,
+        visible: &[crate::Column],
+    ) -> Join {
+        assert_eq!(
+            opt.analyses
+                .get::<AvailableColumns>(&opt.query, root)
+                .unwrap(),
+            visible
+        );
+        let OperatorData::Projection(project) = root.get(&opt.query) else {
+            panic!("expected projection hiding binding columns");
+        };
+        let OperatorData::Join(join) = project.input.get(&opt.query).clone() else {
+            panic!("expected binding reattachment");
+        };
+        assert_eq!(join.join_type, JoinType::LeftOuter);
+        assert!(
+            opt.analyses
+                .get::<FreeColumns>(&opt.query, join.inner)
+                .unwrap()
+                .is_empty()
+        );
+        join
     }
 
     #[test]
@@ -1506,33 +1193,15 @@ mod tests {
 
     #[test]
     fn unnests_correlated_scalar_aggregate_as_left_outer_join() {
-        // Shape:
-        //
-        //   SingleJoin(outer,
-        //     Aggregation([], min(value),
-        //       Selection(inner_key = outer_key, inner_scan)))
-        //
-        // The scalar aggregate must become a left outer join and the lifted
-        // inner key must be added to the aggregate grouping keys. Otherwise the
-        // join condition would refer to a column the aggregate no longer
-        // produces, and empty correlated matches would lose scalar-subquery
-        // NULL semantics.
         let mut query = QueryContext::new();
         let outer_key = ColumnData::new("outer_key", DataType::Int64).add(&mut query);
         let inner_key = ColumnData::new("inner_key", DataType::Int64).add(&mut query);
         let inner_value = ColumnData::new("inner_value", DataType::Int64).add(&mut query);
         let min_value = ColumnData::new("min_value", DataType::Int64).add(&mut query);
 
-        let outer = OperatorData::Scan(Scan {
-            table: TableRef::bare("outer_t"),
-            columns: vec![outer_key],
-        })
-        .add(&mut query);
-        let inner_scan = OperatorData::Scan(Scan {
-            table: TableRef::bare("inner_t"),
-            columns: vec![inner_key, inner_value],
-        })
-        .add(&mut query);
+        let outer = query.add_repeatable_scan(TableRef::bare("outer_t"), vec![outer_key]);
+        let inner_scan =
+            query.add_repeatable_scan(TableRef::bare("inner_t"), vec![inner_key, inner_value]);
         let predicate = ExprData::Binary {
             op: BinaryOp::Eq,
             left: ExprData::ColumnRef(inner_key).add(&mut query),
@@ -1572,49 +1241,24 @@ mod tests {
         assert_eq!(result, PassResult::Changed);
 
         let root = opt.query.root().unwrap();
-        let OperatorData::Join(join) = root.get(&opt.query) else {
-            panic!("root should be a join");
-        };
-        assert_eq!(join.join_type, JoinType::LeftOuter);
-        assert!(
-            opt.analyses
-                .get::<FreeColumns>(&opt.query, join.inner)
-                .unwrap()
-                .is_empty()
+        let join = binding_join(&mut opt, root, &[outer_key, min_value]);
+        assert_eq!(join.outer, outer);
+        assert_eq!(
+            super::HolisticUnnesting.run(&mut opt).unwrap(),
+            PassResult::Unchanged
         );
-
-        let OperatorData::Aggregation(aggregation) = join.inner.get(&opt.query) else {
-            panic!("inner should remain an aggregation");
-        };
-        assert_eq!(aggregation.keys.len(), 1);
-        assert!(matches!(
-            aggregation.keys[0].get(&opt.query),
-            ExprData::ColumnRef(column) if *column == inner_key
-        ));
+        assert_eq!(opt.query.root(), Some(root));
     }
 
     #[test]
     fn unnests_correlated_scalar_count_aggregate_as_left_outer_join() {
-        // COUNT is the scalar aggregate edge case: after decorrelation the
-        // grouped aggregate produces no row for an outer key with no matches.
-        // The pass rewrites the scalar join as a left outer join so later
-        // expression handling can default COUNT outputs to zero at the parent
-        // map/projection layer.
         let mut query = QueryContext::new();
         let outer_key = ColumnData::new("outer_key", DataType::Int64).add(&mut query);
         let inner_key = ColumnData::new("inner_key", DataType::Int64).add(&mut query);
         let count_value = ColumnData::new("count_value", DataType::Int64).add(&mut query);
 
-        let outer = OperatorData::Scan(Scan {
-            table: TableRef::bare("outer_t"),
-            columns: vec![outer_key],
-        })
-        .add(&mut query);
-        let inner_scan = OperatorData::Scan(Scan {
-            table: TableRef::bare("inner_t"),
-            columns: vec![inner_key],
-        })
-        .add(&mut query);
+        let outer = query.add_repeatable_scan(TableRef::bare("outer_t"), vec![outer_key]);
+        let inner_scan = query.add_repeatable_scan(TableRef::bare("inner_t"), vec![inner_key]);
         let predicate = ExprData::Binary {
             op: BinaryOp::Eq,
             left: ExprData::ColumnRef(inner_key).add(&mut query),
@@ -1647,39 +1291,52 @@ mod tests {
         assert_eq!(result, PassResult::Changed);
 
         let root = opt.query.root().unwrap();
-        let OperatorData::Join(join) = root.get(&opt.query) else {
-            panic!("root should be a join");
+        let join = binding_join(&mut opt, root, &[outer_key, count_value]);
+        assert_eq!(join.outer, outer);
+
+        // The same predicate fixes the sole original group key, but an inequality
+        // can produce multiple groups and must retain Single.
+        let query = &mut opt.query;
+        let OperatorData::Aggregation(mut grouped) = aggregate.get(query).clone() else {
+            unreachable!()
         };
-        assert_eq!(join.join_type, JoinType::LeftOuter);
-        assert!(
-            opt.analyses
-                .get::<FreeColumns>(&opt.query, join.inner)
-                .unwrap()
-                .is_empty()
+        grouped.keys.push(ExprData::ColumnRef(inner_key).add(query));
+        let predicate = ExprData::Binary {
+            op: BinaryOp::Lt,
+            left: ExprData::ColumnRef(inner_key).add(query),
+            right: ExprData::ColumnRef(outer_key).add(query),
+        }
+        .add(query);
+        grouped.input = OperatorData::Selection(Selection {
+            predicate,
+            input: inner_scan,
+        })
+        .add(query);
+        let grouped = OperatorData::Aggregation(grouped).add(query);
+        let original = OperatorData::Join(Join {
+            join_type: JoinType::Single,
+            on,
+            outer,
+            inner: grouped,
+        })
+        .add(query);
+        query.set_root(original);
+        assert_eq!(
+            super::HolisticUnnesting.run(&mut opt).unwrap(),
+            PassResult::Unchanged
         );
+        assert_eq!(opt.query.root(), Some(original));
     }
 
     #[test]
     fn defaults_scalar_count_before_selection_predicate_observes_it() {
-        // COUNT defaulting must happen anywhere the scalar result is observed,
-        // not only in projection maps. A filter such as
-        // `(SELECT count(*) ...) = 0` should compare `COALESCE(count, 0)` after
-        // the scalar aggregate is decorrelated into a left outer join.
         let mut query = QueryContext::new();
         let outer_key = ColumnData::new("outer_key", DataType::Int64).add(&mut query);
         let inner_key = ColumnData::new("inner_key", DataType::Int64).add(&mut query);
         let count_value = ColumnData::new("count_value", DataType::Int64).add(&mut query);
 
-        let outer = OperatorData::Scan(Scan {
-            table: TableRef::bare("outer_t"),
-            columns: vec![outer_key],
-        })
-        .add(&mut query);
-        let inner_scan = OperatorData::Scan(Scan {
-            table: TableRef::bare("inner_t"),
-            columns: vec![inner_key],
-        })
-        .add(&mut query);
+        let outer = query.add_repeatable_scan(TableRef::bare("outer_t"), vec![outer_key]);
+        let inner_scan = query.add_repeatable_scan(TableRef::bare("inner_t"), vec![inner_key]);
         let correlated = ExprData::Binary {
             op: BinaryOp::Eq,
             left: ExprData::ColumnRef(inner_key).add(&mut query),
@@ -1723,14 +1380,26 @@ mod tests {
         assert_eq!(result, PassResult::Changed);
 
         let root = opt.query.root().unwrap();
-        let OperatorData::Selection(selection) = root.get(&opt.query) else {
+        let OperatorData::Selection(selection) = root.get(&opt.query).clone() else {
             panic!("root should remain a selection");
         };
-        assert!(expr_contains_coalesce(selection.predicate, &opt.query));
-        let OperatorData::Join(join) = selection.input.get(&opt.query) else {
-            panic!("selection input should be the decorrelated join");
+        assert_eq!(selection.predicate, predicate);
+        let join = binding_join(&mut opt, selection.input, &[outer_key, count_value]);
+        let OperatorData::Map(map) = join.inner.get(&opt.query) else {
+            panic!("COUNT must be repaired in the RHS");
         };
-        assert_eq!(join.join_type, JoinType::LeftOuter);
+        assert!(
+            map.computations
+                .iter()
+                .any(|(column, expr)| *column == count_value
+                    && matches!(
+                        expr.get(&opt.query),
+                        ExprData::ScalarFunction {
+                            function: crate::ScalarFunction::Coalesce,
+                            ..
+                        }
+                    ))
+        );
     }
 
     #[test]
@@ -2117,11 +1786,6 @@ mod tests {
 
     #[test]
     fn keeps_distinct_inner_key_handle_when_field_metadata_conflicts() {
-        // Regression for self-correlations where outer and inner columns have
-        // identical relation/name metadata but different handles, as in TPC-H
-        // self-subqueries. The lifted join condition must use the inner handle
-        // exposed by the aggregate, not accidentally match or reuse the outer
-        // handle by display name.
         let mut query = QueryContext::new();
         let outer_key =
             ColumnData::with_qualifier("ps_partkey", DataType::Int64, "partsupp").add(&mut query);
@@ -2131,16 +1795,11 @@ mod tests {
             .add(&mut query);
         let min_value = ColumnData::new("min_value", DataType::Int64).add(&mut query);
 
-        let outer = OperatorData::Scan(Scan {
-            table: TableRef::bare("outer_partsupp"),
-            columns: vec![outer_key],
-        })
-        .add(&mut query);
-        let inner_scan = OperatorData::Scan(Scan {
-            table: TableRef::bare("inner_partsupp"),
-            columns: vec![inner_key, inner_value],
-        })
-        .add(&mut query);
+        let outer = query.add_repeatable_scan(TableRef::bare("outer_partsupp"), vec![outer_key]);
+        let inner_scan = query.add_repeatable_scan(
+            TableRef::bare("inner_partsupp"),
+            vec![inner_key, inner_value],
+        );
         let predicate = ExprData::Binary {
             op: BinaryOp::Eq,
             left: ExprData::ColumnRef(outer_key).add(&mut query),
@@ -2180,35 +1839,24 @@ mod tests {
         assert_eq!(result, PassResult::Changed);
 
         let root = opt.query.root().unwrap();
-        let OperatorData::Join(join) = root.get(&opt.query) else {
-            panic!("root should be a join");
+        let join = binding_join(&mut opt, root, &[outer_key, min_value]);
+        let ExprData::Binary {
+            op: BinaryOp::IsNotDistinctFrom,
+            left,
+            right,
+        } = join.on.get(&opt.query)
+        else {
+            panic!("expected null-safe identity");
         };
-        let inner_columns = opt
-            .analyses
-            .get::<AvailableColumns>(&opt.query, join.inner)
-            .unwrap();
-        assert_ne!(outer_key, inner_key);
-        assert!(inner_columns.contains(&inner_key));
-        assert!(matches!(
-            join.on.get(&opt.query),
-            ExprData::Binary { right, .. }
-                if matches!(right.get(&opt.query), ExprData::ColumnRef(column) if *column == inner_key)
-        ));
+        assert!(
+            matches!(left.get(&opt.query), ExprData::ColumnRef(column) if *column == outer_key)
+        );
+        assert!(matches!(right.get(&opt.query), ExprData::ColumnRef(column)
+            if *column != inner_key && column.get(&opt.query).name != inner_key.get(&opt.query).name));
     }
 
     #[test]
     fn unnests_scalar_aggregate_through_map_and_projection_wrappers() {
-        // Shape:
-        //
-        //   SingleJoin(outer,
-        //     Projection(scaled_avg,
-        //       Map(scaled_avg = 0.2 * avg,
-        //         Aggregation([], avg(value),
-        //           Selection(inner_key = outer_key, inner_scan)))))
-        //
-        // The aggregate grouping key introduced by lifting must survive the
-        // map/projection wrappers. This mirrors TPC-H style scalar aggregate
-        // expressions such as `0.2 * avg(...)`.
         let mut query = QueryContext::new();
         let outer_key = ColumnData::new("p_partkey", DataType::Int64).add(&mut query);
         let outer_quantity = ColumnData::new("l_quantity", DataType::Int64).add(&mut query);
@@ -2217,16 +1865,10 @@ mod tests {
         let avg_quantity = ColumnData::new("avg_quantity", DataType::Float64).add(&mut query);
         let scaled_avg = ColumnData::new("scaled_avg", DataType::Float64).add(&mut query);
 
-        let outer = OperatorData::Scan(Scan {
-            table: TableRef::bare("joined"),
-            columns: vec![outer_key, outer_quantity],
-        })
-        .add(&mut query);
-        let inner_scan = OperatorData::Scan(Scan {
-            table: TableRef::bare("lineitem"),
-            columns: vec![inner_key, inner_quantity],
-        })
-        .add(&mut query);
+        let outer =
+            query.add_repeatable_scan(TableRef::bare("joined"), vec![outer_key, outer_quantity]);
+        let inner_scan =
+            query.add_repeatable_scan(TableRef::bare("lineitem"), vec![inner_key, inner_quantity]);
         let predicate = ExprData::Binary {
             op: BinaryOp::Eq,
             left: ExprData::ColumnRef(inner_key).add(&mut query),
@@ -2282,21 +1924,13 @@ mod tests {
         assert_eq!(result, PassResult::Changed);
 
         let root = opt.query.root().unwrap();
-        let OperatorData::Join(join) = root.get(&opt.query) else {
-            panic!("root should be a join");
-        };
-        assert_eq!(join.join_type, JoinType::LeftOuter);
-        assert!(
-            opt.analyses
-                .get::<FreeColumns>(&opt.query, join.inner)
-                .unwrap()
-                .is_empty()
-        );
-        let inner_columns = opt
+        let join = binding_join(&mut opt, root, &[outer_key, outer_quantity, scaled_avg]);
+        let visible = opt
             .analyses
             .get::<AvailableColumns>(&opt.query, join.inner)
             .unwrap();
-        assert!(inner_columns.contains(&inner_key));
+        assert!(!visible.contains(&inner_key));
+        assert!(visible.contains(&scaled_avg));
     }
 
     #[test]

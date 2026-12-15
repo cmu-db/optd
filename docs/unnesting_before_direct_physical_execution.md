@@ -22,9 +22,10 @@ SQL
 -> DataFusion physical execution
 ```
 
-`to_df_logical` is retained for tests, debugging, and compatibility. Physical
-conversion failures should be loud rather than silently falling back to the
-logical path.
+`to_df_logical` is retained for tests, debugging, and compatibility. The runner
+tries logical conversion when the direct converter returns `Unsupported`.
+Tests that require direct execution assert `IrExecutionPath::Physical` rather
+than relying on successful results alone.
 
 ## Phase 1: TPC-H Unnesting
 
@@ -55,14 +56,16 @@ Use `FreeColumns` to verify the rewrite:
 
 - Before unnesting, identify subquery-derived join inputs whose inner side has free columns from the outer side.
 - After unnesting, assert that rewritten join inputs no longer contain free outer columns.
-- For scalar aggregate subqueries, lift correlated conjuncts into the parent join, add inner correlation columns as aggregate grouping keys, and project those keys through wrapper operators as needed.
-- If an exposed inner correlation key conflicts with an outer qualified field name, compute a fresh unqualified key and rewrite the lifted join predicate to use it.
+- For scalar aggregate subqueries, partition real input matches by the distinct
+  outer binding tuple. Seed empty scalar groups before rebuilding consumers of
+  aggregate results. See [the binding domain](holistic_unnesting.md#the-aggregate-binding-domain)
+  for the proof, supported shapes, and limits.
 - Add optimizer tests that inspect `FreeColumns` on rewritten plans, not only SQL results.
 - In the direct physical path, reject any join input whose `FreeColumns` are not
   satisfied by that input's own schema.
 
-Unsupported non-TPC-H correlated shapes may continue through the logical
-compatibility path when explicitly run with `--logical`.
+Unsupported correlated shapes remain in the IR. Some can execute through the
+logical compatibility path. That is not evidence of direct physical support.
 
 ## Direct Physical Execution Follow-Up
 
@@ -91,7 +94,9 @@ For the current direct physical path:
 - Keep focused `--logical` coverage for the compatibility path.
 - Keep `to_df_physical` converter-level coverage.
 - Test that the optimizer pipeline includes `HolisticUnnesting` after `ExprSimplify`.
-- Test that `HolisticUnnesting` lifts correlated semi-join predicates and scalar aggregate predicates, then verify the rewritten inner input with `FreeColumns`.
+- Test that `HolisticUnnesting` lifts supported semi-join predicates and partitions
+  correlated aggregates. Check the rewritten inputs with `FreeColumns` and use
+  strict runner tests to verify direct execution.
 
 For Phase 1 implementation:
 

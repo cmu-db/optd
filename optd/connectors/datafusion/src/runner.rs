@@ -1064,7 +1064,10 @@ mod tests {
     }
 
     async fn assert_physical_int_rows(runner: &OptdRunner, sql: &str, expected: &[&[Option<i64>]]) {
-        let (schema, batches, path) = runner.try_via_ir_with_path(sql).await.unwrap();
+        let (schema, batches, path) = runner
+            .try_via_ir_with_path(sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
         assert_eq!(path, IrExecutionPath::Physical, "{sql}");
         let rows: Vec<Vec<Option<i64>>> = batches
             .iter()
@@ -1107,6 +1110,18 @@ mod tests {
         )
         .await;
         assert_physical_int_rows(&runner, "SELECT k FROM l WHERE EXISTS (SELECT COUNT(*) FROM r WHERE v = k GROUP BY v) ORDER BY k", &[&[Some(1)]]).await;
+        assert_physical_int_rows(
+            &runner,
+            "SELECT k FROM l WHERE k IN (SELECT COUNT(*) FROM r WHERE v = k) ORDER BY k",
+            &[&[Some(1)]],
+        )
+        .await;
+        assert_physical_int_rows(&runner, "SELECT k FROM l WHERE EXISTS (SELECT COUNT(*) FROM r WHERE v = k HAVING COUNT(*) = 0) ORDER BY k NULLS LAST", &[&[Some(3)], &[Some(3)], &[None]]).await;
+        assert_physical_int_rows(
+            &runner,
+            "SELECT k, CASE WHEN NOT EXISTS (SELECT COUNT(*) FROM r WHERE v = k) THEN 0 ELSE 1 END FROM l ORDER BY k NULLS LAST",
+            &[&[Some(1), Some(1)], &[Some(3), Some(1)], &[Some(3), Some(1)], &[None, Some(1)]],
+        ).await;
     }
 
     #[tokio::test]
@@ -1119,7 +1134,7 @@ mod tests {
             .unwrap();
         assert_physical_int_rows(
             &runner,
-            "SELECT k FROM l ORDER BY k NULLS LAST",
+            CORRELATED_EXISTS,
             &[&[Some(1)], &[Some(3)], &[Some(3)], &[None]],
         )
         .await;
@@ -1148,11 +1163,20 @@ mod tests {
                 [Some(1), Some(4), Some(4), Some(1)],
             ),
             (
+                "COUNT(DISTINCT v) FROM r WHERE v < k",
+                [Some(0), Some(2), Some(2), Some(0)],
+            ),
+            (
+                "COUNT(COALESCE(v, 0)) FROM r WHERE v < k AND v > 10",
+                [Some(0); 4],
+            ),
+            (
                 "COUNT(*) FROM r WHERE v < k OR k IS NULL",
                 [Some(0), Some(3), Some(3), Some(3)],
             ),
         ] {
-            let sql = format!("SELECT k, (SELECT {expression}) FROM l ORDER BY k NULLS LAST");
+            let sql =
+                format!("SELECT k, (SELECT {expression}) AS result FROM l ORDER BY k NULLS LAST");
             let [a, b, c, d] = expected;
             assert_physical_int_rows(
                 &runner,
@@ -1161,6 +1185,72 @@ mod tests {
             )
             .await;
         }
+    }
+
+    #[tokio::test]
+    async fn correlated_aggregate_composite_and_null_bindings_are_physical() {
+        let runner = correlated_aggregate_runner().await;
+        runner
+            .execute_sql("INSERT INTO r VALUES (NULL)")
+            .await
+            .unwrap();
+        for (op, null_count) in [("=", 0), ("IS NOT DISTINCT FROM", 1)] {
+            let sql = format!(
+                "SELECT k, (SELECT COUNT(*) FROM r WHERE v {op} k) AS n FROM l ORDER BY k NULLS LAST"
+            );
+            assert_physical_int_rows(
+                &runner,
+                &sql,
+                &[
+                    &[Some(1), Some(1)],
+                    &[Some(3), Some(0)],
+                    &[Some(3), Some(0)],
+                    &[None, Some(null_count)],
+                ],
+            )
+            .await;
+        }
+        for sql in [
+            "CREATE TABLE o (k BIGINT, x BIGINT)",
+            "INSERT INTO o VALUES (3, NULL), (3, NULL), (3, 1), (1, NULL)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        assert_physical_int_rows(
+            &runner,
+            "SELECT k, x, (SELECT COUNT(*) FROM r WHERE v < k AND (x IS NULL OR v = x)) AS n \
+             FROM o ORDER BY k, x NULLS FIRST",
+            &[
+                &[Some(1), None, Some(0)],
+                &[Some(3), None, Some(3)],
+                &[Some(3), None, Some(3)],
+                &[Some(3), Some(1), Some(1)],
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn correlated_aggregate_with_multiple_groups_rejects_direct_execution() {
+        let runner = correlated_aggregate_runner().await;
+        let sql = "SELECT (SELECT COUNT(*) FROM r WHERE v < k GROUP BY v) AS n FROM l";
+        let logical = runner.parse_logical_plan(sql).await.unwrap();
+        let optimized = runner
+            .optimized_ir_from_logical_plan(&logical)
+            .await
+            .unwrap();
+        let converted = crate::to_df_physical::to_physical_plan(&optimized, &runner.session).await;
+        assert!(
+            matches!(
+                converted,
+                Err(crate::to_df_physical::ToPhysicalError::Unsupported(_))
+            ),
+            "{converted:?}"
+        );
+        assert!(
+            runner.execute_sql(sql).await.is_err(),
+            "a multi-row scalar must not produce rows via fallback"
+        );
     }
 
     #[tokio::test]
