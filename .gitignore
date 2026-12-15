@@ -7,3 +7,6 @@
 # Generated/scratch artifacts.
 /artifacts/
 /.pi/
+
+# OS local metadata
+.DS_Store
