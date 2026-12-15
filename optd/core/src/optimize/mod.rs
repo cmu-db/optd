@@ -5,6 +5,7 @@ pub mod join_tree_normalize;
 pub mod mark_join_to_semi_join;
 pub mod predicate_pushdown;
 pub mod projection_elimination;
+mod subquery_safety;
 pub mod subquery_to_join;
 pub mod unnesting;
 pub use expr_simplify::ExprSimplify;
