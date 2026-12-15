@@ -95,6 +95,7 @@ fn rewrite_operator(op: Operator, ctx: &mut OptimizerContext) -> Option<Operator
             }
             if any {
                 let new_op = OperatorData::Map(crate::Map {
+                    execution: crate::Execution::Logical,
                     computations,
                     input,
                 })
@@ -128,7 +129,12 @@ fn rewrite_selection(
     let mut input = sel.input;
     let mut predicate = sel.predicate;
     if lift_subqueries_from_expr(predicate, &mut input, ctx).apply_to(&mut predicate) {
-        let new_op = OperatorData::Selection(Selection { predicate, input }).add(&mut ctx.query);
+        let new_op = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            predicate,
+            input,
+        })
+        .add(&mut ctx.query);
         Some(new_op)
     } else {
         None
@@ -234,6 +240,7 @@ fn try_direct_semijoin(sel: &crate::Selection, ctx: &mut OptimizerContext) -> Op
     };
 
     let join = OperatorData::Join(Join {
+        execution: crate::Execution::Logical,
         join_type,
         on,
         outer: sel.input,
@@ -265,6 +272,7 @@ fn lift_subqueries_from_expr(
             };
             let on = ExprData::Literal(crate::ScalarValue::Boolean(true)).add(&mut ctx.query);
             let join = OperatorData::Join(Join {
+                execution: crate::Execution::Logical,
                 join_type,
                 on,
                 outer: *input,
@@ -304,6 +312,7 @@ fn lift_subqueries_from_expr(
             }
             .add(&mut ctx.query);
             let match_join = OperatorData::Join(Join {
+                execution: crate::Execution::Logical,
                 join_type: JoinType::LeftMark {
                     marker: match_mark,
                     nullable: false,
@@ -333,6 +342,7 @@ fn lift_subqueries_from_expr(
             }
             .add(&mut ctx.query);
             let unknown_join = OperatorData::Join(Join {
+                execution: crate::Execution::Logical,
                 join_type: JoinType::LeftMark {
                     marker: unknown_mark,
                     nullable: false,
@@ -370,6 +380,7 @@ fn lift_subqueries_from_expr(
             let scalar_col = single_available_column(subquery, ctx);
             let on = ExprData::Literal(crate::ScalarValue::Boolean(true)).add(&mut ctx.query);
             let join = OperatorData::Join(Join {
+                execution: crate::Execution::Logical,
                 join_type: JoinType::Single,
                 on,
                 outer: *input,
@@ -604,11 +615,13 @@ mod tests {
         let oid = ColumnData::new("oid", DataType::Int64).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![uid],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![oid],
         })
@@ -620,11 +633,16 @@ mod tests {
         }
         .add(&mut ctx);
         let sel = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: exists,
             input: users,
         })
         .add(&mut ctx);
-        let out = OperatorData::Output(Output { input: sel }).add(&mut ctx);
+        let out = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: sel,
+        })
+        .add(&mut ctx);
         ctx.set_root(out);
 
         let ctx = run_pass(ctx);
@@ -648,11 +666,13 @@ mod tests {
         let oid = ColumnData::new("oid", DataType::Int64).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![uid],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![oid],
         })
@@ -664,6 +684,7 @@ mod tests {
         }
         .add(&mut ctx);
         let sel = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: exists,
             input: users,
         })
@@ -687,11 +708,13 @@ mod tests {
         let oid = ColumnData::new("oid", DataType::Int64).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![uid],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![oid],
         })
@@ -705,6 +728,7 @@ mod tests {
         }
         .add(&mut ctx);
         let sel = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: in_sub,
             input: users,
         })
@@ -735,11 +759,13 @@ mod tests {
         let oid = ColumnData::new("oid", DataType::Int64).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![uid],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![oid],
         })
@@ -753,6 +779,7 @@ mod tests {
         }
         .add(&mut ctx);
         let sel = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: not_in,
             input: users,
         })
@@ -781,6 +808,7 @@ mod tests {
         let oid = ColumnData::new("oid", DataType::Int64).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![uid],
         })
@@ -792,12 +820,14 @@ mod tests {
         }
         .add(&mut ctx);
         let users_non_null = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: uid_not_null,
             input: users,
         })
         .add(&mut ctx);
 
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![oid],
         })
@@ -809,6 +839,7 @@ mod tests {
         }
         .add(&mut ctx);
         let orders_non_null = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: oid_not_null,
             input: orders,
         })
@@ -822,6 +853,7 @@ mod tests {
         }
         .add(&mut ctx);
         let sel = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: not_in,
             input: users_non_null,
         })
@@ -847,11 +879,13 @@ mod tests {
         let flag = ColumnData::new("flag", DataType::Boolean).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![uid],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![oid],
         })
@@ -865,6 +899,7 @@ mod tests {
         }
         .add(&mut ctx);
         let map = OperatorData::Map(crate::Map {
+            execution: crate::Execution::Logical,
             computations: vec![(flag, in_sub)],
             input: users,
         })
@@ -924,11 +959,13 @@ mod tests {
         let flag = ColumnData::new("flag", DataType::Boolean).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![uid],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![oid],
         })
@@ -940,6 +977,7 @@ mod tests {
         }
         .add(&mut ctx);
         let map = OperatorData::Map(crate::Map {
+            execution: crate::Execution::Logical,
             computations: vec![(flag, exists)],
             input: users,
         })
@@ -977,6 +1015,7 @@ mod tests {
         let total = ColumnData::new("total", DataType::Float64).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![uid],
         })
@@ -984,11 +1023,13 @@ mod tests {
         // Subquery exposes exactly one column.
         let agg_col = ColumnData::new("agg", DataType::Float64).add(&mut ctx);
         let sub_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![agg_col],
         })
         .add(&mut ctx);
         let proj = OperatorData::Projection(Projection {
+            execution: crate::Execution::Logical,
             columns: vec![agg_col],
             input: sub_scan,
         })
@@ -996,6 +1037,7 @@ mod tests {
 
         let scalar_sub = ExprData::ScalarSubquery { subquery: proj }.add(&mut ctx);
         let map = OperatorData::Map(crate::Map {
+            execution: crate::Execution::Logical,
             computations: vec![(total, scalar_sub)],
             input: users,
         })
@@ -1022,6 +1064,7 @@ mod tests {
         let mut ctx = QueryContext::new();
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("t"),
             columns: vec![id],
         })

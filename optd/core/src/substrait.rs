@@ -52,7 +52,8 @@ pub fn from_rel_with_catalog(
     Converter::with_catalog(&empty, catalog).convert_standalone_rel(rel)
 }
 
-/// Converts this crate's relational IR into a Substrait protobuf plan.
+/// Converts the logical root into a Substrait protobuf plan. Physical nodes
+/// reachable from the root are unsupported, even if their shape is familiar.
 ///
 /// The exporter supports a conservative subset used by interop tests:
 /// output roots, named-table scans, projections, filters, sorts, limits,
@@ -195,7 +196,12 @@ impl<'a> Exporter<'a> {
     }
 
     fn export_operator(&mut self, operator: Operator) -> Result<ExportedRelation, SubstraitError> {
-        match self.ctx.operator(operator) {
+        let data = self.ctx.operator(operator);
+        match data {
+            OperatorData::Gather(_) | OperatorData::GatherMerge(_) => {
+                Err(SubstraitError::UnsupportedRel("gather"))
+            }
+            _ if !data.is_logical() => Err(SubstraitError::UnsupportedRel("physical operator")),
             OperatorData::Output(output) => self.export_operator(output.input),
             OperatorData::Scan(scan) => self.export_scan(scan),
             OperatorData::Projection(projection) => self.export_projection(projection),
@@ -506,6 +512,9 @@ impl<'a> Exporter<'a> {
         scope: &[Column],
     ) -> Result<aggregate_rel::Measure, SubstraitError> {
         let (function_name, args, invocation) = match aggregate {
+            AggregateExpr::Partial(_) | AggregateExpr::Final(_) => {
+                return Err(SubstraitError::UnsupportedRel("aggregate state"));
+            }
             AggregateExpr::CountStar => (
                 "count".to_string(),
                 Vec::new(),
@@ -1131,6 +1140,7 @@ impl Converter {
             1 => {
                 let relation = self.convert_plan_rel(roots[0])?;
                 let output = OperatorData::Output(Output {
+                    execution: crate::Execution::Logical,
                     input: relation.operator,
                 })
                 .add(&mut self.ctx);
@@ -1144,6 +1154,7 @@ impl Converter {
     fn convert_standalone_rel(mut self, rel: &Rel) -> Result<QueryContext, SubstraitError> {
         let relation = self.convert_rel(rel)?;
         let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
             input: relation.operator,
         })
         .add(&mut self.ctx);
@@ -1189,6 +1200,7 @@ impl Converter {
                     .ok_or(SubstraitError::MissingField("FilterRel.condition"))?;
                 let predicate = self.convert_expr(condition, &relation.columns)?;
                 let operator = OperatorData::Selection(Selection {
+                    execution: crate::Execution::Logical,
                     predicate,
                     input: relation.operator,
                 })
@@ -1246,6 +1258,7 @@ impl Converter {
                 let columns = self.convert_named_struct(read.base_schema.as_ref())?;
                 let (function, args) = self.convert_local_files(files)?;
                 let operator = OperatorData::TableFunction(TableFunction {
+                    execution: crate::Execution::Logical,
                     function,
                     args,
                     columns: columns.clone(),
@@ -1267,6 +1280,7 @@ impl Converter {
         if let Some(filter) = &read.filter {
             let predicate = self.convert_expr(filter, &relation.columns)?;
             let operator = OperatorData::Selection(Selection {
+                execution: crate::Execution::Logical,
                 predicate,
                 input: relation.operator,
             })
@@ -1317,6 +1331,7 @@ impl Converter {
             .collect::<Result<Vec<_>, _>>()?;
 
         let operator = OperatorData::Projection(Projection {
+            execution: crate::Execution::Logical,
             columns: columns.clone(),
             input: relation.operator,
         })
@@ -1345,6 +1360,7 @@ impl Converter {
 
         let columns = self.convert_named_struct(base_schema)?;
         let operator = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table,
             columns: columns.clone(),
         })
@@ -1378,6 +1394,7 @@ impl Converter {
         let mut columns = relation.columns.clone();
         columns.extend(computations.iter().map(|(column, _)| *column));
         let operator = OperatorData::Map(Map {
+            execution: crate::Execution::Logical,
             computations,
             input: relation.operator,
         })
@@ -1408,6 +1425,7 @@ impl Converter {
         let join_type = convert_join_type(join.r#type)?;
         let columns = join_output_columns(&join_type, &left.columns, &scope);
         let operator = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: join_type.clone(),
             on,
             outer: left.operator,
@@ -1442,6 +1460,7 @@ impl Converter {
         let join_type = convert_hash_join_type(join.r#type)?;
         let columns = join_output_columns(&join_type, &left.columns, &scope);
         let operator = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: join_type.clone(),
             on,
             outer: left.operator,
@@ -1476,6 +1495,7 @@ impl Converter {
         let join_type = convert_merge_join_type(join.r#type)?;
         let columns = join_output_columns(&join_type, &left.columns, &scope);
         let operator = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: join_type.clone(),
             on,
             outer: left.operator,
@@ -1511,6 +1531,7 @@ impl Converter {
         let join_type = convert_nested_loop_join_type(join.r#type)?;
         let columns = join_output_columns(&join_type, &left.columns, &scope);
         let operator = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: join_type.clone(),
             on,
             outer: left.operator,
@@ -1536,6 +1557,7 @@ impl Converter {
         let mut columns = left.columns.clone();
         columns.extend(right.columns.iter().copied());
         let operator = OperatorData::CrossProduct(CrossProduct {
+            execution: crate::Execution::Logical,
             outer: left.operator,
             inner: right.operator,
         })
@@ -1555,6 +1577,7 @@ impl Converter {
             .map(|field| self.convert_sort_field(field, &relation.columns))
             .collect::<Result<Vec<_>, _>>()?;
         let operator = OperatorData::Sort(Sort {
+            execution: crate::Execution::Logical,
             keys,
             input: relation.operator,
         })
@@ -1577,6 +1600,7 @@ impl Converter {
         let offset = convert_fetch_offset(fetch)?;
         let fetch_count = convert_fetch_count(fetch)?;
         let operator = OperatorData::Limit(Limit {
+            execution: crate::Execution::Logical,
             fetch: fetch_count,
             offset,
             input: relation.operator,
@@ -1634,6 +1658,7 @@ impl Converter {
         columns.extend(aggregates.iter().map(|(column, _)| *column));
 
         let operator = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
             keys,
             aggregates,
             input: relation.operator,
@@ -1826,7 +1851,12 @@ impl Converter {
             return Ok(input);
         };
         let predicate = self.convert_expr(filter, scope)?;
-        Ok(OperatorData::Selection(Selection { predicate, input }).add(&mut self.ctx))
+        Ok(OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            predicate,
+            input,
+        })
+        .add(&mut self.ctx))
     }
 
     fn convert_expr(
@@ -2034,6 +2064,7 @@ impl Converter {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let operator = OperatorData::Projection(Projection {
+                    execution: crate::Execution::Logical,
                     columns: columns.clone(),
                     input: relation.operator,
                 })
@@ -2770,16 +2801,22 @@ mod tests {
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let age = ColumnData::new("age", DataType::Int32).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id, age],
         })
         .add(&mut ctx);
         let projection = OperatorData::Projection(Projection {
+            execution: crate::Execution::Logical,
             columns: vec![id],
             input: scan,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: projection }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: projection,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let plan = to_plan(&ctx).expect("query should export");
@@ -2814,11 +2851,16 @@ mod tests {
         )
         .add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("lineitem"),
             columns: vec![dec, order_date, commit_ts],
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: scan }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: scan,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let plan = to_plan(&ctx).expect("query should export");
@@ -2884,6 +2926,7 @@ mod tests {
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let age = ColumnData::new("age", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id, age],
         })
@@ -2897,12 +2940,14 @@ mod tests {
         }
         .add(&mut ctx);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })
         .add(&mut ctx);
         let id_ref = ExprData::ColumnRef(id).add(&mut ctx);
         let sort = OperatorData::Sort(Sort {
+            execution: crate::Execution::Logical,
             keys: vec![SortKey {
                 expr: id_ref,
                 direction: SortDirection::Desc,
@@ -2912,12 +2957,17 @@ mod tests {
         })
         .add(&mut ctx);
         let limit = OperatorData::Limit(Limit {
+            execution: crate::Execution::Logical,
             fetch: Some(5),
             offset: 2,
             input: sort,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: limit }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: limit,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let plan = to_plan(&ctx).expect("query should export");
@@ -2983,11 +3033,13 @@ mod tests {
         let user_id = ColumnData::new("user_id", DataType::Int64).add(&mut ctx);
         let order_user_id = ColumnData::new("order_user_id", DataType::Int64).add(&mut ctx);
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![user_id],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![order_user_id],
         })
@@ -3001,13 +3053,18 @@ mod tests {
         }
         .add(&mut ctx);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on,
             outer: users,
             inner: orders,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: join }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: join,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let plan = to_plan(&ctx).expect("query should export");
@@ -3047,11 +3104,13 @@ mod tests {
             let user_id = ColumnData::new("user_id", DataType::Int64).add(&mut ctx);
             let order_user_id = ColumnData::new("order_user_id", DataType::Int64).add(&mut ctx);
             let users = OperatorData::Scan(Scan {
+                execution: crate::Execution::Logical,
                 table: TableRef::bare("users"),
                 columns: vec![user_id],
             })
             .add(&mut ctx);
             let orders = OperatorData::Scan(Scan {
+                execution: crate::Execution::Logical,
                 table: TableRef::bare("orders"),
                 columns: vec![order_user_id],
             })
@@ -3065,13 +3124,18 @@ mod tests {
             }
             .add(&mut ctx);
             let join = OperatorData::Join(Join {
+                execution: crate::Execution::Logical,
                 join_type,
                 on,
                 outer: users,
                 inner: orders,
             })
             .add(&mut ctx);
-            let output = OperatorData::Output(Output { input: join }).add(&mut ctx);
+            let output = OperatorData::Output(Output {
+                execution: crate::Execution::Logical,
+                input: join,
+            })
+            .add(&mut ctx);
             ctx.set_root(output);
 
             let plan = to_plan(&ctx).expect("query should export");
@@ -3095,21 +3159,28 @@ mod tests {
         let user_id = ColumnData::new("user_id", DataType::Int64).add(&mut ctx);
         let order_id = ColumnData::new("order_id", DataType::Int64).add(&mut ctx);
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![user_id],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![order_id],
         })
         .add(&mut ctx);
         let cross = OperatorData::CrossProduct(CrossProduct {
+            execution: crate::Execution::Logical,
             outer: users,
             inner: orders,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: cross }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: cross,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let plan = to_plan(&ctx).expect("query should export");
@@ -3132,6 +3203,7 @@ mod tests {
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let id_plus_one = ColumnData::new("id_plus_one", DataType::Int64).add(&mut ctx);
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id],
         })
@@ -3145,11 +3217,16 @@ mod tests {
         }
         .add(&mut ctx);
         let map = OperatorData::Map(Map {
+            execution: crate::Execution::Logical,
             computations: vec![(id_plus_one, computation)],
             input: users,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: map }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: map,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let plan = to_plan(&ctx).expect("query should export");
@@ -3180,18 +3257,24 @@ mod tests {
         let order_id = ColumnData::new("order_id", DataType::Int64).add(&mut ctx);
         let order_count = ColumnData::new("order_count", DataType::Int64).add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![order_id, user_id],
         })
         .add(&mut ctx);
         let key = ExprData::ColumnRef(user_id).add(&mut ctx);
         let aggregation = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
             keys: vec![key],
             aggregates: vec![(order_count, AggregateExpr::CountStar)],
             input: orders,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: aggregation }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: aggregation,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let plan = to_plan(&ctx).expect("query should export");
@@ -3241,12 +3324,14 @@ mod tests {
         let path = ExprData::Literal(ScalarValue::Utf8("file:///tmp/users.parquet".to_string()))
             .add(&mut ctx);
         let table_function = OperatorData::TableFunction(TableFunction {
+            execution: crate::Execution::Logical,
             function: TableFunctionDef::ReadParquet,
             args: vec![path],
             columns: vec![col],
         })
         .add(&mut ctx);
         let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
             input: table_function,
         })
         .add(&mut ctx);
@@ -3277,6 +3362,7 @@ mod tests {
         let mut ctx = QueryContext::new();
         let name = ColumnData::new("name", DataType::Utf8).add(&mut ctx);
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![name],
         })
@@ -3289,11 +3375,16 @@ mod tests {
         .add(&mut ctx);
         let lowered = ColumnData::new("lowered", DataType::Utf8).add(&mut ctx);
         let map = OperatorData::Map(Map {
+            execution: crate::Execution::Logical,
             computations: vec![(lowered, lower)],
             input: users,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: map }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: map,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let plan = to_plan(&ctx).expect("query should export");
@@ -3323,6 +3414,7 @@ mod tests {
         let amount = ColumnData::new("amount", DataType::Int64).add(&mut ctx);
         let amount_i32 = ColumnData::new("amount_i32", DataType::Int32).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![amount],
         })
@@ -3334,11 +3426,16 @@ mod tests {
         }
         .add(&mut ctx);
         let map = OperatorData::Map(Map {
+            execution: crate::Execution::Logical,
             computations: vec![(amount_i32, cast_expr)],
             input: scan,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: map }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: map,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let plan = to_plan(&ctx).expect("query should export");
@@ -3401,6 +3498,7 @@ mod tests {
         let amount = ColumnData::new("amount", DataType::Int64).add(&mut ctx);
         let bucket = ColumnData::new("bucket", DataType::Utf8).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![amount],
         })
@@ -3421,11 +3519,16 @@ mod tests {
         }
         .add(&mut ctx);
         let map = OperatorData::Map(Map {
+            execution: crate::Execution::Logical,
             computations: vec![(bucket, case_when)],
             input: scan,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: map }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: map,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let plan = to_plan(&ctx).expect("query should export");

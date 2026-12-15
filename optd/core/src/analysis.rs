@@ -843,6 +843,13 @@ fn collect_aggregate_expr_used_columns(
     columns: &mut Vec<Column>,
 ) -> AnalysisResult<()> {
     match aggregate {
+        AggregateExpr::Partial(state) => {
+            collect_aggregate_expr_used_columns(ctx, analyses, state.aggregate(), columns)
+        }
+        AggregateExpr::Final(state) => {
+            push_unique_column(columns, state.column());
+            Ok(())
+        }
         AggregateExpr::CountStar => Ok(()),
         AggregateExpr::Func { arg, .. } => collect_expr_used_columns(ctx, analyses, *arg, columns),
     }
@@ -881,6 +888,8 @@ fn directly_created_columns(operator: &OperatorData) -> Vec<Column> {
         OperatorData::Selection(_)
         | OperatorData::CrossProduct(_)
         | OperatorData::Sort(_)
+        | OperatorData::Gather(_)
+        | OperatorData::GatherMerge(_)
         | OperatorData::Limit(_)
         | OperatorData::Projection(_)
         | OperatorData::Output(_) => Vec::new(),
@@ -901,9 +910,11 @@ fn directly_used_columns(
         OperatorData::Scan(_)
         | OperatorData::CrossProduct(_)
         | OperatorData::Limit(_)
-        | OperatorData::ConstScan(_) => {}
-        OperatorData::Sort(data) => {
-            for key in &data.keys {
+        | OperatorData::ConstScan(_)
+        | OperatorData::Gather(_) => {}
+        OperatorData::GatherMerge(crate::GatherMerge { keys, .. })
+        | OperatorData::Sort(crate::Sort { keys, .. }) => {
+            for key in keys {
                 collect_expr_used_columns(ctx, analyses, key.expr, &mut columns)?;
             }
         }
@@ -978,11 +989,10 @@ fn input_available_columns(
                 analyses.get::<AvailableColumns>(ctx, data.input)?,
             );
         }
-        OperatorData::Sort(data) => {
-            extend_unique_columns(
-                &mut columns,
-                analyses.get::<AvailableColumns>(ctx, data.input)?,
-            );
+        OperatorData::Gather(crate::Gather { input, .. })
+        | OperatorData::GatherMerge(crate::GatherMerge { input, .. })
+        | OperatorData::Sort(crate::Sort { input, .. }) => {
+            extend_unique_columns(&mut columns, analyses.get::<AvailableColumns>(ctx, *input)?);
         }
         OperatorData::Limit(data) => {
             extend_unique_columns(
@@ -1216,6 +1226,15 @@ fn aggregate_nullability(
     aggregate: &AggregateExpr,
 ) -> AnalysisResult<bool> {
     match aggregate {
+        AggregateExpr::Partial(_) => Ok(true),
+        AggregateExpr::Final(state) => Ok(!matches!(
+            state.aggregate(),
+            AggregateExpr::CountStar
+                | AggregateExpr::Func {
+                    func: AggregateFunction::Count,
+                    ..
+                }
+        )),
         AggregateExpr::CountStar => Ok(false),
         AggregateExpr::Func { func, arg, .. } => match func {
             AggregateFunction::Count => Ok(false),
@@ -1344,6 +1363,8 @@ fn output_column_nullability(
                 })
                 .collect())
         }
+        OperatorData::Gather(data) => analyses.get::<ColumnNullability>(ctx, data.input),
+        OperatorData::GatherMerge(data) => analyses.get::<ColumnNullability>(ctx, data.input),
         OperatorData::Sort(data) => analyses.get::<ColumnNullability>(ctx, data.input),
         OperatorData::Limit(data) => analyses.get::<ColumnNullability>(ctx, data.input),
         OperatorData::Output(data) => analyses.get::<ColumnNullability>(ctx, data.input),
@@ -1401,6 +1422,8 @@ impl CachedAnalysis for AtMostOneRow {
         operator: Operator,
     ) -> AnalysisResult<Self::Output> {
         let at_most_one = match operator.get(ctx) {
+            // Each participant may emit a row even for a scalar partial aggregate.
+            OperatorData::Gather(_) | OperatorData::GatherMerge(_) => false,
             OperatorData::Scan(_) | OperatorData::TableFunction(_) => false,
             OperatorData::ConstScan(data) => data.rows.len() <= 1,
             OperatorData::Selection(data) => analyses.get::<Self>(ctx, data.input)?,
@@ -1591,6 +1614,12 @@ fn cardinality_profile(
             Ok(Arc::new(project_profile(&input, &data.columns)))
         }
         OperatorData::Output(data) => {
+            CardinalityEstimationV1::get_shared(ctx, analyses, data.input)
+        }
+        OperatorData::Gather(data) => {
+            CardinalityEstimationV1::get_shared(ctx, analyses, data.input)
+        }
+        OperatorData::GatherMerge(data) => {
             CardinalityEstimationV1::get_shared(ctx, analyses, data.input)
         }
         OperatorData::Sort(data) => CardinalityEstimationV1::get_shared(ctx, analyses, data.input),
@@ -4438,6 +4467,8 @@ impl CachedAnalysis for AvailableColumns {
                 analyses.get::<AvailableColumns>(ctx, data.input)?;
                 Ok(data.columns.clone())
             }
+            OperatorData::Gather(data) => analyses.get::<AvailableColumns>(ctx, data.input),
+            OperatorData::GatherMerge(data) => analyses.get::<AvailableColumns>(ctx, data.input),
             OperatorData::Sort(data) => analyses.get::<AvailableColumns>(ctx, data.input),
             OperatorData::Limit(data) => analyses.get::<AvailableColumns>(ctx, data.input),
             OperatorData::Output(data) => analyses.get::<AvailableColumns>(ctx, data.input),
@@ -4598,6 +4629,7 @@ mod tests {
         let is_adult = ColumnData::new("is_adult", DataType::Boolean).add(&mut ctx);
 
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id, age],
         })
@@ -4612,16 +4644,22 @@ mod tests {
         }
         .add(&mut ctx);
         let map = OperatorData::Map(Map {
+            execution: crate::Execution::Logical,
             computations: vec![(is_adult, adult_expr)],
             input: scan,
         })
         .add(&mut ctx);
         let projection = OperatorData::Projection(Projection {
+            execution: crate::Execution::Logical,
             columns: vec![id, is_adult],
             input: map,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: projection }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: projection,
+        })
+        .add(&mut ctx);
 
         let mut analyses = crate::test_analyses(&ctx);
 
@@ -4653,11 +4691,13 @@ mod tests {
         let is_adult = ColumnData::new("is_adult", DataType::Boolean).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![user_id, age],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![order_user_id, order_total],
         })
@@ -4672,6 +4712,7 @@ mod tests {
         }
         .add(&mut ctx);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on,
             outer: users,
@@ -4688,16 +4729,22 @@ mod tests {
         }
         .add(&mut ctx);
         let map = OperatorData::Map(Map {
+            execution: crate::Execution::Logical,
             computations: vec![(is_adult, adult_expr)],
             input: join,
         })
         .add(&mut ctx);
         let projection = OperatorData::Projection(Projection {
+            execution: crate::Execution::Logical,
             columns: vec![user_id, order_total, is_adult],
             input: map,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: projection }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: projection,
+        })
+        .add(&mut ctx);
 
         let mut analyses = crate::test_analyses(&ctx);
 
@@ -4733,11 +4780,13 @@ mod tests {
         let is_adult = ColumnData::new("is_adult", DataType::Boolean).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![user_id, age],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![order_user_id, order_total],
         })
@@ -4752,6 +4801,7 @@ mod tests {
         }
         .add(&mut ctx);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on,
             outer: users,
@@ -4768,16 +4818,22 @@ mod tests {
         }
         .add(&mut ctx);
         let map = OperatorData::Map(Map {
+            execution: crate::Execution::Logical,
             computations: vec![(is_adult, adult_expr)],
             input: join,
         })
         .add(&mut ctx);
         let projection = OperatorData::Projection(Projection {
+            execution: crate::Execution::Logical,
             columns: vec![user_id, order_total, is_adult],
             input: map,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: projection }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: projection,
+        })
+        .add(&mut ctx);
 
         let mut analyses = crate::test_analyses(&ctx);
 
@@ -4805,6 +4861,7 @@ mod tests {
         let computed = ColumnData::new("computed", DataType::Int64).add(&mut ctx);
 
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id],
         })
@@ -4812,21 +4869,25 @@ mod tests {
 
         let missing_ref = ExprData::ColumnRef(missing).add(&mut ctx);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: missing_ref,
             input: scan,
         })
         .add(&mut ctx);
         let projection = OperatorData::Projection(Projection {
+            execution: crate::Execution::Logical,
             columns: vec![id, missing],
             input: scan,
         })
         .add(&mut ctx);
         let map = OperatorData::Map(Map {
+            execution: crate::Execution::Logical,
             computations: vec![(computed, missing_ref)],
             input: scan,
         })
         .add(&mut ctx);
         let table_function = OperatorData::TableFunction(TableFunction {
+            execution: crate::Execution::Logical,
             function: TableFunctionDef::extension("read_from_column_path"),
             args: vec![missing_ref],
             columns: vec![id],
@@ -4862,11 +4923,13 @@ mod tests {
         let order_total = ColumnData::new("order_total", DataType::Float64).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![user_id],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![order_user_id, order_total],
         })
@@ -4881,6 +4944,7 @@ mod tests {
         }
         .add(&mut ctx);
         let subquery = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: correlated,
             input: orders,
         })
@@ -4895,6 +4959,7 @@ mod tests {
         }
         .add(&mut ctx);
         let parent = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: users,
         })
@@ -4922,6 +4987,7 @@ mod tests {
         let age_plus_one = ColumnData::new("age_plus_one", DataType::Int32).add(&mut ctx);
 
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id, age],
         })
@@ -4940,11 +5006,13 @@ mod tests {
         }
         .add(&mut ctx);
         let map = OperatorData::Map(Map {
+            execution: crate::Execution::Logical,
             computations: vec![(is_age_null, is_null), (age_plus_one, age_plus_one_expr)],
             input: scan,
         })
         .add(&mut ctx);
         let projection = OperatorData::Projection(Projection {
+            execution: crate::Execution::Logical,
             columns: vec![id, is_age_null, age_plus_one],
             input: map,
         })
@@ -5008,6 +5076,7 @@ mod tests {
         let age = ColumnData::new("age", DataType::Int32).add(&mut ctx);
 
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id, age],
         })
@@ -5019,6 +5088,7 @@ mod tests {
         }
         .add(&mut ctx);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })
@@ -5039,11 +5109,13 @@ mod tests {
         let order_user_id = ColumnData::new("order_user_id", DataType::Int64).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![user_id],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![order_user_id],
         })
@@ -5057,6 +5129,7 @@ mod tests {
         }
         .add(&mut ctx);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on,
             outer: users,
@@ -5078,11 +5151,13 @@ mod tests {
         let left_column = ColumnData::new("left", DataType::Int64).add(&mut ctx);
         let right_column = ColumnData::new("right", DataType::Int64).add(&mut ctx);
         let left_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("left_t"),
             columns: vec![left_column],
         })
         .add(&mut ctx);
         let right_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("right_t"),
             columns: vec![right_column],
         })
@@ -5096,6 +5171,7 @@ mod tests {
         }
         .add(&mut ctx);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on: predicate,
             outer: left_scan,
@@ -5117,11 +5193,13 @@ mod tests {
         let order_user_id = ColumnData::new("order_user_id", DataType::Int64).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![user_id],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![order_user_id],
         })
@@ -5135,6 +5213,7 @@ mod tests {
         }
         .add(&mut ctx);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::LeftOuter,
             on,
             outer: users,
@@ -5159,17 +5238,20 @@ mod tests {
             let marker = ColumnData::new("mark", DataType::Boolean).add(&mut ctx);
 
             let users = OperatorData::Scan(Scan {
+                execution: crate::Execution::Logical,
                 table: TableRef::bare("users"),
                 columns: vec![user_id],
             })
             .add(&mut ctx);
             let orders = OperatorData::Scan(Scan {
+                execution: crate::Execution::Logical,
                 table: TableRef::bare("orders"),
                 columns: vec![order_user_id],
             })
             .add(&mut ctx);
             let on = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut ctx);
             let join = OperatorData::Join(Join {
+                execution: crate::Execution::Logical,
                 join_type: JoinType::LeftMark {
                     marker,
                     nullable: marker_nullable,
@@ -5222,6 +5304,7 @@ mod tests {
         let count = ColumnData::new("count", DataType::Int64).add(&mut ctx);
 
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![age],
         })
@@ -5235,6 +5318,7 @@ mod tests {
         }
         .add(&mut ctx);
         let aggregation = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
             keys: vec![key],
             aggregates: vec![(
                 count,
@@ -5264,6 +5348,7 @@ mod tests {
         let mut ctx = QueryContext::new();
         let first = ColumnData::new("first", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![first],
         })
@@ -5277,6 +5362,7 @@ mod tests {
 
         let second = ColumnData::new("second", DataType::Int64).add(&mut ctx);
         *ctx.operator_mut(scan) = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![first, second],
         });
@@ -5549,24 +5635,28 @@ mod tests {
         let mut ctx = QueryContext::new();
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("t"),
             columns: vec![id],
         })
         .add(&mut ctx);
         let left_predicate = ExprData::ColumnRef(id).add(&mut ctx);
         let left = OperatorData::Selection(crate::Selection {
+            execution: crate::Execution::Logical,
             predicate: left_predicate,
             input: scan,
         })
         .add(&mut ctx);
         let right_predicate = ExprData::ColumnRef(id).add(&mut ctx);
         let right = OperatorData::Selection(crate::Selection {
+            execution: crate::Execution::Logical,
             predicate: right_predicate,
             input: scan,
         })
         .add(&mut ctx);
         let on = ExprData::Literal(crate::ScalarValue::Boolean(true)).add(&mut ctx);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on,
             outer: left,
@@ -5597,7 +5687,11 @@ mod tests {
     #[test]
     fn cardinality_passthrough_operator_reuses_input_profile() {
         let (mut ctx, scan) = single_column_scan();
-        let output = OperatorData::Output(Output { input: scan }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: scan,
+        })
+        .add(&mut ctx);
         let mut analyses = crate::test_analyses(&ctx);
 
         let input = CardinalityEstimationV1::get_shared(&ctx, &mut analyses, scan).unwrap();
@@ -6355,6 +6449,7 @@ mod tests {
         let mut ctx = QueryContext::new();
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id],
         })
@@ -6404,6 +6499,7 @@ mod tests {
         let mut ctx = QueryContext::new();
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id],
         })
@@ -6417,6 +6513,7 @@ mod tests {
         }
         .add(&mut ctx);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })
@@ -6469,6 +6566,7 @@ mod tests {
         let value = ColumnData::new("value", DataType::Int64).add(&mut ctx);
         let shifted = ColumnData::new("shifted", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![value],
         })
@@ -6482,6 +6580,7 @@ mod tests {
         }
         .add(&mut ctx);
         let map = OperatorData::Map(Map {
+            execution: crate::Execution::Logical,
             computations: vec![(shifted, expr)],
             input: scan,
         })
@@ -6534,12 +6633,14 @@ mod tests {
         let key = ColumnData::new("key", DataType::Int64).add(&mut ctx);
         let count = ColumnData::new("count", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![key],
         })
         .add(&mut ctx);
         let key_ref = ExprData::ColumnRef(key).add(&mut ctx);
         let aggregation = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
             keys: vec![key_ref],
             aggregates: vec![(count, AggregateExpr::CountStar)],
             input: scan,
@@ -6591,18 +6692,21 @@ mod tests {
         let alias = ColumnData::new("alias", DataType::Int64).add(&mut ctx);
         let count = ColumnData::new("count", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("pairs"),
             columns: vec![first],
         })
         .add(&mut ctx);
         let first_ref = ExprData::ColumnRef(first).add(&mut ctx);
         let map = OperatorData::Map(Map {
+            execution: crate::Execution::Logical,
             computations: vec![(alias, first_ref)],
             input: scan,
         })
         .add(&mut ctx);
         let alias_ref = ExprData::ColumnRef(alias).add(&mut ctx);
         let aggregation = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
             keys: vec![first_ref, alias_ref],
             aggregates: vec![(count, AggregateExpr::CountStar)],
             input: map,
@@ -6641,17 +6745,20 @@ mod tests {
         let left_key = ColumnData::new("left_key", DataType::Int64).add(&mut ctx);
         let right_key = ColumnData::new("right_key", DataType::Int64).add(&mut ctx);
         let left_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("left_t"),
             columns: vec![left_key],
         })
         .add(&mut ctx);
         let right_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("right_t"),
             columns: vec![right_key],
         })
         .add(&mut ctx);
         let on = equality_expr(&mut ctx, left_key, right_key);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on,
             outer: left_scan,
@@ -6693,17 +6800,20 @@ mod tests {
             let right_key = ColumnData::new("right_key", DataType::Int64).add(&mut ctx);
             let marker = ColumnData::new("mark", DataType::Boolean).add(&mut ctx);
             let left_scan = OperatorData::Scan(Scan {
+                execution: crate::Execution::Logical,
                 table: TableRef::bare("left_t"),
                 columns: vec![left_key],
             })
             .add(&mut ctx);
             let right_scan = OperatorData::Scan(Scan {
+                execution: crate::Execution::Logical,
                 table: TableRef::bare("right_t"),
                 columns: vec![right_key],
             })
             .add(&mut ctx);
             let on = equality_expr(&mut ctx, left_key, right_key);
             let join = OperatorData::Join(Join {
+                execution: crate::Execution::Logical,
                 join_type: JoinType::LeftMark {
                     marker,
                     nullable: marker_nullable,
@@ -6785,16 +6895,19 @@ mod tests {
         let mi_movie_id = ColumnData::new("movie_id", DataType::Int64).add(&mut ctx);
         let mk_movie_id = ColumnData::new("movie_id", DataType::Int64).add(&mut ctx);
         let title = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("title"),
             columns: vec![title_id],
         })
         .add(&mut ctx);
         let mi = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("movie_info"),
             columns: vec![mi_movie_id],
         })
         .add(&mut ctx);
         let mk = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("movie_keyword"),
             columns: vec![mk_movie_id],
         })
@@ -6802,6 +6915,7 @@ mod tests {
 
         let on_title_mi = equality_expr(&mut ctx, title_id, mi_movie_id);
         let title_mi = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on: on_title_mi,
             outer: title,
@@ -6816,6 +6930,7 @@ mod tests {
         }
         .add(&mut ctx);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on,
             outer: title_mi,
@@ -6907,17 +7022,20 @@ mod tests {
         let left_key = ColumnData::new("left_key", DataType::Int64).add(&mut ctx);
         let right_key = ColumnData::new("right_key", DataType::Int64).add(&mut ctx);
         let left_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("left_t"),
             columns: vec![left_key],
         })
         .add(&mut ctx);
         let right_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("right_t"),
             columns: vec![right_key],
         })
         .add(&mut ctx);
         let on = equality_expr(&mut ctx, left_key, right_key);
         let semi = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::LeftSemi,
             on,
             outer: left_scan,
@@ -6926,6 +7044,7 @@ mod tests {
         .add(&mut ctx);
         let on = equality_expr(&mut ctx, left_key, right_key);
         let anti = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::LeftAnti,
             on,
             outer: left_scan,
@@ -6981,17 +7100,20 @@ mod tests {
             let left_key = ColumnData::new("key", DataType::Int64).add(&mut ctx);
             let right_key = ColumnData::new("key", DataType::Int64).add(&mut ctx);
             let left_scan = OperatorData::Scan(Scan {
+                execution: crate::Execution::Logical,
                 table: TableRef::bare("left_t"),
                 columns: vec![left_key],
             })
             .add(&mut ctx);
             let right_scan = OperatorData::Scan(Scan {
+                execution: crate::Execution::Logical,
                 table: TableRef::bare("right_t"),
                 columns: vec![right_key],
             })
             .add(&mut ctx);
             let on = equality_expr(&mut ctx, left_key, right_key);
             let semi = OperatorData::Join(Join {
+                execution: crate::Execution::Logical,
                 join_type: JoinType::LeftSemi,
                 on,
                 outer: left_scan,
@@ -7346,17 +7468,20 @@ mod tests {
         let child_id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let parent_id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let child = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("child"),
             columns: vec![child_id],
         })
         .add(&mut ctx);
         let parent = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("parent"),
             columns: vec![parent_id],
         })
         .add(&mut ctx);
         let unfiltered_on = equality_expr(&mut ctx, child_id, parent_id);
         let unfiltered_semi = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::LeftSemi,
             on: unfiltered_on,
             outer: child,
@@ -7373,12 +7498,14 @@ mod tests {
         }
         .add(&mut ctx);
         let filtered_parent = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: parent,
         })
         .add(&mut ctx);
         let filtered_on = equality_expr(&mut ctx, child_id, parent_id);
         let filtered_semi = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::LeftSemi,
             on: filtered_on,
             outer: child,
@@ -7404,17 +7531,20 @@ mod tests {
         let left_key = ColumnData::new("left_key", DataType::Int64).add(&mut ctx);
         let right_key = ColumnData::new("right_key", DataType::Int64).add(&mut ctx);
         let left_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("left_t"),
             columns: vec![left_key],
         })
         .add(&mut ctx);
         let right_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("right_t"),
             columns: vec![right_key],
         })
         .add(&mut ctx);
         let on = equality_expr(&mut ctx, left_key, right_key);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::LeftOuter,
             on,
             outer: left_scan,
@@ -7456,22 +7586,26 @@ mod tests {
         let b = ColumnData::new("b", DataType::Int64).add(&mut ctx);
         let c = ColumnData::new("c", DataType::Int64).add(&mut ctx);
         let scan_a = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("a_table"),
             columns: vec![a],
         })
         .add(&mut ctx);
         let scan_b = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("b_table"),
             columns: vec![b],
         })
         .add(&mut ctx);
         let scan_c = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("c_table"),
             columns: vec![c],
         })
         .add(&mut ctx);
         let ab_predicate = equality_expr(&mut ctx, a, b);
         let ab = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on: ab_predicate,
             outer: scan_a,
@@ -7480,6 +7614,7 @@ mod tests {
         .add(&mut ctx);
         let ac_predicate = equality_expr(&mut ctx, a, c);
         let root = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on: ac_predicate,
             outer: ab,
@@ -7525,17 +7660,20 @@ mod tests {
         let one = ExprData::Literal(ScalarValue::Int64(1)).add(&mut ctx);
         let two = ExprData::Literal(ScalarValue::Int64(2)).add(&mut ctx);
         let input = OperatorData::ConstScan(crate::ConstScan {
+            execution: crate::Execution::Logical,
             columns: vec![column],
             rows: vec![vec![one], vec![two]],
         })
         .add(&mut ctx);
         let false_predicate = ExprData::Literal(ScalarValue::Boolean(false)).add(&mut ctx);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: false_predicate,
             input,
         })
         .add(&mut ctx);
         let limit = OperatorData::Limit(Limit {
+            execution: crate::Execution::Logical,
             offset: 0,
             fetch: Some(1),
             input,
@@ -7556,6 +7694,7 @@ mod tests {
         let mut ctx = QueryContext::new();
         let column = ColumnData::new("value", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("missing"),
             columns: vec![column],
         })
@@ -7607,11 +7746,13 @@ mod tests {
         }
         .add(&mut ctx);
         let first = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })
         .add(&mut ctx);
         let repeated = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: first,
         })
@@ -7663,11 +7804,13 @@ mod tests {
         }
         .add(&mut ctx);
         let first = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })
         .add(&mut ctx);
         let repeated = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: first,
         })
@@ -7839,23 +7982,27 @@ mod tests {
             .map(|value| vec![ExprData::Literal(ScalarValue::Int64(value)).add(&mut ctx)])
             .collect();
         let input = OperatorData::ConstScan(crate::ConstScan {
+            execution: crate::Execution::Logical,
             columns: vec![column],
             rows: values,
         })
         .add(&mut ctx);
         let offset_only = OperatorData::Limit(Limit {
+            execution: crate::Execution::Logical,
             offset: 2,
             fetch: None,
             input,
         })
         .add(&mut ctx);
         let beyond_end = OperatorData::Limit(Limit {
+            execution: crate::Execution::Logical,
             offset: 5,
             fetch: None,
             input,
         })
         .add(&mut ctx);
         let offset_then_fetch = OperatorData::Limit(Limit {
+            execution: crate::Execution::Logical,
             offset: 2,
             fetch: Some(2),
             input,
@@ -7918,17 +8065,20 @@ mod tests {
         let column = ColumnData::new("value", DataType::Int64).add(&mut ctx);
         let count = ColumnData::new("count", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("t"),
             columns: vec![column],
         })
         .add(&mut ctx);
         let false_predicate = ExprData::Literal(ScalarValue::Boolean(false)).add(&mut ctx);
         let empty = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: false_predicate,
             input: scan,
         })
         .add(&mut ctx);
         let aggregate = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
             keys: Vec::new(),
             aggregates: vec![(count, AggregateExpr::CountStar)],
             input: empty,
@@ -8025,11 +8175,13 @@ mod tests {
         let right_key =
             ColumnData::with_qualifier("key", DataType::Int64, "right_table").add(&mut ctx);
         let left = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("left_table"),
             columns: vec![left_key],
         })
         .add(&mut ctx);
         let right = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("right_table"),
             columns: vec![right_key],
         })
@@ -8043,6 +8195,7 @@ mod tests {
         }
         .add(&mut ctx);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on,
             outer: left,
@@ -8117,6 +8270,7 @@ mod tests {
         }
         .add(&mut ctx);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })
@@ -8184,6 +8338,7 @@ mod tests {
         let mut ctx = QueryContext::new();
         let column = ColumnData::new("value", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("t"),
             columns: vec![column],
         })
@@ -8195,6 +8350,7 @@ mod tests {
         let (mut ctx, scan) = single_column_scan();
         let predicate = ExprData::Literal(ScalarValue::Int64(1)).add(&mut ctx);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })
@@ -8219,6 +8375,7 @@ mod tests {
         }
         .add(&mut ctx);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })
@@ -8242,6 +8399,7 @@ mod tests {
         }
         .add(&mut ctx);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })

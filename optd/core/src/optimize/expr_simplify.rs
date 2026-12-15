@@ -36,7 +36,11 @@ impl OperatorRewrite for ExprSimplify {
         }
 
         // Selection(true, input) → input
-        if let OperatorData::Selection(Selection { predicate, input }) = &new_data
+        if let OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            predicate,
+            input,
+        }) = &new_data
             && is_true(*predicate, ctx)
         {
             return Ok(Rewrite::Replace(*input));
@@ -237,11 +241,13 @@ mod tests {
         }
         .add(&mut query);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("t"),
             columns: vec![id],
         })
         .add(&mut query);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })

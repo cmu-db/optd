@@ -24,6 +24,21 @@ This preserves analysis results associated with old handles: their payloads neve
 `QueryContext::add_operator`, `add_expr`, and `add_column`, or the payload `.add(...)` helpers, rather
 than mutating an existing node during a normal rewrite.
 
+## Physical alternatives
+
+A logical operator has `Execution::Logical` and no parallelism. To try a physical method, append
+an operator with `Execution::Physical` and keep its handle. The degree counts participants,
+including the leader if it participates. `Gather` and `GatherMerge` instead name the number of
+background workers and emit one leader stream. Only `GatherMerge` preserves the specified order.
+
+For split aggregates, use `AggregateState::new` to bind the transition column to the original
+call and result. `Aggregation::validate_states` checks the binding across physical sorts and an
+optional gather. Run `cargo run -p optd-core --example physical_ir` to inspect alternatives for
+one grouped sum without changing the logical root.
+
+Keep the active tree logical for rewrite passes and for export to Substrait or DataFusion.
+Physical alternatives outside that tree can share its column and expression handles.
+
 ## Pass Interfaces
 
 All passes implement `Pass`, which supplies a stable name. There are two implementation levels:
