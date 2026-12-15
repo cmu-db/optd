@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use datafusion::common::{NullEquality, ScalarValue as DFScalarValue};
+use datafusion::datasource::{MemTable, listing::ListingTable, source_as_provider};
 use datafusion::logical_expr::{
     Aggregate, BinaryExpr, Expr as DFExpr, Filter, Join, JoinType as DFJoinType, Limit,
     LogicalPlan, Operator as DFOperator, Projection, Sort, TableScan,
@@ -18,7 +19,7 @@ use optd_core::{
     AggregateExpr, AggregateFunction, Aggregation, BinaryOp, Column, ColumnData, ConstScan,
     CrossProduct, ExprData, Join as OptdJoin, JoinType, Limit as OptdLimit, Map, NaryOp,
     NullOrdering, Operator, OperatorData, Output, Projection as OptdProjection, QueryContext,
-    ScalarValue, Scan, Selection, Sort as OptdSort, SortDirection, SortKey, TableRef,
+    ScalarValue, Selection, Sort as OptdSort, SortDirection, SortKey, TableRef,
 };
 
 /// Error type for the DataFusion → optd converter.
@@ -320,12 +321,13 @@ fn convert_scan(
         })
         .collect();
 
-    let scan_op = OperatorData::Scan(Scan {
-        execution: optd_core::Execution::Logical,
-        table,
-        columns,
-    })
-    .add(ctx);
+    let scan_op = if source_as_provider(&scan.source)
+        .is_ok_and(|provider| provider.is::<MemTable>() || provider.is::<ListingTable>())
+    {
+        ctx.add_repeatable_scan(table, columns)
+    } else {
+        ctx.add_scan(table, columns)
+    };
 
     if scan.filters.is_empty() {
         Ok(scan_op)
@@ -907,7 +909,15 @@ fn convert_expr(
                 .map(|a| convert_expr(a, ctx, bindings))
                 .collect::<FromDFResult<_>>()?;
             ExprData::ScalarFunction {
-                function: optd_core::ScalarFunction::extension(sf.func.name()),
+                function: if sf
+                    .func
+                    .inner()
+                    .is::<datafusion::functions::core::coalesce::CoalesceFunc>()
+                {
+                    optd_core::ScalarFunction::Coalesce
+                } else {
+                    optd_core::ScalarFunction::extension(sf.func.name())
+                },
                 args,
             }
         }
@@ -952,31 +962,42 @@ fn convert_agg_expr(
         )));
     };
 
-    let name = func.name().to_lowercase();
-    let args = &params.args;
-    let distinct = params.distinct;
-
-    if name == "count" && args.is_empty() {
-        return Ok(AggregateExpr::CountStar);
-    }
-
-    // count(literal) is semantically COUNT(*) — counting rows, not column values.
-    if name == "count" && matches!(args.as_slice(), [DFExpr::Literal(_, _)]) {
-        return Ok(AggregateExpr::CountStar);
-    }
-
-    let func = match name.as_str() {
-        "count" => AggregateFunction::Count,
-        "sum" => AggregateFunction::Sum,
-        "avg" => AggregateFunction::Avg,
-        "min" => AggregateFunction::Min,
-        "max" => AggregateFunction::Max,
-        other => AggregateFunction::extension(other),
+    use datafusion::functions_aggregate::{
+        average::Avg,
+        count::Count,
+        min_max::{Max, Min},
+        sum::Sum,
     };
 
-    let arg = args
-        .first()
-        .ok_or_else(|| FromDFError::Unsupported("aggregate with no args".into()))?;
+    if params.filter.is_some() || !params.order_by.is_empty() || params.null_treatment.is_some() {
+        return Err(FromDFError::Unsupported("aggregate modifiers".into()));
+    }
+
+    let inner = func.inner();
+    let distinct = params.distinct;
+    let func = if inner.is::<Count>() {
+        if !distinct
+            && (params.args.is_empty()
+                || matches!(params.args.as_slice(), [DFExpr::Literal(value, _)] if !value.is_null()))
+        {
+            return Ok(AggregateExpr::CountStar);
+        }
+        AggregateFunction::Count
+    } else if inner.is::<Sum>() {
+        AggregateFunction::Sum
+    } else if inner.is::<Avg>() {
+        AggregateFunction::Avg
+    } else if inner.is::<Min>() {
+        AggregateFunction::Min
+    } else if inner.is::<Max>() {
+        AggregateFunction::Max
+    } else {
+        AggregateFunction::extension(func.name())
+    };
+
+    let [arg] = params.args.as_slice() else {
+        return Err(FromDFError::Unsupported("aggregate argument count".into()));
+    };
     let arg = convert_expr(arg, ctx, bindings)?;
 
     Ok(AggregateExpr::Func {

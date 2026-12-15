@@ -806,6 +806,8 @@ pub struct QueryContext {
     operators: Vec<OperatorData>,
     exprs: Vec<ExprData>,
     columns: Vec<ColumnData>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    repeatable_scans: std::collections::HashSet<Operator>,
 }
 
 impl std::fmt::Debug for QueryContext {
@@ -928,6 +930,7 @@ impl QueryContext {
             operators: Vec::new(),
             exprs: Vec::new(),
             columns: Vec::new(),
+            repeatable_scans: Default::default(),
         }
     }
 
@@ -959,6 +962,18 @@ impl QueryContext {
             table,
             columns,
         }))
+    }
+
+    /// Appends a scan whose provider guarantees a stable, side-effect-free read within a statement.
+    /// This optimizer-local guarantee is not persisted when the query is serialized.
+    pub fn add_repeatable_scan(&mut self, table: TableRef, columns: Vec<Column>) -> Operator {
+        let scan = self.add_scan(table, columns);
+        self.repeatable_scans.insert(scan);
+        scan
+    }
+
+    pub(crate) fn is_repeatable_scan(&self, op: Operator) -> bool {
+        self.repeatable_scans.contains(&op)
     }
 
     /// Resolves `table` through `catalog`, creates query columns from its schema, and appends a scan.

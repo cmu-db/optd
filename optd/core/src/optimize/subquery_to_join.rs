@@ -22,6 +22,7 @@
 
 use arrow_schema::DataType;
 
+use super::subquery_safety::Evaluation;
 use crate::{
     AvailableColumns, BinaryOp, Column, ColumnData, ColumnNullability, Expr, ExprData, Join,
     JoinType, Operator, OperatorData, OptimizerContext, ScalarValue, Selection,
@@ -207,6 +208,20 @@ fn try_direct_semijoin(sel: &crate::Selection, ctx: &mut OptimizerContext) -> Op
         _ => return None,
     };
 
+    if in_expr.is_none() && exists_always_has_row(subquery, &ctx.query) {
+        return Some(if negated {
+            let predicate = ExprData::Literal(ScalarValue::Boolean(false)).add(&mut ctx.query);
+            OperatorData::Selection(Selection {
+                execution: crate::Execution::Logical,
+                predicate,
+                input: sel.input,
+            })
+            .add(&mut ctx.query)
+        } else {
+            sel.input
+        });
+    }
+
     if negated
         && in_expr.is_some()
         && !not_in_inputs_proven_non_null(sel.input, in_expr, subquery, ctx)
@@ -251,6 +266,34 @@ fn try_direct_semijoin(sel: &crate::Selection, ctx: &mut OptimizerContext) -> Op
     Some(join)
 }
 
+/// Prove exactly one row without crossing an operator that can remove it.
+fn exists_always_has_row(op: Operator, query: &crate::QueryContext) -> bool {
+    let safe = Evaluation::Skip;
+    match op.get(query) {
+        OperatorData::Aggregation(aggregate) => {
+            aggregate.keys.is_empty()
+                && aggregate
+                    .aggregates
+                    .iter()
+                    .all(|(_, expr)| safe.aggregate(expr, query))
+                && safe.input(aggregate.input, query)
+        }
+        OperatorData::Projection(projection) => exists_always_has_row(projection.input, query),
+        OperatorData::Rename(rename) => exists_always_has_row(rename.input, query),
+        OperatorData::Map(map) => {
+            map.computations
+                .iter()
+                .all(|(_, expr)| safe.expr(*expr, query))
+                && exists_always_has_row(map.input, query)
+        }
+        OperatorData::Sort(sort) => {
+            sort.keys.iter().all(|key| safe.expr(key.expr, query))
+                && exists_always_has_row(sort.input, query)
+        }
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Expression-level subquery lifting
 // ---------------------------------------------------------------------------
@@ -265,6 +308,11 @@ fn lift_subqueries_from_expr(
 ) -> ExprRewrite {
     match ctx.query.expr(expr).clone() {
         ExprData::Exists { subquery, negated } => {
+            if exists_always_has_row(subquery, &ctx.query) {
+                return ExprRewrite::Replace(
+                    ExprData::Literal(ScalarValue::Boolean(!negated)).add(&mut ctx.query),
+                );
+            }
             let mark_col = fresh_mark_column("exists_mark", ctx);
             let join_type = JoinType::LeftMark {
                 marker: mark_col,
@@ -605,6 +653,112 @@ mod tests {
             opt.query.set_root(resolved);
         }
         opt.into_query()
+    }
+
+    #[test]
+    fn only_bare_exists_can_discard_a_proven_scalar_aggregate() {
+        let mut query = QueryContext::new();
+        let value = ColumnData::new("n", DataType::Int64).add(&mut query);
+        let flag = ColumnData::new("flag", DataType::Boolean).add(&mut query);
+        let empty = OperatorData::ConstScan(crate::ConstScan {
+            execution: crate::Execution::Logical,
+            columns: vec![],
+            rows: vec![],
+        })
+        .add(&mut query);
+        let input = OperatorData::ConstScan(crate::ConstScan {
+            execution: crate::Execution::Logical,
+            columns: vec![],
+            rows: vec![vec![]],
+        })
+        .add(&mut query);
+        let scalar = OperatorData::Aggregation(crate::Aggregation {
+            execution: crate::Execution::Logical,
+            keys: vec![],
+            aggregates: vec![(value, crate::AggregateExpr::CountStar)],
+            input: empty,
+        })
+        .add(&mut query);
+        let false_expr = ExprData::Literal(ScalarValue::Boolean(false)).add(&mut query);
+        let having = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            predicate: false_expr,
+            input: scalar,
+        })
+        .add(&mut query);
+        let limit = OperatorData::Limit(crate::Limit {
+            execution: crate::Execution::Logical,
+            fetch: Some(0),
+            offset: 0,
+            input: scalar,
+        })
+        .add(&mut query);
+        let unproved = query.add_scan(TableRef::bare("unknown_provider"), vec![]);
+        let unproved_scalar = OperatorData::Aggregation(crate::Aggregation {
+            execution: crate::Execution::Logical,
+            keys: vec![],
+            aggregates: vec![(value, crate::AggregateExpr::CountStar)],
+            input: unproved,
+        })
+        .add(&mut query);
+
+        for negated in [false, true] {
+            let expr = ExprData::Exists {
+                subquery: scalar,
+                negated,
+            }
+            .add(&mut query);
+            let root = OperatorData::Map(crate::Map {
+                execution: crate::Execution::Logical,
+                computations: vec![(flag, expr)],
+                input,
+            })
+            .add(&mut query);
+            query.set_root(root);
+            let rewritten = run_pass(query.clone());
+            let OperatorData::Map(map) = rewritten.root().unwrap().get(&rewritten) else {
+                panic!("expected Map")
+            };
+            assert_eq!(map.input, input);
+            assert!(
+                matches!(map.computations[0].1.get(&rewritten), ExprData::Literal(ScalarValue::Boolean(v)) if *v != negated)
+            );
+        }
+
+        let lhs = ExprData::Literal(ScalarValue::Int64(1)).add(&mut query);
+        let predicates = [
+            ExprData::InSubquery {
+                expr: lhs,
+                subquery: scalar,
+                negated: false,
+            },
+            ExprData::Exists {
+                subquery: having,
+                negated: false,
+            },
+            ExprData::Exists {
+                subquery: limit,
+                negated: false,
+            },
+            ExprData::Exists {
+                subquery: unproved_scalar,
+                negated: false,
+            },
+        ];
+        for predicate in predicates {
+            let predicate = predicate.add(&mut query);
+            let root = OperatorData::Selection(Selection {
+                execution: crate::Execution::Logical,
+                predicate,
+                input,
+            })
+            .add(&mut query);
+            query.set_root(root);
+            let rewritten = run_pass(query.clone());
+            assert!(
+                matches!(rewritten.root().unwrap().get(&rewritten), OperatorData::Join(join) if join.join_type == JoinType::LeftSemi)
+            );
+        }
     }
 
     /// EXISTS subquery as direct Selection predicate → LeftSemi join.
