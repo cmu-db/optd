@@ -2,7 +2,7 @@
 //!
 //! This first capability accepts a single SELECT block over ordinary tables and
 //! transfers only its join order. PostgreSQL remains responsible for access paths.
-use std::{any::Any, collections::BTreeSet, ops::ControlFlow, sync::Arc};
+use std::{collections::BTreeSet, ops::ControlFlow, sync::Arc};
 
 use async_trait::async_trait;
 use datafusion::{
@@ -627,9 +627,6 @@ struct SchemaOnlyProvider {
 }
 #[async_trait]
 impl TableProvider for SchemaOnlyProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn schema(&self) -> optd_core::catalog::SchemaRef {
         self.schema.clone()
     }
@@ -639,7 +636,7 @@ impl TableProvider for SchemaOnlyProvider {
     async fn scan(
         &self,
         _: &dyn Session,
-        _: Option<&Vec<usize>>,
+        _: Option<&[usize]>,
         _: &[DfExpr],
         _: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {

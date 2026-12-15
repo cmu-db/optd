@@ -10,8 +10,8 @@ use datafusion::{
     sql::{
         parser::Statement as DfStatement,
         sqlparser::ast::{
-            BinaryOperator, Expr, Query, SetExpr, Statement, UnaryOperator, Value, Visit, VisitMut,
-            Visitor, VisitorMut,
+            BinaryOperator, Expr, Query, SetExpr, Statement, UnaryOperator, Value, ValueWithSpan,
+            Visit, VisitMut, Visitor, VisitorMut,
         },
     },
 };
@@ -19,8 +19,9 @@ use optd_catalog::query_history::QueryTemplate;
 use serde_json::json;
 
 /// Normalizer/serializer identity. Bump when extraction or canonical SQL changes,
-/// including incompatible changes to the pinned sqlparser 0.61 Display serializer.
-pub const NORMALIZATION_VERSION: i32 = 1;
+/// including upgrades to the pinned sqlparser Display serializer. Version 2 uses
+/// sqlparser 0.63.
+pub const NORMALIZATION_VERSION: i32 = 2;
 
 /// Values extracted from a copy of the request. Callers must explicitly opt in to
 /// persisting these strings; template-only history must discard them.
@@ -68,8 +69,8 @@ pub fn normalize_sql(
 struct FindBinding;
 impl Visitor for FindBinding {
     type Break = ();
-    fn pre_visit_value(&mut self, value: &Value) -> ControlFlow<Self::Break> {
-        if matches!(value, Value::Placeholder(_)) {
+    fn pre_visit_value(&mut self, value: &ValueWithSpan) -> ControlFlow<Self::Break> {
+        if matches!(value.value, Value::Placeholder(_)) {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())

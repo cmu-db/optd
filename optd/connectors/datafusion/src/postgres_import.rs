@@ -294,7 +294,7 @@ pub fn validate_bundle(
                         ),
                     ]
                     .into_iter()
-                    .collect(),
+                    .collect::<std::collections::HashMap<_, _>>(),
                 ),
             );
         }

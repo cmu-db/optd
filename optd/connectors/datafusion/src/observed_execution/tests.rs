@@ -39,9 +39,6 @@ struct FailingDelete {
 
 #[async_trait::async_trait]
 impl datafusion_catalog::TableProvider for FailingDelete {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
     fn schema(&self) -> SchemaRef {
         self.inner.schema()
     }
@@ -51,7 +48,7 @@ impl datafusion_catalog::TableProvider for FailingDelete {
     async fn scan(
         &self,
         state: &dyn datafusion_catalog::Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[datafusion::logical_expr::Expr],
         limit: Option<usize>,
     ) -> DFResult<std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -63,7 +60,9 @@ impl datafusion_catalog::TableProvider for FailingDelete {
         filters: Vec<datafusion::logical_expr::Expr>,
     ) -> DFResult<std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         if self.mutate_first {
-            let _ = self.inner.delete_from(state, filters).await?;
+            // DataFusion 56 defers the write until the returned plan runs.
+            let plan = self.inner.delete_from(state, filters).await?;
+            datafusion::physical_plan::collect(plan, state.task_ctx()).await?;
         }
         Err(DataFusionError::Execution(
             "test provider write outcome uncertain".into(),
@@ -647,7 +646,7 @@ async fn observed_noop_and_unsupported_writes_keep_native_results() {
     for (sql, supported) in [
         ("UPDATE numbers SET x=9 WHERE x=999", true),
         ("DELETE FROM numbers WHERE x=999", true),
-        ("INSERT OVERWRITE numbers VALUES (2,2)", false),
+        ("INSERT OVERWRITE numbers VALUES (2,2)", true),
         ("TRUNCATE TABLE numbers", false),
     ] {
         seed(&session, &db, "datafusion", "numbers").await;

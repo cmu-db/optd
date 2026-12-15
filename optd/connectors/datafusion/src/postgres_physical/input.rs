@@ -265,8 +265,11 @@ impl Inputs {
                 && let OrderByKind::Expressions(expressions) = &order.kind
             {
                 for expr in expressions {
-                    if let Some(column) = inputs.resolve(bundle, &expr.expr) {
-                        let descending = expr.options.asc == Some(false);
+                    use datafusion::sql::sqlparser::ast::OrderBySort;
+                    if !matches!(expr.options.sort, Some(OrderBySort::Using(_)))
+                        && let Some(column) = inputs.resolve(bundle, &expr.expr)
+                    {
+                        let descending = matches!(expr.options.sort, Some(OrderBySort::Desc));
                         inputs.ordering.push(OrderKey {
                             relation: column.binding,
                             column: column.name,
