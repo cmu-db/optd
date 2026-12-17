@@ -6,6 +6,13 @@ mod aggregate;
 mod tests;
 pub use aggregate::{AggregateState, AggregateStateError};
 
+pub mod cost;
+pub mod plan_cost;
+pub use cost::{
+    Cost, CostContext, CostError, CostModel, CostResult, ExecutionCost, InputEstimate, NodeEstimate,
+};
+pub use plan_cost::PlanCost;
+
 use crate::{Expr, Operator, OperatorData, SortKey};
 use std::num::NonZeroUsize;
 
