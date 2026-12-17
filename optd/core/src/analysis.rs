@@ -37,6 +37,8 @@ pub enum AnalysisError {
     Catalog(String),
     /// Query-local column sketches violated compatibility or population invariants.
     InvalidColumnSketch(String),
+    /// A proposed or materialized physical operator violates its input requirements.
+    InvalidPhysicalPlan(String),
 }
 
 impl fmt::Display for AnalysisError {
@@ -54,6 +56,7 @@ impl fmt::Display for AnalysisError {
             }
             Self::Catalog(error) => write!(f, "catalog analysis failed: {error}"),
             Self::InvalidColumnSketch(error) => write!(f, "invalid column sketch: {error}"),
+            Self::InvalidPhysicalPlan(error) => write!(f, "invalid physical plan: {error}"),
         }
     }
 }
@@ -91,7 +94,7 @@ pub type AnalysisRegistry = HashMap<TypeId, Rc<dyn Analysis>>;
 /// Analysis that computes and caches one output value per operator.
 /// Internal trait for analyses that cache results per operator handle.
 /// Used by the existing bottom-up analyses.
-trait CachedAnalysis: Analysis {
+pub(crate) trait CachedAnalysis: Analysis {
     type Output: Clone + 'static;
 
     fn state(&self) -> &OperatorAnalysisState<Self::Output>;
@@ -752,7 +755,7 @@ impl AnalysisContext {
     }
 }
 
-fn typed_analysis<A>(analysis: &Rc<dyn Analysis>) -> AnalysisResult<&A>
+pub(crate) fn typed_analysis<A>(analysis: &Rc<dyn Analysis>) -> AnalysisResult<&A>
 where
     A: Analysis + 'static,
 {

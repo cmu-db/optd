@@ -2,6 +2,7 @@
 //! costs belong to the consumer of a root, not to these immutable decisions.
 
 mod aggregate;
+pub mod properties;
 #[cfg(test)]
 mod tests;
 pub use aggregate::{AggregateState, AggregateStateError};
