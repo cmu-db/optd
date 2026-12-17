@@ -225,25 +225,57 @@ fn both_renderers_reject_invalid_roots_mismatched_costs_and_missing_children() {
     }
 }
 
+fn values(ctx: &mut QueryContext, exprs: impl IntoIterator<Item = ExprData>) -> Operator {
+    let column = ColumnData::new("v", DataType::Int64).add(ctx);
+    OperatorData::ConstScan(ConstScan {
+        execution: Execution::Physical {
+            method: (),
+            parallelism: NonZeroUsize::MIN,
+        },
+        columns: vec![column],
+        rows: exprs.into_iter().map(|e| vec![e.add(ctx)]).collect(),
+    })
+    .add(ctx)
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn physical_json_keeps_both_sibling_scalar_subqueries() {
+    let mut ctx = QueryContext::new();
+    let first = values(&mut ctx, [ExprData::Literal(ScalarValue::Int64(1))]);
+    let second = values(&mut ctx, [ExprData::Literal(ScalarValue::Int64(2))]);
+    let root = values(
+        &mut ctx,
+        [
+            ExprData::ScalarSubquery { subquery: first },
+            ExprData::ScalarSubquery { subquery: second },
+        ],
+    );
+    let catalog = test_catalog(&ctx);
+    let plan = PlannedQuery::new(ctx, catalog);
+    let model = CountingModel(Cell::new(0));
+    let costs = PlanCost::from_estimates(
+        root,
+        [root, first, second].map(|op| (op, *model.cost_plan(&plan, op).unwrap().get(op).unwrap())),
+    )
+    .unwrap();
+    let formatter = QueryFormatter::new(&plan.query);
+    let tree = serde_json::to_value(formatter.format_root(root, Some(&costs)).unwrap()).unwrap();
+    let flat =
+        serde_json::to_value(formatter.format_plan_root(root, Some(&costs)).unwrap()).unwrap();
+    for (name, op) in [("scalar subquery", first), ("scalar subquery 2", second)] {
+        assert_eq!(tree[name]["id"], op.to_string());
+        assert_eq!(tree[name]["total"], 2.751);
+        assert_eq!(flat["nodes"][2][name], op.0);
+    }
+}
+
 #[test]
 fn both_renderers_require_estimates_inside_nested_scalar_subqueries() {
     let mut ctx = QueryContext::new();
-    let mut values = |expr: ExprData| {
-        let column = ColumnData::new("v", DataType::Int64).add(&mut ctx);
-        let value = expr.add(&mut ctx);
-        OperatorData::ConstScan(ConstScan {
-            execution: Execution::Physical {
-                method: (),
-                parallelism: NonZeroUsize::MIN,
-            },
-            columns: vec![column],
-            rows: vec![vec![value]],
-        })
-        .add(&mut ctx)
-    };
-    let leaf = values(ExprData::Literal(ScalarValue::Int64(1)));
-    let inner = values(ExprData::ScalarSubquery { subquery: leaf });
-    let root = values(ExprData::ScalarSubquery { subquery: inner });
+    let leaf = values(&mut ctx, [ExprData::Literal(ScalarValue::Int64(1))]);
+    let inner = values(&mut ctx, [ExprData::ScalarSubquery { subquery: leaf }]);
+    let root = values(&mut ctx, [ExprData::ScalarSubquery { subquery: inner }]);
     let catalog = test_catalog(&ctx);
     let plan = PlannedQuery::new(ctx, catalog);
     let model = CountingModel(Cell::new(0));

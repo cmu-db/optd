@@ -1471,7 +1471,9 @@ impl<'a> QueryFormatter<'a> {
 
     /// Explains an existing root without changing the active root or computing costs.
     /// Handles and estimates must come from this query. Supplied costs must name
-    /// `root` and cover every displayed node, including subqueries.
+    /// `root` and cover every displayed node, including subqueries. Physical
+    /// nodes number repeated subquery labels from the second occurrence
+    /// (for example, `scalar subquery 2`) to keep JSON keys distinct.
     ///
     /// Physical nodes show planned participants as `parallelism`. Gathers also
     /// show the background worker request as `workers_planned`. Estimates add
@@ -1517,9 +1519,6 @@ impl<'a> QueryFormatter<'a> {
         node.fields = operator_display.fields;
         for input in operator_display.inputs {
             node = node.with_input(input.name, self.format_operator(input.target, costs)?);
-        }
-        for (name, target) in self.ctx.named_subqueries(operator) {
-            node = node.with_input(name, self.format_operator(target, costs)?);
         }
 
         for (key, value) in self.format_analysis_properties(operator) {
@@ -1786,6 +1785,20 @@ impl<'a> QueryFormatter<'a> {
     ) -> Result<OperatorDisplay, QueryFormatError> {
         let data = self.ctx.operator(operator);
         let mut display = data.format(self);
+        let mut occurrences = std::collections::BTreeMap::new();
+        for (label, target) in self.ctx.named_subqueries(operator) {
+            let name = if data.is_logical() {
+                label.to_owned()
+            } else {
+                let count = occurrences.entry(label).or_insert(0usize);
+                *count += 1;
+                match *count {
+                    1 => label.to_owned(),
+                    n => format!("{label} {n}"),
+                }
+            };
+            display.inputs.push(OperatorDisplayInput { name, target });
+        }
         if let Some(parallelism) = data.parallelism() {
             display.fields.push(display_field(
                 "parallelism",
@@ -1867,12 +1880,7 @@ impl<'a> QueryFormatter<'a> {
         }
 
         for (order, input) in operator_display.inputs.into_iter().enumerate() {
-            insert_input(&mut record, order, input.name, input.target);
-        }
-
-        let offset = record.inputs.len();
-        for (order, (name, target)) in self.ctx.named_subqueries(operator).into_iter().enumerate() {
-            insert_input(&mut record, offset + order, name, target);
+            record.inputs.insert(order, input.name, input.target.0);
         }
 
         for (order, (key, value)) in self
@@ -2557,15 +2565,6 @@ where
         key: key.into(),
         value: DisplayValue::List(values.into_iter().map(Into::into).collect()),
     }
-}
-
-fn insert_input(
-    record: &mut DisplayNodeRecord,
-    order: usize,
-    name: impl Into<String>,
-    target: Operator,
-) {
-    record.inputs.insert(order, name, target.0);
 }
 
 impl std::fmt::Display for QueryContext {
