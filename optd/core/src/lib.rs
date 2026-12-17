@@ -7,6 +7,8 @@ pub mod analysis;
 pub mod catalog;
 pub mod cost;
 mod display;
+#[cfg(test)]
+mod formatter_tests;
 pub mod hypergraph;
 pub mod optimize;
 pub mod physical;
@@ -1191,10 +1193,39 @@ fn optimizer_visualizer_trace_json_with_analyses(
         .expect("optimizer visualizer trace serialization should not fail")
 }
 
+/// An explicit explain request does not match the supplied plan or estimates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryFormatError {
+    /// The requested handle is outside this query's operator arena.
+    InvalidRoot(Operator),
+    /// The estimates describe another root.
+    RootMismatch {
+        requested: Operator,
+        costed: Operator,
+    },
+    /// A displayed operator has no estimate in the supplied plan cost.
+    MissingEstimate(Operator),
+}
+
+impl std::fmt::Display for QueryFormatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRoot(root) => write!(f, "root {root} is not in this query"),
+            Self::RootMismatch { requested, costed } => {
+                write!(f, "cannot explain {requested} with costs for {costed}")
+            }
+            Self::MissingEstimate(op) => write!(f, "missing estimate for {op}"),
+        }
+    }
+}
+
+impl std::error::Error for QueryFormatError {}
+
 /// Configuration for query-specific formatting.
 #[derive(Debug, Clone, Default)]
 pub struct QueryFormatConfig {
     analysis_properties: Vec<AnalysisDisplayProperty>,
+    rescan_costs: bool,
 }
 
 impl QueryFormatConfig {
@@ -1203,7 +1234,15 @@ impl QueryFormatConfig {
         Self::default()
     }
 
-    /// Adds an analysis property to the formatted output.
+    /// Includes rescan startup and total when estimates are supplied.
+    pub fn with_rescan_costs(mut self) -> Self {
+        self.rescan_costs = true;
+        self
+    }
+
+    /// Adds an analysis property to the formatted output. Request
+    /// [`physical::properties::PhysicalPropertiesAnalysis`] to include delivery,
+    /// ordering, required outer columns, and worker safety.
     pub fn with_analysis<A>(mut self) -> Self
     where
         A: DisplayableOperatorAnalysis,
@@ -1219,7 +1258,7 @@ impl QueryFormatConfig {
         self
     }
 
-    /// Adds all currently supported analysis properties to the formatted output.
+    /// Adds the standard logical column analysis properties to the formatted output.
     pub fn with_all_analysis(self) -> Self {
         self.with_analysis::<CreatedColumns>()
             .with_analysis::<AvailableColumns>()
@@ -1241,6 +1280,34 @@ pub trait DisplayableOperatorAnalysis: Analyzable + Default + 'static {
 
     /// Formats this analysis' output as a display value.
     fn format_output(formatter: &QueryFormatter<'_>, output: Self::Value) -> DisplayValue;
+}
+
+impl DisplayableOperatorAnalysis for physical::properties::PhysicalPropertiesAnalysis {
+    const DISPLAY_KEY: &'static str = "analysis::physical_properties";
+
+    fn format_output(formatter: &QueryFormatter<'_>, output: Self::Value) -> DisplayValue {
+        let Some(properties) = output else {
+            return DisplayValue::Atom("unavailable".into());
+        };
+        let ordering = properties
+            .ordering
+            .iter()
+            .map(|key| formatter.format_sort_key(key))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let required_outer = properties
+            .required_outer
+            .into_iter()
+            .map(|column| formatter.format_column_name(column))
+            .collect::<Vec<_>>()
+            .join(", ");
+        DisplayValue::List(vec![
+            format!("delivery: {:?}", properties.delivery),
+            format!("ordering: [{ordering}]"),
+            format!("required_outer: [{required_outer}]"),
+            format!("worker_safe: {}", properties.worker_safe),
+        ])
+    }
 }
 
 impl DisplayableOperatorAnalysis for CreatedColumns {
@@ -1364,7 +1431,7 @@ impl<'a> QueryFormatter<'a> {
     /// Formats the reachable query plan from the root operator into a display tree.
     pub fn format(&self) -> DisplayNode {
         if let Some(root) = self.ctx.root {
-            self.format_operator(root)
+            self.format_root(root, None).expect("valid query root")
         } else {
             DisplayNode::with_kind("empty_query", "EMPTY QUERY")
         }
@@ -1372,48 +1439,94 @@ impl<'a> QueryFormatter<'a> {
 
     /// Formats the reachable query plan as flat records in deterministic DFS post-order.
     pub fn format_plan(&self) -> DisplayPlan {
-        let mut nodes = Vec::new();
-
         if let Some(root) = self.ctx.root {
-            for operator in self.dfs_post_order(root) {
-                nodes.push(self.format_operator_record(operator));
-            }
-        } else {
-            nodes.push(DisplayNodeRecord {
+            return self.format_plan_root(root, None).expect("valid query root");
+        }
+        DisplayPlan {
+            nodes: vec![DisplayNodeRecord {
                 id: 0,
                 kind: "empty_query".to_string(),
                 title: "EMPTY QUERY".to_string(),
                 fields: DisplayProperties::new(),
                 inputs: DisplayProperties::new(),
                 metadata: DisplayProperties::new(),
-            });
+            }],
         }
-
-        DisplayPlan { nodes }
     }
 
-    fn format_operator(&self, operator: Operator) -> DisplayNode {
-        let operator_display = self.format_operator_display(operator);
+    /// Formats the same nodes and estimates as [`Self::format_root`] in DFS post-order.
+    pub fn format_plan_root(
+        &self,
+        root: Operator,
+        costs: Option<&physical::PlanCost>,
+    ) -> Result<DisplayPlan, QueryFormatError> {
+        self.check_root(root, costs)?;
+        let nodes = self
+            .dfs_post_order(root)
+            .into_iter()
+            .map(|operator| self.format_operator_record(operator, costs))
+            .collect::<Result<_, _>>()?;
+        Ok(DisplayPlan { nodes })
+    }
+
+    /// Explains an existing root without changing the active root or computing costs.
+    /// Handles and estimates must come from this query. Supplied costs must name
+    /// `root` and cover every displayed node, including subqueries.
+    ///
+    /// Physical nodes show planned participants as `parallelism`. Gathers also
+    /// show the background worker request as `workers_planned`. Estimates add
+    /// `rows`, `width` in bytes, `startup`, and `total`. Box text rounds rows
+    /// and costs to two decimals. JSON preserves their numeric values.
+    pub fn format_root(
+        &self,
+        root: Operator,
+        costs: Option<&physical::PlanCost>,
+    ) -> Result<DisplayNode, QueryFormatError> {
+        self.check_root(root, costs)?;
+        self.format_operator(root, costs)
+    }
+
+    fn check_root(
+        &self,
+        root: Operator,
+        costs: Option<&physical::PlanCost>,
+    ) -> Result<(), QueryFormatError> {
+        if root.0 >= self.ctx.operator_count() {
+            return Err(QueryFormatError::InvalidRoot(root));
+        }
+        if let Some(costs) = costs
+            && costs.root() != root
+        {
+            return Err(QueryFormatError::RootMismatch {
+                requested: root,
+                costed: costs.root(),
+            });
+        }
+        Ok(())
+    }
+
+    fn format_operator(
+        &self,
+        operator: Operator,
+        costs: Option<&physical::PlanCost>,
+    ) -> Result<DisplayNode, QueryFormatError> {
+        let operator_display = self.format_operator_display(operator, costs)?;
         let mut node =
             DisplayNode::with_kind(operator_display.kind, operator_display.title).with_id(operator);
 
-        for field in operator_display.fields {
-            node.fields.push(field);
-        }
-
+        node.fields = operator_display.fields;
         for input in operator_display.inputs {
-            node = node.with_input(input.name, self.format_operator(input.target));
+            node = node.with_input(input.name, self.format_operator(input.target, costs)?);
         }
-
         for (name, target) in self.ctx.named_subqueries(operator) {
-            node = node.with_input(name, self.format_operator(target));
+            node = node.with_input(name, self.format_operator(target, costs)?);
         }
 
         for (key, value) in self.format_analysis_properties(operator) {
             node.metadata.insert(key, value);
         }
 
-        node
+        Ok(node)
     }
 
     fn format_column_name(&self, column: Column) -> String {
@@ -1666,12 +1779,80 @@ impl<'a> QueryFormatter<'a> {
         inputs
     }
 
-    fn format_operator_display(&self, operator: Operator) -> OperatorDisplay {
-        self.ctx.operator(operator).format(self)
+    fn format_operator_display(
+        &self,
+        operator: Operator,
+        costs: Option<&physical::PlanCost>,
+    ) -> Result<OperatorDisplay, QueryFormatError> {
+        let data = self.ctx.operator(operator);
+        let mut display = data.format(self);
+        if let Some(parallelism) = data.parallelism() {
+            display.fields.push(display_field(
+                "parallelism",
+                DisplayValue::Count(parallelism.get()),
+            ));
+        }
+        if let Some(costs) = costs {
+            let estimate = costs
+                .get(operator)
+                .ok_or(QueryFormatError::MissingEstimate(operator))?;
+            let mut add = |key, value| {
+                display
+                    .fields
+                    .push(display_field(key, DisplayValue::Number(value)))
+            };
+            add("rows", estimate.rows);
+            add("width", estimate.width);
+            add("startup", estimate.cost.first.startup);
+            add("total", estimate.cost.first.total);
+            if self.config.rescan_costs {
+                add("rescan_startup", estimate.cost.rescan.startup);
+                add("rescan_total", estimate.cost.rescan.total);
+            }
+        }
+        Ok(display)
     }
 
-    fn format_operator_record(&self, operator: Operator) -> DisplayNodeRecord {
-        let operator_display = self.format_operator_display(operator);
+    fn format_scan_method(&self, method: &physical::ScanMethod, fields: &mut Vec<DisplayField>) {
+        use physical::ScanMethod;
+        let aware = match method {
+            ScanMethod::Sequential { parallel_aware } => {
+                fields.push(display_scalar_field("method", "Sequential"));
+                *parallel_aware
+            }
+            ScanMethod::BTree(scan) => {
+                fields.push(display_scalar_field("method", "BTree"));
+                fields.push(display_scalar_field("index", &scan.index.name));
+                fields.push(display_scalar_field(
+                    "direction",
+                    format!("{:?}", scan.direction),
+                ));
+                fields.push(display_field(
+                    "index_only",
+                    DisplayValue::Bool(scan.index_only),
+                ));
+                if !scan.bounds.is_empty() {
+                    fields.push(display_list_field(
+                        "bounds",
+                        scan.bounds.iter().map(|bound| {
+                            let predicate = self.format_expr(bound.predicate);
+                            let recheck = if bound.recheck { " (recheck)" } else { "" };
+                            format!("key {}: {predicate}{recheck}", bound.key)
+                        }),
+                    ));
+                }
+                scan.parallel_aware
+            }
+        };
+        fields.push(display_field("parallel_aware", DisplayValue::Bool(aware)));
+    }
+
+    fn format_operator_record(
+        &self,
+        operator: Operator,
+        costs: Option<&physical::PlanCost>,
+    ) -> Result<DisplayNodeRecord, QueryFormatError> {
+        let operator_display = self.format_operator_display(operator, costs)?;
         let mut record = DisplayNodeRecord {
             id: operator.0,
             kind: operator_display.kind,
@@ -1702,7 +1883,7 @@ impl<'a> QueryFormatter<'a> {
             record.metadata.insert(order, key, value);
         }
 
-        record
+        Ok(record)
     }
 
     fn format_analysis_properties(&self, operator: Operator) -> Vec<(String, DisplayValue)> {
@@ -1940,9 +2121,9 @@ impl OperatorDisplayFormat for Gather {
         OperatorDisplay {
             kind: "gather".to_string(),
             title: "Gather".to_string(),
-            fields: vec![display_scalar_field(
+            fields: vec![display_field(
                 "workers_planned",
-                self.workers_planned.to_string(),
+                DisplayValue::Count(self.workers_planned.get()),
             )],
             inputs: vec![OperatorDisplayInput {
                 name: "input".to_string(),
@@ -1964,7 +2145,10 @@ impl OperatorDisplayFormat for GatherMerge {
             kind: "gather_merge".to_string(),
             title: "Gather Merge".to_string(),
             fields: vec![
-                display_scalar_field("workers_planned", self.workers_planned.to_string()),
+                display_field(
+                    "workers_planned",
+                    DisplayValue::Count(self.workers_planned.get()),
+                ),
                 display_list_field(
                     "keys",
                     self.keys.iter().map(|key| formatter.format_sort_key(key)),
@@ -1982,18 +2166,22 @@ impl Relation for Scan {}
 
 impl OperatorDisplayFormat for Scan {
     fn format(&self, formatter: &QueryFormatter<'_>) -> OperatorDisplay {
+        let mut fields = vec![
+            display_scalar_field("table_name", self.table.to_string()),
+            display_list_field(
+                "columns",
+                self.columns
+                    .iter()
+                    .map(|column| formatter.format_column_name(*column)),
+            ),
+        ];
+        if let Execution::Physical { method, .. } = &self.execution {
+            formatter.format_scan_method(method, &mut fields);
+        }
         OperatorDisplay {
             kind: "scan".to_string(),
             title: "⊞ Scan".to_string(),
-            fields: vec![
-                display_scalar_field("table_name", self.table.to_string()),
-                display_list_field(
-                    "columns",
-                    self.columns
-                        .iter()
-                        .map(|column| formatter.format_column_name(*column)),
-                ),
-            ],
+            fields,
             inputs: Vec::new(),
         }
     }
@@ -2013,7 +2201,12 @@ impl OperatorDisplayFormat for ConstScan {
                         .iter()
                         .map(|column| formatter.format_column_name(*column)),
                 ),
-                display_scalar_field("rows", self.rows.len().to_string()),
+                match self.execution {
+                    Execution::Logical => display_scalar_field("rows", self.rows.len().to_string()),
+                    Execution::Physical { .. } => {
+                        display_field("literal_rows", DisplayValue::Count(self.rows.len()))
+                    }
+                },
             ],
             inputs: Vec::new(),
         }
@@ -2119,6 +2312,27 @@ impl OperatorDisplayFormat for Join {
                 nullable.to_string(),
             ));
         }
+        if let Execution::Physical { method, .. } = &self.execution {
+            match method {
+                physical::JoinMethod::NestedLoop => {
+                    fields.push(display_scalar_field("method", "NestedLoop"))
+                }
+                physical::JoinMethod::Hash { keys, build } => {
+                    fields.push(display_scalar_field("method", "Hash"));
+                    fields.push(display_scalar_field("build", format!("{build:?}")));
+                    fields.push(display_list_field(
+                        "hash_keys",
+                        keys.iter().map(|(outer, inner)| {
+                            format!(
+                                "{} = {}",
+                                formatter.format_expr(*outer),
+                                formatter.format_expr(*inner)
+                            )
+                        }),
+                    ));
+                }
+            }
+        }
         OperatorDisplay {
             kind: "join".to_string(),
             title: formatter.format_join_title(&self.join_type),
@@ -2221,19 +2435,26 @@ impl Relation for Aggregation {
 
 impl OperatorDisplayFormat for Aggregation {
     fn format(&self, formatter: &QueryFormatter<'_>) -> OperatorDisplay {
+        let mut fields = vec![
+            display_scalar_field("keys", formatter.format_exprs(&self.keys)),
+            display_list_field(
+                "aggregates",
+                self.aggregates.iter().map(|(column, aggregate)| {
+                    formatter.format_definition(*column, formatter.format_aggregate_expr(aggregate))
+                }),
+            ),
+        ];
+        if let Execution::Physical { method, .. } = &self.execution {
+            fields.push(display_scalar_field(
+                "method",
+                format!("{:?}", method.strategy),
+            ));
+            fields.push(display_scalar_field("stage", format!("{:?}", method.stage)));
+        }
         OperatorDisplay {
             kind: "aggregation".to_string(),
             title: "γ Aggregation".to_string(),
-            fields: vec![
-                display_scalar_field("keys", formatter.format_exprs(&self.keys)),
-                display_list_field(
-                    "aggregates",
-                    self.aggregates.iter().map(|(column, aggregate)| {
-                        formatter
-                            .format_definition(*column, formatter.format_aggregate_expr(aggregate))
-                    }),
-                ),
-            ],
+            fields,
             inputs: vec![OperatorDisplayInput {
                 name: "input".to_string(),
                 target: self.input,
@@ -2316,11 +2537,15 @@ impl OperatorDisplayFormat for Rename {
     }
 }
 
-fn display_scalar_field(key: impl Into<String>, value: impl Into<String>) -> DisplayField {
+fn display_field(key: impl Into<String>, value: DisplayValue) -> DisplayField {
     DisplayField {
         key: key.into(),
-        value: DisplayValue::Atom(value.into()),
+        value,
     }
+}
+
+fn display_scalar_field(key: impl Into<String>, value: impl Into<String>) -> DisplayField {
+    display_field(key, DisplayValue::Atom(value.into()))
 }
 
 fn display_list_field<I, S>(key: impl Into<String>, values: I) -> DisplayField

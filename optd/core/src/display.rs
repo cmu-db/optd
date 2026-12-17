@@ -118,6 +118,9 @@ pub struct DisplayField {
 pub enum DisplayValue {
     Atom(String),
     List(Vec<String>),
+    Number(f64),
+    Count(usize),
+    Bool(bool),
 }
 
 /// Flat display plan for stable serde output.
@@ -255,6 +258,9 @@ pub struct OptimizerVisualizerNode {
 pub enum OptimizerVisualizerValue {
     String(String),
     Strings(Vec<String>),
+    Number(f64),
+    Count(usize),
+    Bool(bool),
 }
 
 impl OptimizerVisualizerPass {
@@ -325,6 +331,9 @@ impl OptimizerVisualizerValue {
         match value {
             DisplayValue::Atom(value) => Self::String(value.clone()),
             DisplayValue::List(values) => Self::Strings(values.clone()),
+            DisplayValue::Number(value) => Self::Number(*value),
+            DisplayValue::Count(value) => Self::Count(*value),
+            DisplayValue::Bool(value) => Self::Bool(*value),
         }
     }
 }
@@ -554,6 +563,17 @@ impl BoxDrawingRenderer {
     fn render_entry(&self, key: &str, value: &DisplayValue) -> Vec<RenderDetail> {
         match value {
             DisplayValue::Atom(value) => vec![RenderDetail::plain(format!("{key}: {value}"))],
+            DisplayValue::Number(value)
+                if matches!(
+                    key,
+                    "rows" | "startup" | "total" | "rescan_startup" | "rescan_total"
+                ) =>
+            {
+                vec![RenderDetail::plain(format!("{key}: {value:.2}"))]
+            }
+            DisplayValue::Number(value) => vec![RenderDetail::plain(format!("{key}: {value}"))],
+            DisplayValue::Count(value) => vec![RenderDetail::plain(format!("{key}: {value}"))],
+            DisplayValue::Bool(value) => vec![RenderDetail::plain(format!("{key}: {value}"))],
             DisplayValue::List(values) => {
                 let mut details = Vec::with_capacity(values.len() + 1);
                 details.push(RenderDetail::plain(format!("{key}:")));
@@ -579,9 +599,10 @@ impl BoxDrawingRenderer {
             _ => value.clone(),
         };
         match display_value {
-            DisplayValue::Atom(v) => {
-                vec![RenderDetail::metadata_scalar(key, &v)]
-            }
+            DisplayValue::Atom(v) => vec![RenderDetail::metadata_scalar(key, &v)],
+            DisplayValue::Number(v) => vec![RenderDetail::metadata_scalar(key, &v.to_string())],
+            DisplayValue::Count(v) => vec![RenderDetail::metadata_scalar(key, &v.to_string())],
+            DisplayValue::Bool(v) => vec![RenderDetail::metadata_scalar(key, &v.to_string())],
             DisplayValue::List(values) => {
                 let mut details = Vec::with_capacity(values.len() + 1);
                 details.push(RenderDetail::metadata_key(format!("{key}:")));
