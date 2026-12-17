@@ -43,8 +43,9 @@ pub use hypergraph::{
 pub use optimize::{
     Direction, ExprSimplify, HolisticUnnesting, JoinOrdering, JoinTreeNormalize,
     MarkJoinToSemiJoin, OperatorRewrite, OperatorRewriteAdaptor, OptimizeError, OptimizeResult,
-    Pass, PassManager, PassProfile, PassResult, PassTrace, PredicatePushdown,
-    ProjectionElimination, QueryPass, Rewrite, RewriteMap, SubqueryToJoin, Unnesting,
+    Pass, PassManager, PassProfile, PassResult, PassTrace, PhysicalDecision, PhysicalPlanner,
+    PhysicalPlanningResult, PhysicalSkip, PredicatePushdown, ProjectionElimination, QueryPass,
+    Rewrite, RewriteMap, SubqueryToJoin, Unnesting,
 };
 pub use physical::{Execution, Gather, GatherMerge};
 pub use statistics::{ColumnSketches, EncodedScalarValue, SKETCH_VALUE_ENCODING_VERSION};
@@ -821,6 +822,7 @@ pub struct OptimizerContext {
     pub analyses: AnalysisContext,
     pub rewrites: optimize::RewriteMap,
     pub(crate) optimizer_run_id: u64,
+    physical_planning: Option<PhysicalPlanningResult>,
 }
 
 /// An optimized query paired with the catalog that informed planning.
@@ -885,7 +887,19 @@ impl OptimizerContext {
             analyses: AnalysisContext::new(catalog),
             rewrites: optimize::RewriteMap::new(),
             optimizer_run_id: 0,
+            physical_planning: None,
         }
+    }
+
+    /// Borrows the terminal decision from the last successful run, if any.
+    /// Starting another run clears this result, even if the run fails.
+    pub fn physical_planning(&self) -> Option<&PhysicalPlanningResult> {
+        self.physical_planning.as_ref()
+    }
+
+    /// Removes the terminal decision without changing the active query root.
+    pub fn take_physical_planning(&mut self) -> Option<PhysicalPlanningResult> {
+        self.physical_planning.take()
     }
 
     /// Consumes this optimizer context and returns the optimized query.

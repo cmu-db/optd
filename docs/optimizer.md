@@ -41,7 +41,7 @@ Physical alternatives outside that tree can share its column and expression hand
 
 ## Pass Interfaces
 
-All passes implement `Pass`, which supplies a stable name. There are two implementation levels:
+All passes implement `Pass`, which supplies a stable name. Logical passes have two implementation levels:
 
 - `QueryPass` rewrites or analyzes a whole query and returns `PassResult::Changed` or
   `PassResult::Unchanged`.
@@ -75,6 +75,28 @@ next pass starts. `PassManager::new()` has no iteration limit;
 Every invocation records a `PassProfile` with pass index, pass-local iteration, result, and duration.
 `run_with_trace` additionally snapshots the query after each invocation for optimizer explain
 output.
+
+## Terminal physical planning
+
+To opt in, call `PassManager::add_physical_planner` after registering all logical passes.
+Both `run` and `run_with_trace` reject a second planner or a later pass before any rewrite.
+The default pipeline stays logical.
+
+`PhysicalPlanner::plan` receives the final logical root, the query arena, and the current analyses.
+The planner must preserve query semantics, price candidates before pruning, and return the winning
+`PlanCost` and comparison count. It must not change the active root. The manager checks arena
+references, exact estimate coverage, and physical stream properties. These checks cannot prove
+logical equivalence. The manager installs `cost.root()` directly, without adding a logical rewrite
+or pricing the winner again. The next iteration reports `Unchanged` without repeating the search.
+Both iterations use the normal profiles and trace snapshots.
+
+`OptimizerContext::physical_planning()` borrows the logical root and decision.
+`take_physical_planning()` moves the result out before you consume the context. A skip records
+`Unsupported` or `BudgetExhausted` and leaves the logical root active. An empty query, a logical-only
+run, or a failed run has no result. A failed terminal pass leaves the logical root active, even if
+it reached the iteration limit after selection. Starting a run clears the previous result before
+validation. To plan again, set the active root to the retained logical handle first. The manager
+rejects physical input. Neither query snapshots nor serialized plans contain the decision.
 
 ## DataFusion Pipeline
 
