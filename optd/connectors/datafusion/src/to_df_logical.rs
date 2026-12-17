@@ -102,7 +102,8 @@ pub(crate) fn optd_table_ref_to_df(table: &TableRef) -> TableReference {
     }
 }
 
-/// Converts a optd `QueryContext` root into a DataFusion `LogicalPlan`.
+/// Converts the logical root into a DataFusion `LogicalPlan`.
+/// Physical alternatives may coexist in the arena but cannot occur under this root.
 pub async fn to_logical_plan(
     planned: &PlannedQuery,
     session: &SessionContext,
@@ -131,6 +132,9 @@ async fn collect_tables(
         if !visited.insert(op) {
             continue;
         }
+        if !op.get(ctx).is_logical() {
+            return Err(ToDFError::Unsupported(format!("physical operator {op}")));
+        }
         if let OperatorData::Scan(scan) = op.get(ctx)
             && !map.contains_key(&scan.table)
         {
@@ -141,75 +145,9 @@ async fn collect_tables(
             map.insert(scan.table.clone(), provider_as_source(provider));
         }
         stack.extend(op.get(ctx).inputs());
-        // Also walk into subquery operators embedded in expressions.
-        stack.extend(collect_subquery_operators(op, ctx));
+        stack.extend(ctx.subqueries(op));
     }
     Ok(map)
-}
-
-/// Collects subquery `Operator` handles embedded in expressions of `op`.
-fn collect_subquery_operators(op: Operator, ctx: &QueryContext) -> Vec<Operator> {
-    let mut result = Vec::new();
-    collect_expr_subqueries_for_operator(op, ctx, &mut result);
-    result
-}
-
-fn collect_expr_subqueries_for_operator(op: Operator, ctx: &QueryContext, out: &mut Vec<Operator>) {
-    let collect_expr = |expr: optd_core::Expr, out: &mut Vec<Operator>| {
-        collect_expr_subqueries(expr, ctx, out);
-    };
-    match op.get(ctx).clone() {
-        OperatorData::Selection(s) => collect_expr(s.predicate, out),
-        OperatorData::Map(m) => {
-            for (_, e) in &m.computations {
-                collect_expr(*e, out);
-            }
-        }
-        OperatorData::Join(j) => collect_expr(j.on, out),
-        OperatorData::Aggregation(a) => {
-            for e in &a.keys {
-                collect_expr(*e, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_expr_subqueries(expr: optd_core::Expr, ctx: &QueryContext, out: &mut Vec<Operator>) {
-    match expr.get(ctx).clone() {
-        ExprData::Exists { subquery, .. }
-        | ExprData::ScalarSubquery { subquery }
-        | ExprData::InSubquery { subquery, .. } => out.push(subquery),
-        ExprData::Unary { expr, .. } | ExprData::Cast { expr, .. } => {
-            collect_expr_subqueries(expr, ctx, out);
-        }
-        ExprData::Binary { left, right, .. } => {
-            collect_expr_subqueries(left, ctx, out);
-            collect_expr_subqueries(right, ctx, out);
-        }
-        ExprData::Nary { exprs, .. } | ExprData::ScalarFunction { args: exprs, .. } => {
-            for e in exprs {
-                collect_expr_subqueries(e, ctx, out);
-            }
-        }
-        ExprData::Like { expr, pattern, .. } => {
-            collect_expr_subqueries(expr, ctx, out);
-            collect_expr_subqueries(pattern, ctx, out);
-        }
-        ExprData::CaseWhen {
-            when_then,
-            else_expr,
-        } => {
-            for (w, t) in when_then {
-                collect_expr_subqueries(w, ctx, out);
-                collect_expr_subqueries(t, ctx, out);
-            }
-            if let Some(e) = else_expr {
-                collect_expr_subqueries(e, ctx, out);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn convert_operator(
@@ -235,6 +173,9 @@ fn convert_operator_inner(
     column_qualifiers: &ColumnQualifiers,
 ) -> ToDFResult<LogicalPlan> {
     match op.get(ctx).clone() {
+        OperatorData::Gather(_) | OperatorData::GatherMerge(_) => {
+            Err(ToDFError::Unsupported("gather".into()))
+        }
         OperatorData::Scan(scan) => {
             let source = ctx
                 .tables
@@ -276,12 +217,7 @@ fn convert_operator_inner(
                 && let Some((join_type, remaining)) =
                     classify_mark_selection(sel.predicate, marker, nullable, ctx)
             {
-                let join = optd_core::Join {
-                    join_type,
-                    on: join.on,
-                    outer: join.outer,
-                    inner: join.inner,
-                };
+                let join = optd_core::Join { join_type, ..join };
                 let mut plan = convert_semi_anti_join(&join, ctx, outer_refs, column_qualifiers)?;
                 if !remaining.is_empty() {
                     let predicate =
@@ -1367,7 +1303,7 @@ fn lateral_column_qualifiers(
             }
         }
         stack.extend(op.get(ctx).inputs());
-        stack.extend(collect_subquery_operators(op, ctx));
+        stack.extend(ctx.subqueries(op));
     }
     qualifiers
 }
@@ -1379,6 +1315,9 @@ pub(crate) fn convert_agg_expr(
     column_qualifiers: &ColumnQualifiers,
 ) -> ToDFResult<DFExpr> {
     match agg {
+        AggregateExpr::Partial(_) | AggregateExpr::Final(_) => {
+            Err(ToDFError::Unsupported("aggregate state".into()))
+        }
         AggregateExpr::CountStar => Ok(count_all()),
         AggregateExpr::Func {
             func,
@@ -1520,6 +1459,7 @@ mod tests {
         let session = SessionContext::new();
         let mut ctx = QueryContext::new();
         let root = OperatorData::ConstScan(ConstScan {
+            execution: optd_core::Execution::Logical,
             columns: vec![],
             rows: vec![],
         })
@@ -1538,6 +1478,7 @@ mod tests {
         let session = SessionContext::new();
         let mut ctx = QueryContext::new();
         let root = OperatorData::ConstScan(ConstScan {
+            execution: optd_core::Execution::Logical,
             columns: vec![],
             rows: vec![vec![]],
         })
@@ -1558,6 +1499,7 @@ mod tests {
         let a = ColumnData::new("a", DataType::Int64).add(&mut ctx);
         let value = ExprData::Literal(ScalarValue::Int64(1)).add(&mut ctx);
         let root = OperatorData::ConstScan(ConstScan {
+            execution: optd_core::Execution::Logical,
             columns: vec![a],
             rows: vec![vec![value]],
         })
@@ -1581,6 +1523,7 @@ mod tests {
         let a = ColumnData::new("a", DataType::Int64).add(&mut ctx);
         let value = ExprData::Literal(ScalarValue::Int64(1)).add(&mut ctx);
         let root = OperatorData::ConstScan(ConstScan {
+            execution: optd_core::Execution::Logical,
             columns: vec![a],
             rows: vec![vec![value], vec![]],
         })
@@ -1602,6 +1545,7 @@ mod tests {
         let mut ctx = QueryContext::new();
         let a = ColumnData::new("a", DataType::Int64).add(&mut ctx);
         let root = OperatorData::ConstScan(ConstScan {
+            execution: optd_core::Execution::Logical,
             columns: vec![a],
             rows: vec![],
         })

@@ -45,6 +45,7 @@ fn rewrite_operator(op: Operator, ctx: &mut OptimizerContext) -> OptimizeResult<
             rewrite_operator(selection.input, ctx)?.map_or(Ok(None), |input| {
                 Ok(Some(
                     OperatorData::Selection(Selection {
+                        execution: crate::Execution::Logical,
                         predicate: selection.predicate,
                         input,
                     })
@@ -55,6 +56,7 @@ fn rewrite_operator(op: Operator, ctx: &mut OptimizerContext) -> OptimizeResult<
         OperatorData::Map(map) => rewrite_operator(map.input, ctx)?.map_or(Ok(None), |input| {
             Ok(Some(
                 OperatorData::Map(Map {
+                    execution: crate::Execution::Logical,
                     computations: map.computations,
                     input,
                 })
@@ -65,6 +67,7 @@ fn rewrite_operator(op: Operator, ctx: &mut OptimizerContext) -> OptimizeResult<
             rewrite_operator(projection.input, ctx)?.map_or(Ok(None), |input| {
                 Ok(Some(
                     OperatorData::Projection(Projection {
+                        execution: crate::Execution::Logical,
                         columns: projection.columns,
                         input,
                     })
@@ -76,6 +79,7 @@ fn rewrite_operator(op: Operator, ctx: &mut OptimizerContext) -> OptimizeResult<
             rewrite_operator(aggregation.input, ctx)?.map_or(Ok(None), |input| {
                 Ok(Some(
                     OperatorData::Aggregation(crate::Aggregation {
+                        execution: crate::Execution::Logical,
                         keys: aggregation.keys,
                         aggregates: aggregation.aggregates,
                         input,
@@ -87,6 +91,7 @@ fn rewrite_operator(op: Operator, ctx: &mut OptimizerContext) -> OptimizeResult<
         OperatorData::Sort(sort) => rewrite_operator(sort.input, ctx)?.map_or(Ok(None), |input| {
             Ok(Some(
                 OperatorData::Sort(Sort {
+                    execution: crate::Execution::Logical,
                     keys: sort.keys,
                     input,
                 })
@@ -97,6 +102,7 @@ fn rewrite_operator(op: Operator, ctx: &mut OptimizerContext) -> OptimizeResult<
             rewrite_operator(limit.input, ctx)?.map_or(Ok(None), |input| {
                 Ok(Some(
                     OperatorData::Limit(Limit {
+                        execution: crate::Execution::Logical,
                         fetch: limit.fetch,
                         offset: limit.offset,
                         input,
@@ -109,6 +115,7 @@ fn rewrite_operator(op: Operator, ctx: &mut OptimizerContext) -> OptimizeResult<
             rewrite_operator(rename.input, ctx)?.map_or(Ok(None), |input| {
                 Ok(Some(
                     OperatorData::Rename(Rename {
+                        execution: crate::Execution::Logical,
                         alias: rename.alias,
                         defs: rename.defs,
                         input,
@@ -120,7 +127,11 @@ fn rewrite_operator(op: Operator, ctx: &mut OptimizerContext) -> OptimizeResult<
         OperatorData::Output(output) => {
             rewrite_operator(output.input, ctx)?.map_or(Ok(None), |input| {
                 Ok(Some(
-                    OperatorData::Output(crate::Output { input }).add(&mut ctx.query),
+                    OperatorData::Output(crate::Output {
+                        execution: crate::Execution::Logical,
+                        input,
+                    })
+                    .add(&mut ctx.query),
                 ))
             })
         }
@@ -132,6 +143,7 @@ fn rewrite_operator(op: Operator, ctx: &mut OptimizerContext) -> OptimizeResult<
             } else {
                 Ok(Some(
                     OperatorData::CrossProduct(crate::CrossProduct {
+                        execution: crate::Execution::Logical,
                         outer: outer.unwrap_or(cross.outer),
                         inner: inner.unwrap_or(cross.inner),
                     })
@@ -153,6 +165,7 @@ fn rewrite_join(
     let outer = rewrite_operator(original_outer, ctx)?.unwrap_or(original_outer);
     let inner = rewrite_operator(original_inner, ctx)?.unwrap_or(original_inner);
     let join = Join {
+        execution: crate::Execution::Logical,
         outer,
         inner,
         ..join
@@ -194,6 +207,7 @@ fn rewrite_join(
 
     Ok(Some(
         OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type,
             on,
             outer,
@@ -247,6 +261,7 @@ fn lift_correlated_predicates(
 
             let input = child.input(aggregation.input);
             let new_op = OperatorData::Aggregation(crate::Aggregation {
+                execution: crate::Execution::Logical,
                 keys: aggregation.keys,
                 aggregates: aggregation.aggregates,
                 input,
@@ -261,6 +276,7 @@ fn lift_correlated_predicates(
         }
         OperatorData::Map(map) => lift_from_unary(op, map.input, ctx, |input, ctx| {
             OperatorData::Map(Map {
+                execution: crate::Execution::Logical,
                 computations: map.computations,
                 input,
             })
@@ -269,6 +285,7 @@ fn lift_correlated_predicates(
         OperatorData::Projection(projection) => {
             lift_from_unary(op, projection.input, ctx, |input, ctx| {
                 OperatorData::Projection(Projection {
+                    execution: crate::Execution::Logical,
                     columns: projection.columns,
                     input,
                 })
@@ -277,6 +294,7 @@ fn lift_correlated_predicates(
         }
         OperatorData::Sort(sort) => lift_from_unary(op, sort.input, ctx, |input, ctx| {
             OperatorData::Sort(Sort {
+                execution: crate::Execution::Logical,
                 keys: sort.keys,
                 input,
             })
@@ -285,6 +303,7 @@ fn lift_correlated_predicates(
         OperatorData::Limit(_) => Ok(InnerRewrite::unchanged(op)),
         OperatorData::Rename(rename) => lift_from_unary(op, rename.input, ctx, |input, ctx| {
             OperatorData::Rename(Rename {
+                execution: crate::Execution::Logical,
                 alias: rename.alias,
                 defs: rename.defs,
                 input,
@@ -294,6 +313,7 @@ fn lift_correlated_predicates(
         OperatorData::Join(join) => {
             lift_from_binary(op, join.outer, join.inner, ctx, |outer, inner, ctx| {
                 OperatorData::Join(Join {
+                    execution: crate::Execution::Logical,
                     join_type: join.join_type,
                     on: join.on,
                     outer,
@@ -304,7 +324,12 @@ fn lift_correlated_predicates(
         }
         OperatorData::CrossProduct(cross) => {
             lift_from_binary(op, cross.outer, cross.inner, ctx, |outer, inner, ctx| {
-                OperatorData::CrossProduct(crate::CrossProduct { outer, inner }).add(ctx)
+                OperatorData::CrossProduct(crate::CrossProduct {
+                    execution: crate::Execution::Logical,
+                    outer,
+                    inner,
+                })
+                .add(ctx)
             })
         }
         _ => Ok(InnerRewrite::unchanged(op)),
@@ -348,6 +373,7 @@ fn lift_from_selection(
         input
     } else {
         OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: make_and(keep, &mut ctx.query),
             input,
         })
@@ -631,11 +657,13 @@ mod tests {
         let inner_col = ColumnData::new("inner_a", DataType::Int64).add(&mut query);
 
         let outer = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("outer_t"),
             columns: vec![outer_col],
         })
         .add(&mut query);
         let inner_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("inner_t"),
             columns: vec![inner_col],
         })
@@ -648,6 +676,7 @@ mod tests {
         }
         .add(&mut query);
         let inner = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: inner_scan,
         })
@@ -655,6 +684,7 @@ mod tests {
 
         let on = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut query);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Single,
             on,
             outer,
@@ -679,11 +709,13 @@ mod tests {
         let inner_col = ColumnData::new("inner_a", DataType::Int64).add(&mut query);
 
         let outer = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("outer_t"),
             columns: vec![outer_col],
         })
         .add(&mut query);
         let inner = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("inner_t"),
             columns: vec![inner_col],
         })
@@ -696,6 +728,7 @@ mod tests {
         }
         .add(&mut query);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::LeftSemi,
             on,
             outer,
@@ -718,11 +751,13 @@ mod tests {
         let min_value = ColumnData::new("min_value", DataType::Int64).add(&mut query);
 
         let outer = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("outer_t"),
             columns: vec![outer_key],
         })
         .add(&mut query);
         let inner_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("inner_t"),
             columns: vec![inner_key, inner_value],
         })
@@ -734,11 +769,13 @@ mod tests {
         }
         .add(&mut query);
         let inner_selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: inner_scan,
         })
         .add(&mut query);
         let aggregate = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
             keys: vec![],
             aggregates: vec![(
                 min_value,
@@ -753,6 +790,7 @@ mod tests {
         .add(&mut query);
         let on = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut query);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Single,
             on,
             outer,
@@ -795,11 +833,13 @@ mod tests {
         let count_value = ColumnData::new("count_value", DataType::Int64).add(&mut query);
 
         let outer = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("outer_t"),
             columns: vec![outer_key],
         })
         .add(&mut query);
         let inner_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("inner_t"),
             columns: vec![inner_key],
         })
@@ -811,11 +851,13 @@ mod tests {
         }
         .add(&mut query);
         let inner_selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: inner_scan,
         })
         .add(&mut query);
         let aggregate = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
             keys: vec![],
             aggregates: vec![(count_value, AggregateExpr::CountStar)],
             input: inner_selection,
@@ -823,6 +865,7 @@ mod tests {
         .add(&mut query);
         let on = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut query);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Single,
             on,
             outer,
@@ -848,11 +891,13 @@ mod tests {
         let inner_key = ColumnData::new("inner_key", DataType::Int64).add(&mut query);
 
         let outer = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("outer_t"),
             columns: vec![outer_key],
         })
         .add(&mut query);
         let inner_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("inner_t"),
             columns: vec![inner_key],
         })
@@ -864,12 +909,14 @@ mod tests {
         }
         .add(&mut query);
         let inner = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: inner_scan,
         })
         .add(&mut query);
         let on = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut query);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::LeftSemi,
             on,
             outer,
@@ -910,11 +957,13 @@ mod tests {
         let inner_key = ColumnData::new("inner_key", DataType::Int64).add(&mut query);
 
         let outer = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("outer_t"),
             columns: vec![outer_key],
         })
         .add(&mut query);
         let inner_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("inner_t"),
             columns: vec![inner_key],
         })
@@ -926,11 +975,13 @@ mod tests {
         }
         .add(&mut query);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: inner_scan,
         })
         .add(&mut query);
         let limit = OperatorData::Limit(Limit {
+            execution: crate::Execution::Logical,
             fetch: Some(1),
             offset: 0,
             input: selection,
@@ -938,6 +989,7 @@ mod tests {
         .add(&mut query);
         let on = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut query);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::LeftSemi,
             on,
             outer,
@@ -968,11 +1020,13 @@ mod tests {
         let min_value = ColumnData::new("min_value", DataType::Int64).add(&mut query);
 
         let outer = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("outer_partsupp"),
             columns: vec![outer_key],
         })
         .add(&mut query);
         let inner_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("inner_partsupp"),
             columns: vec![inner_key, inner_value],
         })
@@ -984,11 +1038,13 @@ mod tests {
         }
         .add(&mut query);
         let inner_selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: inner_scan,
         })
         .add(&mut query);
         let aggregate = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
             keys: vec![],
             aggregates: vec![(
                 min_value,
@@ -1003,6 +1059,7 @@ mod tests {
         .add(&mut query);
         let on = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut query);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Single,
             on,
             outer,
@@ -1043,11 +1100,13 @@ mod tests {
         let scaled_avg = ColumnData::new("scaled_avg", DataType::Float64).add(&mut query);
 
         let outer = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("joined"),
             columns: vec![outer_key, outer_quantity],
         })
         .add(&mut query);
         let inner_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("lineitem"),
             columns: vec![inner_key, inner_quantity],
         })
@@ -1059,11 +1118,13 @@ mod tests {
         }
         .add(&mut query);
         let inner_selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: inner_scan,
         })
         .add(&mut query);
         let aggregate = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
             keys: vec![],
             aggregates: vec![(
                 avg_quantity,
@@ -1083,17 +1144,20 @@ mod tests {
         }
         .add(&mut query);
         let map = OperatorData::Map(crate::Map {
+            execution: crate::Execution::Logical,
             computations: vec![(scaled_avg, scaled_expr)],
             input: aggregate,
         })
         .add(&mut query);
         let projection = OperatorData::Projection(crate::Projection {
+            execution: crate::Execution::Logical,
             columns: vec![scaled_avg],
             input: map,
         })
         .add(&mut query);
         let on = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut query);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Single,
             on,
             outer,
@@ -1138,16 +1202,19 @@ mod tests {
         let marker = ColumnData::new("exists_mark", DataType::Boolean).add(&mut query);
 
         let outer = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("outer_lineitem"),
             columns: vec![outer_orderkey, outer_suppkey],
         })
         .add(&mut query);
         let inner_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("lineitem"),
             columns: vec![base_orderkey, base_suppkey],
         })
         .add(&mut query);
         let rename = OperatorData::Rename(Rename {
+            execution: crate::Execution::Logical,
             alias: "l2".to_string(),
             defs: vec![
                 (inner_orderkey, base_orderkey),
@@ -1174,12 +1241,14 @@ mod tests {
         }
         .add(&mut query);
         let inner = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: rename,
         })
         .add(&mut query);
         let on = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut query);
         let mark_join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::LeftMark {
                 marker,
                 nullable: false,
@@ -1191,6 +1260,7 @@ mod tests {
         .add(&mut query);
         let marker_expr = ExprData::ColumnRef(marker).add(&mut query);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: marker_expr,
             input: mark_join,
         })

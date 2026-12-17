@@ -83,6 +83,7 @@ impl OperatorRewrite for PredicatePushdown {
 
         let new_join_input = if was_cross_product && push_join.is_empty() {
             OperatorData::CrossProduct(crate::CrossProduct {
+                execution: crate::Execution::Logical,
                 outer: new_outer,
                 inner: new_inner,
             })
@@ -101,6 +102,7 @@ impl OperatorRewrite for PredicatePushdown {
             };
 
             OperatorData::Join(crate::Join {
+                execution: crate::Execution::Logical,
                 join_type,
                 on: new_on,
                 outer: new_outer,
@@ -114,6 +116,7 @@ impl OperatorRewrite for PredicatePushdown {
         } else {
             let pred = make_and(keep, &mut ctx.query);
             OperatorData::Selection(Selection {
+                execution: crate::Execution::Logical,
                 predicate: pred,
                 input: new_join_input,
             })
@@ -149,7 +152,12 @@ fn wrap_selection(preds: Vec<Expr>, input: Operator, ctx: &mut crate::QueryConte
         return input;
     }
     let predicate = make_and(preds, ctx);
-    OperatorData::Selection(Selection { predicate, input }).add(ctx)
+    OperatorData::Selection(Selection {
+        execution: crate::Execution::Logical,
+        predicate,
+        input,
+    })
+    .add(ctx)
 }
 
 fn make_and(mut exprs: Vec<Expr>, ctx: &mut crate::QueryContext) -> Expr {
@@ -192,16 +200,19 @@ mod tests {
         let a = ColumnData::new("a", DataType::Int64).add(&mut query);
         let b = ColumnData::new("b", DataType::Int64).add(&mut query);
         let scan_a = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("A"),
             columns: vec![a],
         })
         .add(&mut query);
         let scan_b = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("B"),
             columns: vec![b],
         })
         .add(&mut query);
         let cross = OperatorData::CrossProduct(CrossProduct {
+            execution: crate::Execution::Logical,
             outer: scan_a,
             inner: scan_b,
         })
@@ -213,6 +224,7 @@ mod tests {
         }
         .add(&mut query);
         let root = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: cross,
         })

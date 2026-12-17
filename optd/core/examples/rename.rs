@@ -11,6 +11,7 @@ fn main() {
     // original columns and scan
     let id = ColumnData::new("id", arrow_schema::DataType::Int64).add(&mut ctx);
     let scan = OperatorData::Scan(Scan {
+        execution: optd_core::Execution::Logical,
         table: optd_core::TableRef::bare("users"),
         columns: vec![id],
     })
@@ -24,13 +25,18 @@ fn main() {
     let defs = vec![(renamed_id, id)];
 
     let rename = OperatorData::Rename(Rename {
+        execution: optd_core::Execution::Logical,
         alias: "alias_users".to_string(),
         defs,
         input: scan,
     })
     .add(&mut ctx);
 
-    let output = OperatorData::Output(Output { input: rename }).add(&mut ctx);
+    let output = OperatorData::Output(Output {
+        execution: optd_core::Execution::Logical,
+        input: rename,
+    })
+    .add(&mut ctx);
     ctx.set_root(output);
 
     // Print optimizer visualizer JSON

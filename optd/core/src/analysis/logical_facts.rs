@@ -558,6 +558,16 @@ fn derive_logical_facts(
             }
             facts
         }
+        OperatorData::Gather(gather) => {
+            LogicalFactsAnalysis::get_shared(ctx, analyses, gather.input)?
+                .as_ref()
+                .clone()
+        }
+        OperatorData::GatherMerge(gather) => {
+            LogicalFactsAnalysis::get_shared(ctx, analyses, gather.input)?
+                .as_ref()
+                .clone()
+        }
         OperatorData::Sort(sort) => LogicalFactsAnalysis::get_shared(ctx, analyses, sort.input)?
             .as_ref()
             .clone(),
@@ -719,6 +729,7 @@ mod tests {
         let x = ColumnData::new("x", DataType::Int64).add(&mut ctx);
         let y = ColumnData::new("y", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("t"),
             columns: vec![x, y],
         })
@@ -727,6 +738,7 @@ mod tests {
         let y_ref = column_ref(&mut ctx, y);
         let equality = binary(&mut ctx, BinaryOp::Eq, x_ref, y_ref);
         let equal = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: equality,
             input: scan,
         })
@@ -734,6 +746,7 @@ mod tests {
         let one = literal(&mut ctx, 1);
         let x_eq_one = binary(&mut ctx, BinaryOp::Eq, x_ref, one);
         let first = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: x_eq_one,
             input: equal,
         })
@@ -741,6 +754,7 @@ mod tests {
         let two = literal(&mut ctx, 2);
         let y_eq_two = binary(&mut ctx, BinaryOp::Eq, y_ref, two);
         let contradictory = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: y_eq_two,
             input: first,
         })
@@ -768,6 +782,7 @@ mod tests {
         let x = ColumnData::new("x", DataType::Int64).add(&mut ctx);
         let y = ColumnData::new("y", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("t"),
             columns: vec![x, y],
         })
@@ -776,12 +791,14 @@ mod tests {
         let y_ref = column_ref(&mut ctx, y);
         let null_safe = binary(&mut ctx, BinaryOp::IsNotDistinctFrom, x_ref, y_ref);
         let first = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: null_safe,
             input: scan,
         })
         .add(&mut ctx);
         let ordinary = binary(&mut ctx, BinaryOp::Eq, x_ref, y_ref);
         let second = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: ordinary,
             input: first,
         })
@@ -811,6 +828,7 @@ mod tests {
         let mut ctx = QueryContext::new();
         let x = ColumnData::new("x", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("t"),
             columns: vec![x],
         })
@@ -819,6 +837,7 @@ mod tests {
         let exact = literal(&mut ctx, 9_007_199_254_740_993);
         let equality = binary(&mut ctx, BinaryOp::Eq, x_ref, exact);
         let equal = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: equality,
             input: scan,
         })
@@ -826,6 +845,7 @@ mod tests {
         let lower = literal(&mut ctx, 9_007_199_254_740_992);
         let greater = binary(&mut ctx, BinaryOp::Gt, x_ref, lower);
         let filtered = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: greater,
             input: equal,
         })
@@ -846,6 +866,7 @@ mod tests {
         let alias = ColumnData::new("alias", DataType::Int64).add(&mut ctx);
         let shifted = ColumnData::new("shifted", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("t"),
             columns: vec![source],
         })
@@ -854,6 +875,7 @@ mod tests {
         let one = literal(&mut ctx, 1);
         let shifted_expr = binary(&mut ctx, BinaryOp::Add, source_ref, one);
         let map = OperatorData::Map(Map {
+            execution: crate::Execution::Logical,
             computations: vec![(alias, source_ref), (shifted, shifted_expr)],
             input: scan,
         })
@@ -881,11 +903,13 @@ mod tests {
         let left_column = ColumnData::new("left_id", DataType::Int64).add(&mut ctx);
         let right_column = ColumnData::new("right_id", DataType::Int64).add(&mut ctx);
         let left = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("left_table"),
             columns: vec![left_column],
         })
         .add(&mut ctx);
         let right = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("right_table"),
             columns: vec![right_column],
         })
@@ -894,6 +918,7 @@ mod tests {
         let right_ref = column_ref(&mut ctx, right_column);
         let on = binary(&mut ctx, BinaryOp::Eq, left_ref, right_ref);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::LeftOuter,
             on,
             outer: left,

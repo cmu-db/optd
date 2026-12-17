@@ -71,6 +71,7 @@ impl OperatorRewrite for MarkJoinToSemiJoin {
 
         // Build the new semi/anti join.
         let new_join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: new_join_type,
             on: join.on,
             outer: join.outer,
@@ -84,6 +85,7 @@ impl OperatorRewrite for MarkJoinToSemiJoin {
         } else {
             let pred = conjuncts_to_expr(remaining, ctx);
             OperatorData::Selection(Selection {
+                execution: crate::Execution::Logical,
                 predicate: pred,
                 input: new_join,
             })
@@ -172,17 +174,20 @@ mod tests {
         let marker = ColumnData::new("exists_mark", DataType::Boolean).add(&mut query);
 
         let outer = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("outer_t"),
             columns: vec![outer_col],
         })
         .add(&mut query);
         let inner = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("inner_t"),
             columns: vec![inner_col],
         })
         .add(&mut query);
         let on = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut query);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::LeftMark { marker, nullable },
             on,
             outer,
@@ -212,6 +217,7 @@ mod tests {
         let (mut opt, join, marker, _) = mark_join_query();
         let predicate = ExprData::ColumnRef(marker).add(&mut opt.query);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: join,
         })
@@ -235,6 +241,7 @@ mod tests {
         let (mut opt, join, marker, _) = mark_join_query_with_nullable(true);
         let predicate = ExprData::ColumnRef(marker).add(&mut opt.query);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: join,
         })
@@ -263,6 +270,7 @@ mod tests {
         }
         .add(&mut opt.query);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: join,
         })
@@ -291,6 +299,7 @@ mod tests {
         }
         .add(&mut opt.query);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: join,
         })
@@ -324,6 +333,7 @@ mod tests {
         }
         .add(&mut opt.query);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: join,
         })
@@ -351,6 +361,7 @@ mod tests {
         }
         .add(&mut opt.query);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: join,
         })
