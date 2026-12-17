@@ -315,11 +315,7 @@ impl CostModel for PostgresCostModel<'_> {
                 workers_planned,
                 ..
             }) => {
-                let mut child = input.get(context.query);
-                if let OperatorData::Sort(sort) = child {
-                    child = sort.input.get(context.query);
-                }
-                if matches!(child, OperatorData::Aggregation(_)) {
+                if crate::Aggregation::partial_producer(context.query, *input).is_some() {
                     return Ok(clamp_rows(
                         inputs[0].rows * self.metadata.parallel_divisor(*workers_planned),
                     ));

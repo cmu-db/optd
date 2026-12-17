@@ -123,15 +123,22 @@ fn pg19_grouped_sum_prices_partial_states_before_final_groups() {
         direction: SortDirection::Asc,
         nulls: NullOrdering::Last,
     }];
-    let sort = OperatorData::Sort(Sort {
-        execution: Execution::Physical {
-            method: (),
-            parallelism: degree,
-        },
-        input: partial,
-        keys: keys.clone(),
-    })
-    .add(&mut query);
+    let sort_states = |input| {
+        OperatorData::Sort(Sort {
+            execution: Execution::Physical {
+                method: (),
+                parallelism: degree,
+            },
+            input,
+            keys: keys.clone(),
+        })
+    };
+    let sort = sort_states(partial).add(&mut query);
+    let resort = sort_states(sort).add(&mut query);
+    let gather_resorted = OperatorData::Gather(Gather {
+        input: resort,
+        workers_planned,
+    });
     let merge = OperatorData::GatherMerge(GatherMerge {
         input: sort,
         workers_planned,
@@ -207,6 +214,23 @@ fn pg19_grouped_sum_prices_partial_states_before_final_groups() {
         )
         .unwrap();
     assert_eq!(gathered.rows, 38.0);
+    let resorted = model
+        .estimate(
+            resort.get(&query),
+            &[sorted.as_input(&states)],
+            &states,
+            &worker,
+        )
+        .unwrap();
+    let collected = model
+        .estimate(
+            &gather_resorted,
+            &[resorted.as_input(&states)],
+            &states,
+            &context,
+        )
+        .unwrap();
+    assert_eq!(collected.rows, gathered.rows);
     let finalized = model
         .estimate(
             &final_stage,
