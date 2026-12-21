@@ -13,8 +13,8 @@ use datafusion::{
         parser::Statement as DfStatement,
         sqlparser::{
             ast::{
-                Expr, Ident, JoinOperator, ObjectName, Query, SetExpr, Statement, TableFactor,
-                Visit, Visitor,
+                Expr, Ident, JoinOperator, ObjectName, ObjectNamePart, Query, SetExpr, Statement,
+                TableFactor, Visit, Visitor,
             },
             dialect::PostgreSqlDialect,
             tokenizer::{Token, Tokenizer, Whitespace},
@@ -495,6 +495,16 @@ impl Visitor for QueryValidator<'_> {
                 "table modifiers are not supported",
             ));
         }
+        // sqlparser can read `ONLY a` as table `ONLY` with alias `a`.
+        if let [ObjectNamePart::Identifier(ident)] = name.0.as_slice()
+            && ident.quote_style.is_none()
+            && ident.value.eq_ignore_ascii_case("ONLY")
+        {
+            return ControlFlow::Break(AdvisorError::new(
+                "unsupported_relation",
+                "PostgreSQL ONLY relation modifiers are not supported",
+            ));
+        }
         let parts = match object_parts(name) {
             Ok(parts) => parts,
             Err(error) => return ControlFlow::Break(error),
@@ -588,9 +598,7 @@ fn object_parts(name: &ObjectName) -> Result<Vec<String>, AdvisorError> {
     name.0
         .iter()
         .map(|part| match part {
-            datafusion::sql::sqlparser::ast::ObjectNamePart::Identifier(ident) => {
-                normalized_ident(ident)
-            }
+            ObjectNamePart::Identifier(ident) => normalized_ident(ident),
             _ => Err(AdvisorError::new(
                 "unsupported_name",
                 "dynamic object names are not supported",

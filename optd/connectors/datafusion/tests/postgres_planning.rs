@@ -1,4 +1,3 @@
-//! Public advisor API tests with synthetic metadata only.
 use std::{sync::Arc, time::Instant};
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -208,6 +207,54 @@ async fn rejects_unsupported_sql_with_diagnostic_codes() {
     let output = plan_sql(&snapshot, sql).await.unwrap();
     assert!(output.response.hints.is_empty());
     assert_eq!(output.response.hinted_sql, sql);
+}
+
+fn only_snapshot() -> PlanningSnapshot {
+    let mut snapshot = snapshot();
+    snapshot.tables[0].name = "only".into();
+    snapshot
+}
+
+#[tokio::test]
+async fn rejects_only_relation_modifiers_before_binding() {
+    let snapshot = only_snapshot();
+    for sql in [
+        "SELECT a.id FROM ONLY a CROSS JOIN b",
+        "SELECT a.id FROM oNlY /* ordinary comment */ a",
+        "SELECT a.id FROM b, ONLY a",
+        "SELECT a.id FROM b JOIN ONLY a ON a.id=b.id",
+        "SELECT a.id FROM b CROSS JOIN ONLY (a)",
+    ] {
+        match plan_sql(&snapshot, sql).await {
+            Ok(output) => panic!("{sql} bound as {:?}", output.response.join_tree),
+            Err(error) => assert_eq!(error.code, "unsupported_relation", "{sql}: {error}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn preserves_only_in_quoted_names_literals_and_comments() {
+    let snapshot = only_snapshot();
+    let sql = "SELECT a.id, 'FROM ONLY missing', $$JOIN ONLY missing$$ \
+FROM \"only\" a /* FROM ONLY missing */ CROSS JOIN b \"ONLY\"\n\
+-- JOIN ONLY missing\n";
+    let output = plan_sql(&snapshot, sql).await.unwrap();
+    let response = &output.response;
+    let mut bindings = scans(&response.join_tree);
+    bindings.sort_by_key(|binding| binding.occurrence);
+    assert_eq!(
+        bindings,
+        [&binding(0, "only", "a"), &binding(1, "b", "ONLY")]
+    );
+    let aliases = scans(&response.join_tree);
+    assert_hint(
+        response,
+        sql,
+        &format!(
+            "Leading((\"{}\" \"{}\"))",
+            aliases[0].alias, aliases[1].alias
+        ),
+    );
 }
 
 #[tokio::test]
