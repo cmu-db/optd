@@ -172,19 +172,51 @@ fn strict_disjunction_rejects_nulls_but_does_not_reduce_special_joins() {
     }
 }
 
+fn throwing_map(q: &mut QueryContext) -> (Operator, Column, Column) {
+    let (input, r) = scan(q, "b");
+    let value = ColumnData::new("v", DataType::Int64).add(q);
+    let division = binary(q, BinaryOp::Divide, r, Some(r));
+    let map = OperatorData::Map(crate::Map {
+        execution: Execution::Logical,
+        input,
+        computations: vec![(value, division)],
+    })
+    .add(q);
+    (map, r, value)
+}
+
+#[test]
+fn unilateral_filters_do_not_skip_an_unsafe_opposite_input() {
+    use JoinType::*;
+    let mut q = QueryContext::new();
+    let (a, l) = scan(&mut q, "a");
+    let (map, _, value) = throwing_map(&mut q);
+    let key = binary(&mut q, BinaryOp::Eq, l, Some(value));
+    let filter = binary(&mut q, BinaryOp::Eq, l, None);
+    let on = make_and(vec![key, filter], &mut q);
+    for (left, right) in [(a, map), (map, a)] {
+        let root = join(&mut q, Inner, left, right, on);
+        assert_eq!(optimize(q.clone(), root).root(), Some(root));
+    }
+    for (kind, left, right) in [
+        (Inner, a, map),
+        (Inner, map, a),
+        (LeftOuter, a, map),
+        (RightOuter, map, a),
+        (LeftSemi, a, map),
+        (LeftAnti, a, map),
+    ] {
+        let input = join(&mut q, kind, left, right, key);
+        let root = wrap_selection(vec![filter], input, &mut q);
+        assert_eq!(optimize(q.clone(), root).root(), Some(root));
+    }
+}
+
 #[test]
 fn stacked_filters_cannot_skip_a_throwing_join_input() {
     let mut q = QueryContext::new();
     let (a, l) = scan(&mut q, "a");
-    let (b, r) = scan(&mut q, "b");
-    let value = ColumnData::new("v", DataType::Int64).add(&mut q);
-    let division = binary(&mut q, BinaryOp::Divide, r, Some(r));
-    let map = OperatorData::Map(crate::Map {
-        execution: Execution::Logical,
-        input: b,
-        computations: vec![(value, division)],
-    })
-    .add(&mut q);
+    let (map, r, value) = throwing_map(&mut q);
     let key = binary(&mut q, BinaryOp::Eq, l, Some(r));
     let joined = join(&mut q, JoinType::LeftOuter, a, map, key);
     let consumer = binary(&mut q, BinaryOp::Gt, value, None);

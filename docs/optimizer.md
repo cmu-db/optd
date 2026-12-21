@@ -153,10 +153,11 @@ reference maps to a column available below the rename. It stops at maps and aggr
 
 The pass uses `Evaluation::Skip` for filters and join conditions because changing where a
 predicate runs can change which rows evaluate it. Casts, arithmetic, subqueries, and unknown
-functions block these rewrites. Combining selections or reducing an outer join can also cause
-execution to skip an input. These steps require skippable inputs, including repeatable scans.
-In particular, an upper filter must not suppress an error in a nested scalar aggregate consumed
-by a lower filter.
+functions block these rewrites. Combining selections, reducing an outer join, or adding a join
+condition requires skippable inputs, including repeatable scans. Even on an unchanged inner join,
+a filter that empties the hash build can suppress errors on the probe side. Before pushing a
+unilateral WHERE or ON condition, the pass checks that the opposite input can be skipped unless
+the join must preserve its rows. This check also applies after crossing projections and renames.
 
 Only a post-join filter can remove unmatched rows. For each null-supplying side, the pass asks
 whether the filter can be true when every column on that side is NULL. Ordinary comparisons with

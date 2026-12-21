@@ -60,11 +60,6 @@ impl OperatorRewrite for PredicatePushdown {
             || original.clone(),
             |p| reduce_join(&original, p, &outer_cols, &inner_cols, &ctx.query),
         );
-        // A new inner join can skip an entire input, including a scalar aggregate
-        // whose result is read through an otherwise harmless column comparison.
-        if join_type != original && !Evaluation::Skip.input(input, &ctx.query) {
-            return Ok(Rewrite::Keep);
-        }
         let conjuncts = predicate
             .into_iter()
             .flat_map(|p| split_conjuncts(p, &ctx.query));
@@ -120,6 +115,19 @@ impl OperatorRewrite for PredicatePushdown {
             && push_outer.is_empty()
             && push_inner.is_empty()
             && push_join.is_empty()
+        {
+            return Ok(Rewrite::Keep);
+        }
+
+        // Emptying one input can suppress evaluation of the other. A new join key
+        // can do the same when all build keys are NULL, even without a child filter.
+        let check_both = original != join_type || !push_join.is_empty();
+        let may_skip_outer =
+            check_both || (!push_inner.is_empty() && join_type != JoinType::LeftOuter);
+        let may_skip_inner =
+            check_both || (!push_outer.is_empty() && join_type != JoinType::RightOuter);
+        if (may_skip_outer && !Evaluation::Skip.input(outer, &ctx.query))
+            || (may_skip_inner && !Evaluation::Skip.input(inner, &ctx.query))
         {
             return Ok(Rewrite::Keep);
         }
@@ -328,12 +336,7 @@ mod tests {
             columns: vec![a],
         })
         .add(&mut query);
-        let scan_b = OperatorData::Scan(Scan {
-            execution: crate::Execution::Logical,
-            table: TableRef::bare("B"),
-            columns: vec![b],
-        })
-        .add(&mut query);
+        let scan_b = query.add_repeatable_scan(TableRef::bare("B"), vec![b]);
         let cross = OperatorData::CrossProduct(CrossProduct {
             execution: crate::Execution::Logical,
             outer: scan_a,
