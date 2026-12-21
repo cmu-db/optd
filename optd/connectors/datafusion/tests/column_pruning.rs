@@ -193,8 +193,16 @@ async fn check_root_names(select: &str, names: &[&str], expected_sql: &str) {
     root.names = names.iter().map(|name| name.to_string()).collect();
     let imported = optd_core::substrait::from_plan_with_catalog(&plan, catalog.clone()).unwrap();
     let planned = PlannedQuery::new(imported, catalog);
-    let logical = to_logical_plan(&planned, &session).await;
-    let direct = to_physical_plan(&planned, &session).await;
+    check_imported_result(&session, &planned, expected_sql).await;
+}
+
+async fn check_imported_result(
+    session: &SessionContext,
+    planned: &PlannedQuery,
+    expected_sql: &str,
+) {
+    let logical = to_logical_plan(planned, session).await;
+    let direct = to_physical_plan(planned, session).await;
     assert!(
         logical.is_ok() && direct.is_ok(),
         "logical: {:?}, direct: {:?}",
@@ -229,6 +237,100 @@ async fn check_root_names(select: &str, names: &[&str], expected_sql: &str) {
         expected
     );
     assert_eq!(collect(direct, session.task_ctx()).await.unwrap(), expected);
+}
+
+async fn check_substrait_projects(source: &str, depth: usize, increment: bool, expected_sql: &str) {
+    use optd_core::{BinaryOp, Execution, ExprData, Map, OperatorData, ScalarValue};
+    use substrait::proto::{plan_rel, rel, rel_common};
+    let session = SessionContext::new();
+    for sql in [
+        format!("CREATE TABLE t ({source} BIGINT)"),
+        "INSERT INTO t VALUES (11),(NULL)".into(),
+    ] {
+        session.sql(&sql).await.unwrap().collect().await.unwrap();
+    }
+    let catalog = Arc::new(MemoryCatalog::new("datafusion", "public"));
+    catalog
+        .create_table(
+            TableRef::bare("t"),
+            session.table_provider("t").await.unwrap().schema(),
+            None,
+        )
+        .unwrap();
+    let mut q = QueryContext::new();
+    let input = q
+        .add_scan_from_catalog(catalog.as_ref(), TableRef::bare("t"))
+        .unwrap();
+    let a = q.scans().next().unwrap().columns[0];
+    let mut value = ExprData::ColumnRef(a).add(&mut q);
+    if increment {
+        let one = ExprData::Literal(ScalarValue::Int64(1)).add(&mut q);
+        value = ExprData::Binary {
+            op: BinaryOp::Add,
+            left: value,
+            right: one,
+        }
+        .add(&mut q);
+    }
+    let x = ColumnData::new("x", DataType::Int64).add(&mut q);
+    let root = OperatorData::Map(Map {
+        execution: Execution::Logical,
+        computations: vec![(x, value)],
+        input,
+    })
+    .add(&mut q);
+    q.set_root(root);
+    let mut plan = optd_core::substrait::to_plan(&q).unwrap();
+    let Some(plan_rel::RelType::Root(root)) = plan.relations[0].rel_type.as_mut() else {
+        panic!()
+    };
+    root.names = vec!["x".into()];
+    let Some(rel::RelType::Project(project)) = root.input.as_mut().unwrap().rel_type.as_mut()
+    else {
+        panic!()
+    };
+    let Some(rel_common::EmitKind::Emit(emit)) =
+        project.common.as_mut().unwrap().emit_kind.as_mut()
+    else {
+        panic!()
+    };
+    emit.output_mapping = vec![1];
+    for _ in 1..depth {
+        let mut outer = root.input.clone().unwrap();
+        let Some(rel::RelType::Project(project)) = outer.rel_type.as_mut() else {
+            panic!()
+        };
+        project.input = root.input.take().map(Box::new);
+        root.input = Some(outer);
+    }
+    let imported = optd_core::substrait::from_plan_with_catalog(&plan, catalog.clone()).unwrap();
+    assert_eq!(
+        imported
+            .column(imported.scans().next().unwrap().columns[0])
+            .name,
+        source
+    );
+    check_imported_result(
+        &session,
+        &PlannedQuery::new(imported, catalog),
+        expected_sql,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn substrait_nested_project_field_references() {
+    check_substrait_projects("a", 2, false, "SELECT a AS x FROM t").await;
+}
+
+#[tokio::test]
+async fn substrait_nested_project_computations() {
+    check_substrait_projects("a", 2, true, "SELECT a + 2 AS x FROM t").await;
+}
+
+#[tokio::test]
+async fn substrait_project_over_real_expr_0() {
+    check_substrait_projects("expr_0", 1, true, "SELECT expr_0 + 1 AS x FROM t").await;
 }
 
 #[tokio::test]

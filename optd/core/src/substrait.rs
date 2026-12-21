@@ -3979,6 +3979,68 @@ mod tests {
     }
 
     #[test]
+    fn project_synthetic_names_skip_sources_and_sibling_computations() {
+        let project = Rel {
+            rel_type: Some(rel::RelType::Project(Box::new(ProjectRel {
+                input: Some(Box::new(named_read("t", &["expr_0", "expr_2"]))),
+                expressions: vec![field_ref(0), field_ref(1)],
+                ..Default::default()
+            }))),
+        };
+        let q = from_rel(&project).unwrap();
+        let mut analyses = q.analyze(Arc::new(MemoryCatalog::new("memory", "public")));
+        let cols = analyses
+            .get::<crate::AvailableColumns>(&q, q.root().unwrap())
+            .unwrap();
+        let names = cols
+            .iter()
+            .map(|c| q.column(*c).name.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(names.len(), 4, "{names:?}");
+    }
+
+    #[test]
+    fn aggregate_synthetic_names_skip_group_keys() {
+        let mut q = QueryContext::new();
+        let key = ColumnData::new("agg_0", DataType::Int64).add(&mut q);
+        let n = ColumnData::new("n", DataType::Int64).add(&mut q);
+        let input = q.add_scan(TableRef::bare("t"), vec![key]);
+        let root = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
+            input,
+            keys: vec![ExprData::ColumnRef(key).add(&mut q)],
+            aggregates: vec![(n, AggregateExpr::CountStar)],
+        })
+        .add(&mut q);
+        q.set_root(root);
+        let mut plan = to_plan(&q).unwrap();
+        let Some(plan_rel::RelType::Root(root)) = plan.relations[0].rel_type.as_mut() else {
+            panic!()
+        };
+        root.names.clear();
+        let q = from_plan(&plan).unwrap();
+        let mut analyses = q.analyze(Arc::new(MemoryCatalog::new("memory", "public")));
+        let cols = analyses
+            .get::<crate::AvailableColumns>(&q, q.root().unwrap())
+            .unwrap();
+        assert_eq!(q.column(cols[0]).name, "agg_0");
+        assert_ne!(q.column(cols[1]).name, "agg_0");
+    }
+
+    #[test]
+    fn read_synthetic_names_skip_explicit_fields() {
+        let mut read = named_read("t", &["field_1", "b"]);
+        let Some(rel::RelType::Read(r)) = read.rel_type.as_mut() else {
+            panic!()
+        };
+        r.base_schema.as_mut().unwrap().names.truncate(1);
+        let q = from_rel(&read).unwrap();
+        let scan = q.scans().next().unwrap();
+        assert_eq!(q.column(scan.columns[0]).name, "field_1");
+        assert_ne!(q.column(scan.columns[1]).name, "field_1");
+    }
+
+    #[test]
     fn project_emit_becomes_projection() {
         let project = Rel {
             rel_type: Some(rel::RelType::Project(Box::new(ProjectRel {
