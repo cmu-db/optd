@@ -1,45 +1,170 @@
 //! Extra evaluation allowed when deriving bindings below a mark join.
 
+use std::collections::{HashMap, HashSet};
+
 use arrow_schema::DataType;
 use chrono::{Months, NaiveDate};
 
 use crate::{
     AggregateExpr, AggregateFunction, BinaryOp, Expr, ExprData, JoinType, Operator, OperatorData,
-    QueryContext, ScalarValue, optimize::subquery_safety::Evaluation,
+    OptimizerContext, QueryContext, Relation, ScalarValue, expr_used_columns,
+    optimize::{OptimizeResult, subquery_safety::Evaluation},
 };
 
-use super::split_conjuncts;
+use super::{DependentJoinSite, available_columns_for, split_conjuncts};
 
 /// The ordinary partition checks still prove scalar cardinality and closure.
 /// Here every expression must also be safe on keys the original filter can reject.
-pub(super) fn total(input: Operator, q: &QueryContext) -> bool {
+pub(super) fn total(input: Operator, ctx: &OptimizerContext) -> bool {
+    let q = &ctx.query;
     match input.get(q) {
-        OperatorData::Projection(p) => total(p.input, q),
-        OperatorData::Rename(r) => total(r.input, q),
+        OperatorData::Projection(p) => total(p.input, ctx),
+        OperatorData::Rename(r) => total(r.input, ctx),
         OperatorData::Map(m) => {
             m.computations
                 .iter()
                 .all(|(_, e)| Evaluation::Skip.expr(*e, q) || float_scale(*e, q))
-                && total(m.input, q)
+                && total(m.input, ctx)
         }
         OperatorData::Selection(s) => {
             split_conjuncts(s.predicate, q).into_iter().all(|e| {
                 Evaluation::Skip.expr(e, q) || date_comparison(e, q) || literal_prefix(e, q)
-            }) && total(s.input, q)
+            }) && total(s.input, ctx)
         }
         OperatorData::Aggregation(a) => {
             a.keys.is_empty() && a.aggregates.iter().all(|(_, agg)| {
                 Evaluation::Skip.aggregate(agg, q)
-                    // DataFusion uses wrapping addition for these SUM accumulators.
-                    || matches!(agg, AggregateExpr::Func { func: AggregateFunction::Sum, arg, distinct: false }
+                    || ctx.wrapping_sum && matches!(agg, AggregateExpr::Func { func: AggregateFunction::Sum, arg, distinct: false }
                         if numeric_column(*arg, q))
-            }) && total(a.input, q)
+            }) && total(a.input, ctx)
         }
         OperatorData::Join(j) if j.join_type == JoinType::Single => {
-            Evaluation::Skip.expr(j.on, q) && total(j.outer, q) && total(j.inner, q)
+            Evaluation::Skip.expr(j.on, q) && total(j.outer, ctx) && total(j.inner, ctx)
         }
         _ => Evaluation::Skip.input(input, q),
     }
+}
+
+/// Require a single comparison followed by a projection that drops the scalar.
+/// A shared projection is fine (both IN marks read it); a shared scalar is not.
+pub(super) fn safe_consumers(
+    site: &DependentJoinSite,
+    ctx: &mut OptimizerContext,
+) -> OptimizeResult<bool> {
+    let Some(root) = ctx.query.root() else {
+        return Ok(false);
+    };
+    if root == site.join {
+        return Ok(true);
+    }
+    let values = available_columns_for(ctx, site.inner)?;
+    let [value] = values.as_slice() else {
+        return Ok(false);
+    };
+    let q = &ctx.query;
+    let mut parents = HashMap::<Operator, Vec<Operator>>::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(op) = stack.pop() {
+        if seen.insert(op) {
+            for input in op.get(q).inputs() {
+                parents.entry(input).or_default().push(op);
+                stack.push(input);
+            }
+        }
+    }
+    let Some([filter]) = parents.get(&site.join).map(Vec::as_slice) else {
+        return Ok(false);
+    };
+    let OperatorData::Selection(selection) = filter.get(q) else {
+        return Ok(false);
+    };
+    let Some([project]) = parents.get(filter).map(Vec::as_slice) else {
+        return Ok(false);
+    };
+    if !matches!(project.get(q), OperatorData::Projection(p) if !p.columns.contains(value)) {
+        return Ok(false);
+    }
+
+    let mut compared = false;
+    for expr in split_conjuncts(selection.predicate, q) {
+        let Ok(columns) = expr_used_columns(q, &mut ctx.analyses, expr) else {
+            return Ok(false);
+        };
+        if !columns.contains(value) {
+            if !Evaluation::Skip.expr(expr, q) {
+                return Ok(false);
+            }
+            continue;
+        }
+        let ExprData::Binary {
+            op: BinaryOp::Gt,
+            left,
+            right,
+        } = expr.get(q)
+        else {
+            return Ok(false);
+        };
+        if compared || !matches!(right.get(q), ExprData::ColumnRef(c) if c == value) {
+            return Ok(false);
+        }
+        let operand = match left.get(q) {
+            ExprData::Cast {
+                expr,
+                ty: DataType::Float64,
+            } if numeric_column(*expr, q) => *expr,
+            _ => *left,
+        };
+        if !matches!(operand.get(q), ExprData::ColumnRef(c) if c != value) {
+            return Ok(false);
+        }
+        compared = true;
+    }
+
+    // Check demand boundaries on every path above the projection, including
+    // both uses of a shared IN input. Do not cross LIMIT or unknown operators.
+    seen.clear();
+    stack.push(*project);
+    while let Some(op) = stack.pop() {
+        if !seen.insert(op) {
+            continue;
+        }
+        if !safe_ancestor(op, q) {
+            return Ok(false);
+        }
+        if let Some(uses) = parents.get(&op) {
+            stack.extend(uses);
+        }
+    }
+    Ok(compared)
+}
+
+fn safe_ancestor(op: Operator, q: &QueryContext) -> bool {
+    match op.get(q) {
+        OperatorData::Projection(_) | OperatorData::Output(_) => true,
+        OperatorData::Sort(sort) => sort.keys.iter().all(|k| Evaluation::Skip.expr(k.expr, q)),
+        OperatorData::Join(j) => {
+            matches!(j.join_type, JoinType::LeftMark { .. }) && Evaluation::Skip.expr(j.on, q)
+        }
+        OperatorData::Selection(s) => split_conjuncts(s.predicate, q)
+            .into_iter()
+            .all(|e| Evaluation::Skip.expr(e, q) || string_literal_equality(e, q)),
+        _ => false,
+    }
+}
+
+fn string_literal_equality(expr: Expr, q: &QueryContext) -> bool {
+    let ExprData::Binary {
+        op: BinaryOp::Eq,
+        left,
+        right,
+    } = expr.get(q)
+    else {
+        return false;
+    };
+    matches!(left.get(q), ExprData::ColumnRef(c) if c.get(q).ty == DataType::Utf8View)
+        && matches!(right.get(q), ExprData::Cast { expr, ty: DataType::Utf8View }
+            if matches!(expr.get(q), ExprData::Literal(ScalarValue::Utf8(_))))
 }
 
 fn numeric_column(expr: Expr, q: &QueryContext) -> bool {

@@ -117,7 +117,7 @@ pub(super) fn rewrite(
     {
         if !Evaluation::Skip.expr(join.on, &ctx.query)
             || !safe.input(join.inner, &ctx.query)
-            || !mark_domain::total(join.inner, &ctx.query)
+            || !mark_domain::total(join.inner, ctx)
         {
             return Ok(None);
         }
@@ -129,7 +129,8 @@ pub(super) fn rewrite(
         && (site.join_type != JoinType::Single
             || !Evaluation::Skip.input(source, &ctx.query)
             || !Evaluation::Skip.expr(site.on, &ctx.query)
-            || !mark_domain::total(site.inner, &ctx.query))
+            || !mark_domain::total(site.inner, ctx)
+            || !mark_domain::safe_consumers(site, ctx)?)
     {
         return Ok(None);
     }

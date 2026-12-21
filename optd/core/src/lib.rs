@@ -831,6 +831,7 @@ pub struct OptimizerContext {
     pub analyses: AnalysisContext,
     pub rewrites: optimize::RewriteMap,
     pub(crate) optimizer_run_id: u64,
+    pub(crate) wrapping_sum: bool,
     physical_planning: Option<PhysicalPlanningResult>,
 }
 
@@ -896,8 +897,16 @@ impl OptimizerContext {
             analyses: AnalysisContext::new(catalog),
             rewrites: optimize::RewriteMap::new(),
             optimizer_run_id: 0,
+            wrapping_sum: false,
             physical_planning: None,
         }
+    }
+
+    /// Opt in only when non-distinct Int64 and Decimal128 SUM accumulators
+    /// wrap on overflow rather than raising an error during extra evaluation.
+    pub fn with_wrapping_sum(mut self) -> Self {
+        self.wrapping_sum = true;
+        self
     }
 
     /// Borrows the terminal decision from the last successful run, if any.

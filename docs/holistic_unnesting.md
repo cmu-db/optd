@@ -78,9 +78,19 @@ all bindings can therefore expose an error even in a deterministic expression.
 The mark-domain check requires safe evaluation of the source, mark inputs,
 scalar filters, arguments and wrappers. It allows the usual skip-safe forms
 plus checked constant date bounds, literal prefix matches, non-distinct
-`SUM` of an `Int64` or `Decimal128` column (DataFusion uses wrapping addition),
-and floating-point scaling of these columns. An unproved expression such as
-`MAX(10 / v)` leaves the correlated join for logical execution.
+`SUM` of an `Int64` or `Decimal128` column when the backend guarantees wrapping
+addition, and floating-point scaling of these columns. DataFusion opts into
+wrapping `SUM` when it creates the optimizer context. Other backends default
+to rejecting this extra evaluation.
+
+The consumer can raise errors too. Unless the join is itself the root, the
+shortcut requires one selection that compares an outer column to the scalar
+once, then one projection that drops the scalar. Q20 compares available
+quantity converted to `Float64` with the scaled sum. Its two outer `IN` marks
+share the projection, not the scalar result. The pass checks every reachable
+parent path above that projection and declines unknown operators, `LIMIT`,
+and unproved expressions. Both `MAX(10 / v)` and `10 / (SELECT MAX(v) ...)`
+therefore retain the correlated join for logical execution.
 
 The domain can rescan the outer input and use a filtered nested loop for
 inequalities. The rewrite targets correctness, not a guaranteed speedup.

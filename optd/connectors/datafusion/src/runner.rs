@@ -98,7 +98,8 @@ fn optimizer_context_from_prepared_plan(
         from_logical_plan(plan, &mut ctx).map_err(|e| TryViaIrError::Failed(e.to_string()))?;
     ctx.set_root(root);
 
-    Ok(OptimizerContext::new(ctx, catalog))
+    // DataFusion's grouped and scalar SUM accumulators use add_wrapping.
+    Ok(OptimizerContext::new(ctx, catalog).with_wrapping_sum())
 }
 
 /// Returns the canonical optimizer pass pipeline used across all execution paths.
