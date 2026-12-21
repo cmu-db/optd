@@ -3,14 +3,14 @@
 //! Finds the optimal bushy join tree for each join group in the query by
 //! enumerating all csg-cmp-pairs of the query hypergraph and filling a DP table.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::analysis::connecting_edge_indices;
 use crate::cost::{CostModel, DefaultCostModel};
 use crate::hypergraph::{NodeSet, QueryHypergraph, nodeset_min, nodeset_singleton};
 use crate::{
     AnalysisContext, CrossProduct, Expr, ExprData, Join, JoinType, NaryOp, Operator, OperatorData,
-    QueryContext, ScalarValue, build_hypergraph,
+    QueryContext, Relation, ScalarValue, build_hypergraph,
 };
 
 use super::{OptimizeError, OptimizeResult, Pass, PassResult, QueryPass};
@@ -306,49 +306,76 @@ pub(super) fn strands_predicate(hg: &QueryHypergraph, nodes: NodeSet, ctx: &Quer
     })
 }
 
-/// Only a join whose column order reaches the output needs a restoring projection.
+/// An expression grouping key has no column handle for costing or restoring order.
+pub(super) fn has_unsupported_group_key(ctx: &mut OptimizerContext, group: Operator) -> bool {
+    matches!(
+        ctx.analyses
+            .get::<crate::AvailableColumns>(&ctx.query, group),
+        Err(crate::AnalysisError::UnsupportedAggregationKey { .. })
+    )
+}
+
+fn restore_group_order(
+    group: Operator,
+    replacement: Operator,
+    ctx: &mut OptimizerContext,
+) -> crate::AnalysisResult<Operator> {
+    let columns = ctx
+        .analyses
+        .get::<crate::AvailableColumns>(&ctx.query, group)?;
+    let reordered = ctx
+        .analyses
+        .get::<crate::AvailableColumns>(&ctx.query, replacement)?;
+    if columns == reordered {
+        return Ok(replacement);
+    }
+    Ok(OperatorData::Projection(crate::Projection {
+        execution: crate::Execution::Logical,
+        columns,
+        input: replacement,
+    })
+    .add(&mut ctx.query))
+}
+
+/// Restore each exposed group's order before materializing any of its parents.
 pub(super) fn materialize_join_rewrites(
     root: Operator,
+    replacements: Vec<(Operator, Operator)>,
     ctx: &mut OptimizerContext,
     pass: &'static str,
-) -> OptimizeResult<()> {
-    let mut group = root;
-    loop {
-        group = match group.get(&ctx.query) {
-            OperatorData::Output(output) => output.input,
-            OperatorData::Selection(selection) => selection.input,
-            OperatorData::Map(map) => map.input,
-            OperatorData::Sort(sort) => sort.input,
-            OperatorData::Limit(limit) => limit.input,
-            OperatorData::Join(_) | OperatorData::CrossProduct(_) => break,
-            _ => {
-                // Aggregation, projection and rename define their own output order.
-                super::materialize_reachable_rewrites(root, ctx);
-                return Ok(());
-            }
-        };
+) -> OptimizeResult<PassResult> {
+    if replacements.is_empty() {
+        return Ok(PassResult::Unchanged);
     }
-    let rewritten = ctx.rewrites.resolve(group);
-    let mut columns_for = |op| {
-        ctx.analyses
-            .get::<crate::AvailableColumns>(&ctx.query, op)
-            .map_err(|error| OptimizeError::PassError {
-                pass,
-                message: error.to_string(),
-            })
-    };
-    let columns = columns_for(group)?;
-    if columns != columns_for(rewritten)? {
-        let projection = OperatorData::Projection(crate::Projection {
-            execution: crate::Execution::Logical,
-            columns,
-            input: rewritten,
-        })
-        .add(&mut ctx.query);
-        ctx.rewrites.replace(group, projection);
+    let mut exposed = HashSet::new();
+    let mut pending = vec![root];
+    while let Some(op) = pending.pop() {
+        let data = op.get(&ctx.query);
+        if exposed.insert(op)
+            && !matches!(
+                data,
+                OperatorData::Projection(_)
+                    | OperatorData::Aggregation(_)
+                    | OperatorData::Rename(_)
+            )
+        {
+            pending.extend(data.inputs());
+        }
+    }
+
+    for (group, mut replacement) in replacements {
+        if exposed.contains(&group) {
+            replacement = restore_group_order(group, replacement, ctx).map_err(|error| {
+                OptimizeError::PassError {
+                    pass,
+                    message: error.to_string(),
+                }
+            })?;
+        }
+        ctx.rewrites.replace(group, replacement);
     }
     super::materialize_reachable_rewrites(root, ctx);
-    Ok(())
+    Ok(PassResult::Changed)
 }
 
 // ---------------------------------------------------------------------------
@@ -525,6 +552,9 @@ impl<M: CostModel> QueryPass for JoinOrdering<M> {
         let groups = group_roots
             .into_iter()
             .filter_map(|group_root| {
+                if has_unsupported_group_key(ctx, group_root) {
+                    return None;
+                }
                 let hg = build_hypergraph(&ctx.query, &mut ctx.analyses, group_root);
                 (hg.nodes.len() >= 2).then_some((group_root, hg))
             })
@@ -547,17 +577,7 @@ impl<M: CostModel> QueryPass for JoinOrdering<M> {
                     }
                     Ok::<_, OptimizeError>(replacements)
                 })?;
-        if replacements.is_empty() {
-            return Ok(PassResult::Unchanged);
-        }
-
-        for (group_root, new_op) in replacements {
-            ctx.rewrites.replace(group_root, new_op);
-        }
-
-        materialize_join_rewrites(root, ctx, self.name())?;
-
-        Ok(PassResult::Changed)
+        materialize_join_rewrites(root, replacements, ctx, self.name())
     }
 }
 

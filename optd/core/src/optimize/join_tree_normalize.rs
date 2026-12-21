@@ -14,7 +14,10 @@ use crate::{
 
 use super::{
     OptimizeError, OptimizeResult, Pass, PassResult, QueryPass,
-    join_ordering::{collect_join_group_roots, materialize_join_rewrites, strands_predicate},
+    join_ordering::{
+        collect_join_group_roots, has_unsupported_group_key, materialize_join_rewrites,
+        strands_predicate,
+    },
 };
 
 pub struct JoinTreeNormalize {
@@ -68,6 +71,7 @@ impl QueryPass for JoinTreeNormalize {
                     if hg.nodes.len() < 2
                         || !is_supported_group(&hg)
                         || !has_non_true_predicate(&hg, &ctx.query)
+                        || has_unsupported_group_key(ctx, group_root)
                     {
                         return Ok::<_, OptimizeError>(replacements);
                     }
@@ -77,17 +81,7 @@ impl QueryPass for JoinTreeNormalize {
                     Ok(replacements)
                 })?;
 
-        if replacements.is_empty() {
-            return Ok(PassResult::Unchanged);
-        }
-
-        for (group_root, new_op) in replacements {
-            ctx.rewrites.replace(group_root, new_op);
-        }
-
-        materialize_join_rewrites(root, ctx, self.name())?;
-
-        Ok(PassResult::Changed)
+        materialize_join_rewrites(root, replacements, ctx, self.name())
     }
 }
 
@@ -493,9 +487,24 @@ mod tests {
         pm.add_pass(JoinTreeNormalize::new());
         pm.add_pass(crate::JoinOrdering::new());
         let trace = pm.run_with_trace(&mut opt).unwrap();
+        assert_eq!(trace.len(), 4);
+        for iterations in trace.chunks_exact(2) {
+            assert_eq!(iterations[0].profile.result, Some(PassResult::Changed));
+            assert_eq!(iterations[1].profile.result, Some(PassResult::Unchanged));
+            assert_eq!(iterations[0].query.root(), iterations[1].query.root());
+        }
         for step in trace {
             let root = step.query.root().unwrap();
             assert!(matches!(root.get(&step.query), OperatorData::Output(_)));
+            let reachable =
+                super::super::collect_post_order(root, &step.query, &Default::default());
+            assert_eq!(
+                reachable
+                    .iter()
+                    .filter(|op| matches!(op.get(&step.query), OperatorData::Projection(_)))
+                    .count(),
+                1
+            );
             let columns = crate::test_analyses(&step.query)
                 .get::<crate::AvailableColumns>(&step.query, root)
                 .unwrap();

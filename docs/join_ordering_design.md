@@ -281,8 +281,13 @@ A dummy edge without a predicate can produce a cross product. Both `JoinTreeNorm
 and `JoinOrdering` reject a subtree that touches both endpoints of a nontrivial predicate
 before it contains the entire edge. For example, merging `B` with `C` strands an edge
 `{A, B} | {C}`. No later join can put `B` and `C` on opposite sides. Normalization keeps
-the original group in this case. DPhyp can try other splits. Both passes restore the
-query's output column order with a projection if the rewrite changes it.
+the original group in this case. DPhyp can try other splits.
+
+Each pass restores column order at each rewritten group before rebuilding parents.
+A projection, aggregation or rename already fixes the order above its input, so groups
+behind these operators need no restoring projection. If an expression grouping key
+prevents a group from exposing column handles, both passes keep that group and can
+still optimize joins below the aggregation.
 
 ---
 
