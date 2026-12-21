@@ -26,7 +26,7 @@ use optd_core::{
     optimizer_visualizer_trace_json,
 };
 
-use crate::runner::{default_pass_manager, optimizer_context_from_logical_plan};
+use crate::runner::{default_pass_manager, optimize, optimizer_context_from_logical_plan};
 use crate::runtime_statistics::RuntimeStatisticsCatalogBuilder;
 
 /// Registers `explain_box`, `explain_json`, `explain_flat`, `explain_optimizer_json`, and
@@ -286,15 +286,15 @@ async fn build_ir(
 ) -> datafusion::error::Result<PlannedQuery> {
     let plan = state.create_logical_plan(sql).await?;
     let plan = explain_input_plan(&plan);
-    let mut opt = optimizer_context_for_explain(state, plan).await?;
-    let mut pm = default_pass_manager();
-    pm.run(&mut opt)
-        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-    if let Some(root) = opt.query.root() {
-        let resolved = opt.rewrites.resolve(root);
-        opt.query.set_root(resolved);
-    }
-    Ok(opt.into_planned_query())
+    let opt = optimizer_context_for_explain(state, plan).await?;
+    optimize(opt).map_err(|e| DataFusionError::Plan(e.to_string()))
+}
+
+fn trace_by_pass(opt: &mut OptimizerContext) -> DFResult<Vec<PassTrace>> {
+    default_pass_manager()
+        .run_with_trace(opt)
+        .map(aggregate_trace_by_pass)
+        .map_err(|e| DataFusionError::Plan(e.to_string()))
 }
 
 async fn build_ir_trace(
@@ -318,11 +318,7 @@ async fn build_ir_trace(
         plan: format_query(&opt.query, &catalog, format, config.clone()),
     }];
 
-    let mut pm = default_pass_manager();
-    let trace = pm
-        .run_with_trace(&mut opt)
-        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-    let trace = aggregate_trace_by_pass(trace);
+    let trace = trace_by_pass(&mut opt)?;
     steps.extend(trace.into_iter().enumerate().map(|(idx, trace)| {
         let profile = trace.profile;
         ExplainStep {
@@ -348,11 +344,7 @@ async fn build_optimizer_visualizer_trace(
     let mut opt = optimizer_context_for_explain(state, plan).await?;
     let initial = opt.query.clone();
     let catalog = Arc::clone(opt.analyses.catalog());
-    let mut pm = default_pass_manager();
-    let trace = pm
-        .run_with_trace(&mut opt)
-        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-    let trace = aggregate_trace_by_pass(trace);
+    let trace = trace_by_pass(&mut opt)?;
 
     let passes = optimizer_visualizer_trace_json(&initial, &trace, catalog);
     Ok(format!(
@@ -498,6 +490,27 @@ mod tests {
 
     use super::build_ir;
     use crate::setup::setup_tpch_session;
+
+    #[tokio::test]
+    async fn explain_traces_combine_changed_and_stable_iterations() {
+        let session = SessionContext::new();
+        let sql = "SELECT x FROM (VALUES (true), (false)) AS t(x) WHERE x AND true";
+        let steps = super::explain_steps_box(sql, &session).unwrap();
+        let json = super::build_optimizer_visualizer_trace(sql, &session.state())
+            .await
+            .unwrap();
+        let trace: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let passes = trace["passes"].as_array().unwrap();
+
+        let step = steps.iter().find(|s| s.pass == "ExprSimplify").unwrap();
+        assert_eq!(step.iteration, Some(2));
+        assert_eq!(step.result, "changed");
+        assert_eq!(passes.len(), steps.len());
+        let pass = &passes[step.step as usize];
+        assert_eq!(pass["passName"], "ExprSimplify");
+        assert_eq!(pass["iteration"], 2);
+        assert_eq!(pass["result"], "changed");
+    }
 
     #[tokio::test]
     async fn explain_planning_preserves_runtime_catalog_statistics() {

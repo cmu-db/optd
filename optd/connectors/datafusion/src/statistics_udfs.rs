@@ -26,7 +26,7 @@ use optd_core::{
 use sea_orm::DatabaseConnection;
 
 use crate::{
-    runner::{default_pass_manager, optimizer_context_from_logical_plan_with_catalog},
+    runner::{optimize, optimizer_context_from_logical_plan_with_catalog},
     runtime_statistics::{referenced_scan_columns, table_ref_from_df},
     statistics::collect_table_statistics_for_table_ref,
 };
@@ -280,17 +280,10 @@ async fn estimate_cardinality(
     let session = SessionContext::from(state.clone());
     let plan = state.create_logical_plan(sql).await?;
     let catalog = build_persistent_statistics_catalog(&session, db, catalog_name, &plan).await?;
-    let mut optimizer = optimizer_context_from_logical_plan_with_catalog(&session, &plan, catalog)
+    let optimizer = optimizer_context_from_logical_plan_with_catalog(&session, &plan, catalog)
         .await
         .map_err(|error| DataFusionError::Plan(error.to_string()))?;
-    default_pass_manager()
-        .run(&mut optimizer)
-        .map_err(|error| DataFusionError::Plan(error.to_string()))?;
-    if let Some(root) = optimizer.query.root() {
-        let resolved = optimizer.rewrites.resolve(root);
-        optimizer.query.set_root(resolved);
-    }
-    let planned = optimizer.into_planned_query();
+    let planned = optimize(optimizer).map_err(|error| DataFusionError::Plan(error.to_string()))?;
     let root = planned
         .query
         .root()

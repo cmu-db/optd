@@ -40,13 +40,10 @@ use crate::statistics_udfs::build_persistent_statistics_with_snapshot;
 use crate::to_df_logical::to_logical_plan;
 use crate::to_df_physical::{ToPhysicalError, to_physical_plan};
 
-fn optimize(mut opt: OptimizerContext) -> Result<PlannedQuery, optd_core::OptimizeError> {
-    let mut pm = default_pass_manager();
-    pm.run(&mut opt)?;
-    if let Some(root) = opt.query.root() {
-        let resolved = opt.rewrites.resolve(root);
-        opt.query.set_root(resolved);
-    }
+pub(crate) fn optimize(
+    mut opt: OptimizerContext,
+) -> Result<PlannedQuery, optd_core::OptimizeError> {
+    default_pass_manager().run(&mut opt)?;
     Ok(opt.into_planned_query())
 }
 
