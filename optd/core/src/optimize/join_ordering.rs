@@ -1141,6 +1141,58 @@ mod tests {
         );
     }
 
+    fn check_expression_group_key(pass: impl QueryPass + 'static) {
+        let (mut query, join) =
+            two_way_join_with_predicate(|ctx, a, b| binary_predicate(ctx, BinaryOp::Eq, a, b));
+        let OperatorData::Join(data) = join.get(&query) else {
+            unreachable!()
+        };
+        let ExprData::Binary { left, .. } = query.expr(data.on) else {
+            unreachable!()
+        };
+        let key = ExprData::Binary {
+            op: BinaryOp::Add,
+            left: *left,
+            right: ExprData::Literal(ScalarValue::Int64(1)).add(&mut query),
+        }
+        .add(&mut query);
+        let agg = OperatorData::Aggregation(crate::Aggregation {
+            execution: crate::Execution::Logical,
+            keys: vec![key],
+            aggregates: vec![],
+            input: join,
+        })
+        .add(&mut query);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: agg,
+        })
+        .add(&mut query);
+        query.set_root(output);
+        let mut opt = crate::test_optimizer_context(query);
+        let mut pm = PassManager::with_max_iterations(2);
+        pm.add_pass(pass);
+        pm.run(&mut opt).unwrap();
+        let OperatorData::Output(output) = opt.query.root().unwrap().get(&opt.query) else {
+            panic!("expected output marker");
+        };
+        let OperatorData::Aggregation(agg) = output.input.get(&opt.query) else {
+            panic!("expected aggregation");
+        };
+        assert_eq!(agg.keys, [key]);
+        assert_ne!(agg.input, join);
+    }
+
+    #[test]
+    fn normalize_under_expression_group_key() {
+        check_expression_group_key(crate::JoinTreeNormalize::new());
+    }
+
+    #[test]
+    fn order_under_expression_group_key() {
+        check_expression_group_key(JoinOrdering::new());
+    }
+
     #[test]
     fn join_ordering_rebuilds_parent_above_join_group() {
         let (mut ctx, join_root) = three_way_chain();
