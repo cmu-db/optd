@@ -12,6 +12,7 @@ enum Shape {
     Disjunction,
     NullSupplying,
     AncestorOnly,
+    Stacked,
 }
 
 fn mixed_scope(shape: Shape) -> OptimizerContext {
@@ -51,15 +52,23 @@ fn mixed_scope(shape: Shape) -> OptimizerContext {
         BinaryOp::Eq
     };
     let mut exprs = vec![compare(u, op, l)];
-    if !matches!(shape, Shape::AncestorOnly) {
+    let ancestor_only = matches!(shape, Shape::AncestorOnly | Shape::Stacked);
+    if !ancestor_only {
         exprs.push(compare(b, BinaryOp::Eq, v));
     }
-    let middle = OperatorData::Selection(Selection {
-        execution: Logical,
-        input: middle,
-        predicate: left_filter,
-    })
-    .add(&mut q);
+    let filter_middle = |input, q: &mut QueryContext| {
+        OperatorData::Selection(Selection {
+            execution: Logical,
+            input,
+            predicate: left_filter,
+        })
+        .add(q)
+    };
+    let middle = if matches!(shape, Shape::Stacked) {
+        middle
+    } else {
+        filter_middle(middle, &mut q)
+    };
     let inner = OperatorData::Selection(Selection {
         execution: Logical,
         input: inner,
@@ -74,7 +83,7 @@ fn mixed_scope(shape: Shape) -> OptimizerContext {
         .add(&mut q),
     })
     .add(&mut q);
-    let nested = if matches!(shape, Shape::AncestorOnly) {
+    let nested = if ancestor_only {
         AggregateExpr::Func {
             func: crate::AggregateFunction::Max,
             arg: ExprData::Binary {
@@ -124,6 +133,11 @@ fn mixed_scope(shape: Shape) -> OptimizerContext {
         .add(&mut q),
     })
     .add(&mut q);
+    let input = if matches!(shape, Shape::Stacked) {
+        filter_middle(input, &mut q)
+    } else {
+        input
+    };
     let inner = OperatorData::Aggregation(Aggregation {
         execution: Logical,
         input,
@@ -195,8 +209,6 @@ fn ancestor_max_uses_the_filtered_left_even_without_local_references() {
             (*func == crate::AggregateFunction::Max).then_some(agg.input)
         })
         .expect("missing nested MAX");
-    // Single's left is already filtered by t.k = l.k. A parent key
-    // with no t row must not reach MAX(10/u.k).
     assert!(
         subtree(max_input).into_iter().any(|op| {
             let OperatorData::Join(join) = op.get(q) else {
@@ -211,6 +223,35 @@ fn ancestor_max_uses_the_filtered_left_even_without_local_references() {
             scan.table == TableRef::bare("t") && *op == BinaryOp::Eq
         }),
         "MAX reads the full ancestor domain without the filtered t input"
+    );
+}
+
+#[test]
+fn upper_equality_stays_above_the_fallible_scalar_filter() {
+    let mut ctx = mixed_scope(Shape::Stacked);
+    assert_eq!(
+        super::super::HolisticUnnesting.run(&mut ctx).unwrap(),
+        PassResult::Changed
+    );
+    let q = &ctx.query;
+    let predicate_op = |expr: Expr| match expr.get(q) {
+        ExprData::Binary { op, .. } => Some(*op),
+        _ => None,
+    };
+    assert!(
+        crate::optimize::collect_post_order(q.root().unwrap(), q, &ctx.rewrites)
+            .into_iter()
+            .any(|op| {
+                let OperatorData::Selection(upper) = op.get(q) else {
+                    return false;
+                };
+                let OperatorData::Selection(lower) = upper.input.get(q) else {
+                    return false;
+                };
+                predicate_op(upper.predicate) == Some(BinaryOp::Eq)
+                    && predicate_op(lower.predicate) == Some(BinaryOp::Gt)
+            }),
+        "t.k = l.k must not restrict the inputs to the lower MAX(10/u.k) > 0 filter"
     );
 }
 

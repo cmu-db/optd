@@ -1316,6 +1316,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn correlated_aggregate_stacked_filters_preserve_scalar_error() {
+        use datafusion::common::tree_node::Transformed;
+        use datafusion::logical_expr::{Filter, LogicalPlan, utils::split_conjunction};
+
+        let runner = physical_runner();
+        for sql in [
+            "CREATE TABLE l (k BIGINT)",
+            "INSERT INTO l VALUES (0)",
+            "CREATE TABLE t (k BIGINT)",
+            "INSERT INTO t VALUES (1)",
+            "CREATE TABLE u (k BIGINT)",
+            "INSERT INTO u VALUES (0)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        let sql = "SELECT l.k, (SELECT COUNT(*) FROM t WHERE t.k=l.k AND \
+            (SELECT MAX(10/u.k) FROM u WHERE u.k=l.k)>0) AS n FROM l";
+        let plan = runner.parse_logical_plan(sql).await.unwrap();
+        let stacked = plan
+            .transform_up_with_subqueries(|plan| {
+                if let LogicalPlan::Filter(filter) = &plan
+                    && let [upper, lower] = split_conjunction(&filter.predicate).as_slice()
+                {
+                    let lower = LogicalPlan::Filter(Filter::try_new(
+                        (*lower).clone(),
+                        filter.input.clone(),
+                    )?);
+                    let upper =
+                        LogicalPlan::Filter(Filter::try_new((*upper).clone(), Arc::new(lower))?);
+                    return Ok(Transformed::yes(upper));
+                }
+                Ok(Transformed::no(plan))
+            })
+            .unwrap();
+        assert!(stacked.transformed);
+        let optimized = runner
+            .optimized_ir_from_logical_plan(&stacked.data)
+            .await
+            .unwrap();
+        let error = runner.execute_physical_ir(&optimized).await.unwrap_err();
+        assert!(error.to_string().contains("Divide by zero"), "{error}");
+    }
+
+    #[tokio::test]
     async fn correlated_aggregate_nested_ancestor_is_physical() {
         let runner = correlated_aggregate_runner().await;
         for sql in [
