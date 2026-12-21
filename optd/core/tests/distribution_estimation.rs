@@ -513,7 +513,7 @@ fn no_row_count_ignores_distribution() {
 
 #[test]
 fn empty_mcv_preserves_spacesaving_fallback() {
-    let eval = |distribution| {
+    let eval = |distribution, with_bounds| {
         let mut fixture = Fixture::new(Some(900), distribution);
         let mut sketches = optd_core::ColumnSketches::new(1000)
             .space_saving(11)
@@ -528,15 +528,110 @@ fn empty_mcv_preserves_spacesaving_fallback() {
             .set_column_sketches(TableRef::bare("t"), "x", sketches)
             .unwrap();
         let eq = fixture.compare(BinaryOp::Eq, 7);
-        fixture.estimate_filter(eq)
+        let predicate = if with_bounds {
+            let lower = fixture.compare(BinaryOp::GtEq, 0);
+            let upper = fixture.compare(BinaryOp::LtEq, 10);
+            fixture.and(vec![lower, upper, eq])
+        } else {
+            eq
+        };
+        fixture.estimate_filter(predicate)
     };
     let d = ColumnDistributionStatistics {
         most_common_values: Some(MostCommonValues::default()),
         ..Default::default()
     };
-    let baseline = eval(None);
-    let empty_mcv = eval(Some(d));
+    let baseline = eval(None, false);
+    let empty_mcv = eval(Some(d.clone()), false);
     println!("x = 7 with query-local SpaceSaving: absent MCV {baseline}; empty MCV {empty_mcv}");
     assert_rows(baseline, 500.0);
     assert_rows(empty_mcv, baseline);
+    assert_rows(eval(Some(d), true), baseline);
+}
+
+#[test]
+fn histogram_only_preserves_the_uniform_equality_fallback() {
+    let mut d = distribution(200);
+    d.most_common_values = None;
+    let mut f = Fixture::new(Some(900), Some(d));
+    let eq = f.compare(BinaryOp::Eq, 7);
+    let lower = f.compare(BinaryOp::GtEq, 0);
+    let upper = f.compare(BinaryOp::LtEq, 10);
+    let predicate = f.and(vec![lower, upper, eq]);
+    assert_rows(f.estimate_filter(eq), 900.0 / 11.0);
+    assert_rows(f.estimate_filter(predicate), 900.0 / 11.0);
+}
+
+#[test]
+fn mcv_equality_and_redundant_bounds_estimate_once_in_all_orders() {
+    let mut f = Fixture::new(Some(900), Some(distribution(200)));
+    for (literal, expected) in [(7, 500.0), (9, 1.0)] {
+        let eq = f.compare(BinaryOp::Eq, literal);
+        let lower = f.compare(BinaryOp::GtEq, 0);
+        let upper = f.compare(BinaryOp::LtEq, 10);
+        assert_rows(f.estimate_filter(eq), expected);
+        for (permutation, order) in [
+            [eq, lower, upper],
+            [eq, upper, lower],
+            [lower, eq, upper],
+            [lower, upper, eq],
+            [upper, eq, lower],
+            [upper, lower, eq],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let predicate = f.and(order.to_vec());
+            let observed = f.estimate_filter(predicate);
+            println!(
+                "x={literal} with bounds, permutation {permutation}: {observed} (equality alone: {expected})"
+            );
+            assert_rows(observed, expected);
+        }
+        let reversed_eq = f.binary(BinaryOp::Eq, ScalarValue::Int64(literal), true);
+        let weaker_lower = f.compare(BinaryOp::Gt, -1);
+        let repeated = f.and(vec![lower, reversed_eq, weaker_lower, upper, eq, upper]);
+        assert_rows(f.estimate_filter(repeated), expected);
+    }
+}
+
+#[test]
+fn incompatible_bounds_or_equalities_cannot_admit_an_mcv() {
+    let mut f = Fixture::new(Some(900), Some(distribution(200)));
+    let eq = f.compare(BinaryOp::Eq, 9);
+    let other = f.compare(BinaryOp::Eq, 7);
+    let strict = f.compare(BinaryOp::Lt, 9);
+    let inclusive = f.compare(BinaryOp::LtEq, 9);
+    let contradictory = f.compare(BinaryOp::Gt, 9);
+    let lower = f.compare(BinaryOp::GtEq, 0);
+    let null = f.binary(BinaryOp::Eq, ScalarValue::Null(DataType::Int64), false);
+    for predicates in [
+        vec![eq, strict],
+        vec![strict, eq],
+        vec![contradictory, eq, inclusive],
+        vec![eq, lower, other],
+        vec![lower, null, inclusive],
+    ] {
+        let predicate = f.and(predicates);
+        assert_rows(f.estimate_filter(predicate), 0.0);
+    }
+    for predicates in [vec![eq, inclusive], vec![inclusive, eq]] {
+        let predicate = f.and(predicates);
+        assert_rows(f.estimate_filter(predicate), 1.0);
+    }
+}
+
+#[test]
+fn partial_null_count_caps_frequency_without_claiming_a_lower_bound() {
+    let mut d = distribution(200);
+    d.null_count.as_mut().unwrap().completeness = StatisticsCompleteness::Partial;
+    let mut f = Fixture::new(None, Some(d));
+    let profile = f
+        .analyses
+        .get::<CardinalityEstimationV1>(&f.query, f.scan)
+        .unwrap();
+    let frequency = &profile.columns[&f.column].frequency;
+    assert_rows(frequency.value, 900.0);
+    assert_eq!(frequency.upper, Some(900.0));
+    assert_eq!(frequency.lower, Some(0.0));
 }

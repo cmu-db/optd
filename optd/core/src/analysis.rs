@@ -1791,7 +1791,7 @@ fn column_profile_from_stats(
     row_count: Option<usize>,
     sketches: Option<Arc<ColumnSketches>>,
 ) -> ColumnProfile {
-    let mut frequency = stats.frequency;
+    let mut frequency = stats.frequency.map(|value| Estimate::catalog(value as f64));
     let distribution = stats.distribution.as_ref().filter(|distribution| {
         let Some(row_count) = row_count else {
             return false;
@@ -1801,18 +1801,19 @@ fn column_profile_from_stats(
                 return false;
             };
             let complete = nulls.completeness == crate::StatisticsCompleteness::Complete;
-            if frequency.is_some_and(|frequency| {
+            if stats.frequency.is_some_and(|frequency| {
                 frequency > non_null || (complete && frequency != non_null)
             }) {
                 return false;
             }
-            frequency.get_or_insert(non_null);
+            frequency.get_or_insert_with(|| Estimate {
+                lower: Some(if complete { non_null as f64 } else { 0.0 }),
+                ..Estimate::catalog(non_null as f64)
+            });
         }
         true
     });
-    let frequency = frequency
-        .map(|value| Estimate::catalog(value as f64))
-        .unwrap_or_else(|| Estimate::default(rows.value));
+    let frequency = frequency.unwrap_or_else(|| Estimate::default(rows.value));
     let sketch_distinct = sketches
         .as_ref()
         .and_then(|sketches| sketches.distinct_values.as_ref())
@@ -2065,24 +2066,28 @@ fn apply_selection_profile(
     config: &CardinalityEstimationConfig,
 ) -> CardinalityProfile {
     let conjuncts = conjuncts(predicate, ctx);
-    let base_ranges = distribution::base_range_conjunctions(&profile, &conjuncts, ctx, config);
+    let base_groups = distribution::base_column_conjunctions(&profile, &conjuncts, ctx, config);
     let mut charged = HashSet::new();
-    for (column, selectivity, bounds) in base_ranges {
+    for group in base_groups {
         let before = facts.constraints.clone();
-        for &bound in &bounds {
-            facts.apply_predicate(bound, ctx);
+        for &predicate in &group.predicates {
+            facts.apply_predicate(predicate, ctx);
         }
         let selectivity = if facts.constraints == before {
             1.0
         } else if facts.constraints.contradictory {
             0.0
         } else {
-            selectivity
+            group.selectivity
         };
-        profile = scale_profile(profile, selectivity, Some((column, BinaryOp::LtEq)));
-        for bound in bounds {
-            tighten_filter_columns(&mut profile, bound, ctx);
-            charged.insert(bound);
+        profile = scale_profile(
+            profile,
+            selectivity,
+            Some((group.column, group.restriction)),
+        );
+        for predicate in group.predicates {
+            tighten_filter_columns(&mut profile, predicate, ctx);
+            charged.insert(predicate);
         }
     }
     // Charge only information newly introduced by each conjunct. This handles both predicates
@@ -3732,9 +3737,8 @@ fn binary_selectivity(
         };
         return match normalized_op {
             BinaryOp::Eq | BinaryOp::NotEq => {
-                let equality = distribution::equality(profile, literal, population_rows)
-                    .or_else(|| frequent_value_selectivity(profile, literal))
-                    .unwrap_or_else(|| non_null_fraction / profile.distinct.value.max(1.0));
+                let equality = literal_equality_from_stats(profile, literal, population_rows)
+                    .unwrap_or_else(|| uniform_literal_equality(profile, population_rows));
                 let selectivity = if normalized_op == BinaryOp::Eq {
                     equality
                 } else {
@@ -3812,6 +3816,23 @@ fn binary_selectivity(
         );
     }
     Estimate::derived(config.default_predicate_selectivity, Some(0.0), Some(1.0))
+}
+
+fn literal_equality_from_stats(
+    profile: &ColumnProfile,
+    literal: &ScalarValue,
+    population_rows: f64,
+) -> Option<f64> {
+    distribution::equality(profile, literal, population_rows)
+        .or_else(|| frequent_value_selectivity(profile, literal))
+}
+
+fn uniform_literal_equality(profile: &ColumnProfile, population_rows: f64) -> f64 {
+    if population_rows <= 0.0 {
+        return 0.0;
+    }
+    let non_null_fraction = (profile.frequency.value / population_rows).clamp(0.0, 1.0);
+    non_null_fraction / profile.distinct.value.max(1.0)
 }
 
 fn frequent_value_selectivity(profile: &ColumnProfile, literal: &ScalarValue) -> Option<f64> {

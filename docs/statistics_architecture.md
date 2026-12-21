@@ -89,8 +89,10 @@ than being assigned to a bucket. If non-null frequency is missing, the table row
 catalog null count is the non-null estimate. With a partial null count, this is an upper bound on
 the estimated non-null population, not an assertion that there are no other nulls.
 
-The estimator intersects ranges on each column against the base population before estimating the
-remaining conjuncts. Int32 and Int64 compare without rounding. Other scalar types must
+The estimator intersects compatible bounds on each column against the base population before
+estimating the remaining conjuncts. An equality inside the intersection uses the base equality
+estimate once, not the estimate for the equality and the range separately. An equality outside
+that intersection contributes no rows. Int32 and Int64 compare without rounding. Other scalar types must
 match the catalog's comparison rules. Unusable distributions fall back to the existing estimator.
 Histogram endpoints never become logical bounds, and distribution frequencies are estimates in
 full-table row units, not measured query results. The DataFusion runtime collector does not acquire

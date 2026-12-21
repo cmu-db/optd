@@ -39,15 +39,22 @@ pub(super) fn range(
 ) -> Option<f64> {
     let mut bounds = Bounds::default();
     bounds.add(op, literal)?;
-    estimate_range(profile, bounds, rows, unknown_fraction)
+    estimate_range(profile, &bounds, rows, unknown_fraction)
 }
 
-pub(super) fn base_range_conjunctions(
+pub(super) struct BaseConjunction {
+    pub column: Column,
+    pub selectivity: f64,
+    pub restriction: BinaryOp,
+    pub predicates: Vec<Expr>,
+}
+
+pub(super) fn base_column_conjunctions(
     base: &CardinalityProfile,
     predicates: &[Expr],
     ctx: &QueryContext,
     config: &CardinalityEstimationConfig,
-) -> Vec<(Column, f64, Vec<Expr>)> {
+) -> Vec<BaseConjunction> {
     if predicates.len() < 2 {
         return Vec::new();
     }
@@ -59,8 +66,9 @@ pub(super) fn base_range_conjunctions(
         if let Some((column, literal, op)) = super::column_literal(*op, *left, *right, ctx)
             && matches!(
                 op,
-                BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
+                BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
             )
+            && !matches!(literal, ScalarValue::Null(_))
             && let Some(profile) = base.columns.get(&column)
             && profile.distribution.is_some()
         {
@@ -76,20 +84,49 @@ pub(super) fn base_range_conjunctions(
         .filter_map(|(column, group)| {
             let profile = &base.columns[&column];
             let mut bounds = Bounds::default();
+            let mut point = None;
+            let mut conflicting_points = false;
             for &(_, literal, op) in &group {
-                bounds.add(op, literal)?;
+                if op == BinaryOp::Eq {
+                    if let Some(current) = point {
+                        conflicting_points |= !compare(current, literal)?.is_eq();
+                    } else {
+                        point = Some(literal);
+                    }
+                } else {
+                    bounds.add(op, literal)?;
+                }
             }
-            let unknown_fraction = [bounds.lower, bounds.upper]
-                .into_iter()
-                .flatten()
-                .map(|(literal, op)| super::range_selectivity(profile, literal, op, config).value)
-                .product();
-            let selectivity = estimate_range(profile, bounds, base.rows.value, unknown_fraction)?;
-            Some((
+            if bounds.lower.is_none() && bounds.upper.is_none() {
+                return None;
+            }
+            let rows = base.rows.value;
+            let range_estimate = || {
+                let unknown_fraction = [bounds.lower, bounds.upper]
+                    .into_iter()
+                    .flatten()
+                    .map(|(literal, op)| {
+                        super::range_selectivity(profile, literal, op, config).value
+                    })
+                    .product();
+                estimate_range(profile, &bounds, rows, unknown_fraction)
+            };
+            let (restriction, selectivity) = if let Some(literal) = point {
+                let included = bounds.contains(literal)? && !conflicting_points;
+                let equality =
+                    super::literal_equality_from_stats(profile, literal, rows).or_else(|| {
+                        range_estimate().map(|_| super::uniform_literal_equality(profile, rows))
+                    })?;
+                (BinaryOp::Eq, if included { equality } else { 0.0 })
+            } else {
+                (BinaryOp::LtEq, range_estimate()?)
+            };
+            Some(BaseConjunction {
                 column,
                 selectivity,
-                group.into_iter().map(|(expr, _, _)| expr).collect(),
-            ))
+                restriction,
+                predicates: group.into_iter().map(|(expr, _, _)| expr).collect(),
+            })
         })
         .collect()
 }
@@ -172,7 +209,7 @@ fn coordinate(value: &ScalarValue) -> Option<i128> {
 
 fn estimate_range(
     profile: &ColumnProfile,
-    bounds: Bounds<'_>,
+    bounds: &Bounds<'_>,
     rows: f64,
     unknown_fraction: f64,
 ) -> Option<f64> {
@@ -203,7 +240,7 @@ fn estimate_range(
         {
             represented += bucket.frequency as f64;
             matching += bucket.frequency as f64
-                * bucket_fraction(&bucket.lower_bound, &bucket.upper_bound, &bounds, &excluded)?;
+                * bucket_fraction(&bucket.lower_bound, &bucket.upper_bound, bounds, &excluded)?;
         }
     }
     if represented == 0.0 {
