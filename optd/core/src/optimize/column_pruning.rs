@@ -4,8 +4,10 @@
 //! Reverse postorder gives each operator the union of its parents' demands
 //! before trimming it. Stage the payloads first, then rebuild in postorder so
 //! shared inputs stay shared. Demand is local to this root and pass invocation.
-//! Only repeatable scans can shrink. Retain every grouping key and every map
-//! or aggregate expression without an `Evaluation::Skip` proof, including SUM.
+//! Project above scans without changing their source ordinals. Keep filters
+//! adjacent to scans so physical planning can still push provider predicates.
+//! Retain every grouping key, and keep map and aggregate expressions without
+//! an `Evaluation::Skip` proof, including SUM.
 //! Skip expression subqueries, dependent inputs, special joins and expression
 //! group keys.
 
@@ -13,11 +15,11 @@ use std::collections::{HashMap, HashSet};
 
 use super::{
     OptimizeError, OptimizeResult, Pass, PassResult, QueryPass, collect_post_order,
-    operator_with_resolved_inputs, subquery_safety::Evaluation,
+    subquery_safety::Evaluation,
 };
 use crate::{
     AggregateExpr, AnalysisError, AnalysisResult, AvailableColumns, Column, FreeColumns, JoinType,
-    Operator, OperatorData, OptimizerContext, Relation, UsedColumns, expr_used_columns,
+    Operator, OperatorData, OptimizerContext, Projection, Relation, UsedColumns, expr_used_columns,
 };
 
 /// Removes unused logical columns without eliminating rows or joins.
@@ -47,14 +49,28 @@ impl QueryPass for ColumnPruning {
             }
         };
         let mut changed = ctx.rewrites.resolve(root) != root;
-        for (op, data) in plan.into_iter().rev() {
-            let (data, _) = operator_with_resolved_inputs(data, ctx);
+        // A projection consumes its scan. Recording scan -> projection in
+        // RewriteMap would make that input resolve back to the projection.
+        let mut projections = HashMap::new();
+        for (input, columns) in plan.scan_columns {
+            let projection = OperatorData::Projection(Projection {
+                execution: crate::Execution::Logical,
+                input,
+                columns,
+            })
+            .add(&mut ctx.query);
+            projections.insert(input, projection);
+        }
+        for (op, data) in plan.operators.into_iter().rev() {
+            let data = data.map_inputs(|input| {
+                let input = ctx.rewrites.resolve(input);
+                projections.get(&input).copied().unwrap_or(input)
+            });
             if &data == op.get(&ctx.query) {
                 continue;
             }
             let replacement = match data {
                 OperatorData::Map(map) if map.computations.is_empty() => map.input,
-                OperatorData::Scan(scan) => ctx.query.add_repeatable_scan(scan.table, scan.columns),
                 _ => data.add(&mut ctx.query),
             };
             ctx.rewrites.replace(op, replacement);
@@ -68,16 +84,24 @@ impl QueryPass for ColumnPruning {
     }
 }
 
-type Demand = HashSet<Column>;
+#[derive(Default)]
+struct Demand {
+    columns: HashSet<Column>,
+    keep_scan_edge: bool,
+}
 
-fn trim(
-    root: Operator,
-    ctx: &mut OptimizerContext,
-) -> AnalysisResult<Option<Vec<(Operator, OperatorData)>>> {
+#[derive(Default)]
+struct TrimPlan {
+    operators: Vec<(Operator, OperatorData)>,
+    scan_columns: Vec<(Operator, Vec<Column>)>,
+}
+
+fn trim(root: Operator, ctx: &mut OptimizerContext) -> AnalysisResult<Option<TrimPlan>> {
     let q = &ctx.query;
     let output = ctx.analyses.get::<AvailableColumns>(q, root)?;
-    let mut demands = HashMap::from([(root, Demand::from_iter(output))]);
-    let mut plan = Vec::new();
+    let mut demands = HashMap::<Operator, Demand>::new();
+    demands.entry(root).or_default().columns.extend(output);
+    let mut plan = TrimPlan::default();
     for op in collect_post_order(root, q, &ctx.rewrites).into_iter().rev() {
         let mut data = op.get(q).clone();
         if !data.is_logical()
@@ -86,12 +110,21 @@ fn trim(
         {
             return Ok(None);
         }
-        let mut needed = demands.remove(&op).expect("parents visited before inputs");
+        let Demand {
+            columns: mut needed,
+            keep_scan_edge,
+        } = demands.remove(&op).expect("parents visited before inputs");
         match &mut data {
             OperatorData::Scan(scan) => {
-                if q.is_repeatable_scan(op) {
+                if !keep_scan_edge
+                    && q.is_repeatable_scan(op)
+                    && scan.columns.iter().any(|c| !needed.contains(c))
+                {
                     scan.columns.retain(|c| needed.contains(c));
+                    plan.scan_columns
+                        .push((op, std::mem::take(&mut scan.columns)));
                 }
+                continue;
             }
             OperatorData::Projection(p) => p.columns.retain(|c| needed.contains(c)),
             OperatorData::Rename(r) => {
@@ -141,15 +174,24 @@ fn trim(
             | OperatorData::GatherMerge(_)
             | OperatorData::TableFunction(_) => return Ok(None),
         }
+        // Insert at most one projection for all users of a scan, or none if
+        // any user already projects or needs scan/filter fusion. An empty map
+        // disappears during rebuilding, so propagate its parent's constraint.
+        let preserve_edge = match &data {
+            OperatorData::Projection(_) | OperatorData::Selection(_) => true,
+            OperatorData::Map(map) if map.computations.is_empty() => keep_scan_edge,
+            _ => false,
+        };
         for input in data.inputs() {
             let input = ctx.rewrites.resolve(input);
             let columns = ctx.analyses.get::<AvailableColumns>(q, input)?;
-            demands
-                .entry(input)
-                .or_default()
+            let demand = demands.entry(input).or_default();
+            demand.keep_scan_edge |= preserve_edge;
+            demand
+                .columns
                 .extend(columns.into_iter().filter(|c| needed.contains(c)));
         }
-        plan.push((op, data));
+        plan.operators.push((op, data));
     }
     Ok(Some(plan))
 }

@@ -207,11 +207,19 @@ async fn projected_scan_exports_exact_fields_and_zero_width_row_count() {
     let session = session().await;
     for names in [vec!["payload", "v"], vec![]] {
         let mut q = QueryContext::new();
-        let columns = names
-            .iter()
-            .map(|name| ColumnData::new(*name, DataType::Int64).add(&mut q))
-            .collect();
-        let root = q.add_scan(TableRef::bare("r"), columns);
+        let [k, v, payload] =
+            ["k", "v", "payload"].map(|name| ColumnData::new(name, DataType::Int64).add(&mut q));
+        let input = q.add_scan(TableRef::bare("r"), vec![k, v, payload]);
+        let root = optd_core::OperatorData::Projection(optd_core::Projection {
+            execution: optd_core::Execution::Logical,
+            columns: if names.is_empty() {
+                vec![]
+            } else {
+                vec![payload, v]
+            },
+            input,
+        })
+        .add(&mut q);
         q.set_root(root);
         let planned = PlannedQuery::new(q, Arc::new(MemoryCatalog::new("memory", "public")));
         let logical = to_logical_plan(&planned, &session).await.unwrap();

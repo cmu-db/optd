@@ -48,10 +48,42 @@ fn shared_scan_unions_alias_demands_before_rebuilding() {
     assert_eq!(left.defs, [(x, c)]);
     assert_eq!(right.defs, [(y, a)]);
     assert_eq!(left.input, right.input);
-    let OperatorData::Scan(s) = left.input.get(&q) else {
+    let OperatorData::Projection(shared) = left.input.get(&q) else {
         panic!()
     };
-    assert_eq!(s.columns, [a, c]);
+    assert_eq!(shared.columns, [a, c]);
+    assert_eq!(shared.input, scan);
+}
+
+#[test]
+fn shared_scan_with_an_existing_projection_converges_in_one_rewrite() {
+    let mut q = QueryContext::new();
+    let [a, b, c, x] = ["a", "b", "c", "x"].map(|s| column(&mut q, s));
+    let input = q.add_repeatable_scan(TableRef::bare("t"), vec![a, b, c]);
+    let outer = project(&mut q, input, vec![a]);
+    let inner = OperatorData::Rename(Rename {
+        execution: Logical,
+        alias: "r".into(),
+        defs: vec![(x, c)],
+        input,
+    })
+    .add(&mut q);
+    let root = OperatorData::CrossProduct(CrossProduct {
+        execution: Logical,
+        outer,
+        inner,
+    })
+    .add(&mut q);
+    let q = prune(q, root);
+    let mut analyses = q.analyze(std::sync::Arc::new(crate::MemoryCatalog::new(
+        "memory", "public",
+    )));
+    assert_eq!(
+        analyses
+            .get::<crate::AvailableColumns>(&q, q.root().unwrap())
+            .unwrap(),
+        [a, x]
+    );
 }
 
 #[test]
@@ -176,11 +208,10 @@ fn drops_dead_map_and_scan_payload_without_mutating_old_scan() {
         panic!()
     };
     assert_eq!(p.columns, [c, a]);
-    let OperatorData::Scan(s) = p.input.get(&q) else {
-        panic!("dead map retained")
-    };
-    assert_eq!(s.columns, [a, c]);
-    assert!(q.is_repeatable_scan(p.input));
+    assert_eq!(
+        p.input, scan,
+        "the existing projection suffices after removing the dead map"
+    );
     let OperatorData::Scan(old) = scan.get(&q) else {
         panic!()
     };
@@ -189,6 +220,30 @@ fn drops_dead_map_and_scan_payload_without_mutating_old_scan() {
         panic!()
     };
     assert_eq!(gather.input, map);
+}
+
+#[test]
+fn count_star_projects_zero_columns_above_the_full_source() {
+    let mut q = QueryContext::new();
+    let k = column(&mut q, "k");
+    let n = column(&mut q, "n");
+    let input = q.add_repeatable_scan(TableRef::bare("t"), vec![k]);
+    let root = OperatorData::Aggregation(Aggregation {
+        execution: Logical,
+        input,
+        keys: vec![],
+        aggregates: vec![(n, AggregateExpr::CountStar)],
+    })
+    .add(&mut q);
+    let q = prune(q, root);
+    let OperatorData::Aggregation(agg) = q.root().unwrap().get(&q) else {
+        panic!()
+    };
+    let OperatorData::Projection(proj) = agg.input.get(&q) else {
+        panic!()
+    };
+    assert!(proj.columns.is_empty());
+    assert_eq!(proj.input, input);
 }
 
 #[test]
@@ -220,8 +275,9 @@ fn drops_dead_max_but_not_unselected_group_key() {
     };
     assert_eq!(a.aggregates, [(n, AggregateExpr::CountStar)]);
     assert_eq!(a.keys, [key]);
-    let OperatorData::Scan(s) = a.input.get(&q) else {
+    let OperatorData::Projection(p) = a.input.get(&q) else {
         panic!()
     };
-    assert_eq!(s.columns, [k]);
+    assert_eq!(p.columns, [k]);
+    assert_eq!(p.input, input);
 }

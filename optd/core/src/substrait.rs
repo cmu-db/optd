@@ -1385,8 +1385,11 @@ impl Converter {
             .enumerate()
             .map(|(index, expr)| {
                 let value = self.convert_expr(expr, &relation.columns)?;
-                let column =
-                    self.add_computed_column(format!("expr_{index}"), self.expr_output_type(expr)?);
+                let ty = match value.get(&self.ctx) {
+                    ExprData::ColumnRef(source) => Some(self.ctx.column(*source).ty.clone()),
+                    _ => self.expr_output_type(expr)?,
+                };
+                let column = self.add_computed_column(format!("expr_{index}"), ty);
                 Ok((column, value))
             })
             .collect::<Result<Vec<_>, SubstraitError>>()?;
@@ -2075,8 +2078,35 @@ impl Converter {
     }
 
     fn apply_root_names(&mut self, relation: &mut Relation, names: &[String]) {
-        for (column, name) in relation.columns.iter().zip(names) {
-            self.ctx.columns[column.0].name = name.clone();
+        let mut computations = Vec::new();
+        for (column, name) in relation.columns.iter_mut().zip(names) {
+            let source = self.ctx.column(*column);
+            if source.name == *name {
+                continue;
+            }
+            // A root alias must not change which provider field a scan reads.
+            if self.ctx.scans().any(|scan| scan.columns.contains(column)) {
+                let alias = ColumnData::new(name, source.ty.clone()).add(&mut self.ctx);
+                let value = ExprData::ColumnRef(*column).add(&mut self.ctx);
+                computations.push((alias, value));
+                *column = alias;
+            } else {
+                self.ctx.columns[column.0].name = name.clone();
+            }
+        }
+        if !computations.is_empty() {
+            let input = OperatorData::Map(Map {
+                execution: crate::Execution::Logical,
+                computations,
+                input: relation.operator,
+            })
+            .add(&mut self.ctx);
+            relation.operator = OperatorData::Projection(Projection {
+                execution: crate::Execution::Logical,
+                columns: relation.columns.clone(),
+                input,
+            })
+            .add(&mut self.ctx);
         }
     }
 
@@ -2875,6 +2905,16 @@ mod tests {
         );
         let scan = q.scans().next().unwrap();
         assert_eq!(q.column(scan.columns[1]).name, "b");
+        let q = from_plan_with_catalog(&to_plan(&q).unwrap(), two_column_catalog()).unwrap();
+        let mut analyses = q.analyze(two_column_catalog());
+        let root = q.root().unwrap();
+        let columns = analyses.get::<crate::AvailableColumns>(&q, root).unwrap();
+        assert_eq!(q.column(columns[0]).ty, DataType::Int64);
+        assert_eq!(q.column(columns[0]).name, "a");
+        assert_eq!(
+            analyses.get::<crate::ColumnNullability>(&q, root).unwrap(),
+            [(columns[0], true)]
+        );
     }
 
     #[test]
@@ -3729,13 +3769,14 @@ mod tests {
         let OperatorData::Output(output) = ctx.operator(root) else {
             panic!("root should be output")
         };
-        let OperatorData::Scan(scan) = ctx.operator(output.input) else {
-            panic!("output should read from scan")
+        let OperatorData::Projection(proj) = ctx.operator(output.input) else {
+            panic!("output should project the alias")
         };
-
+        let scan = ctx.scans().next().unwrap();
         assert_eq!(scan.table, TableRef::bare("users"));
-        assert_eq!(ctx.column(scan.columns[0]).name, "user_id");
-        assert_eq!(ctx.column(scan.columns[0]).ty, DataType::Int64);
+        assert_eq!(ctx.column(scan.columns[0]).name, "id");
+        assert_eq!(ctx.column(proj.columns[0]).name, "user_id");
+        assert_eq!(ctx.column(proj.columns[0]).ty, DataType::Int64);
     }
 
     #[test]
