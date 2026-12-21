@@ -144,6 +144,13 @@ impl BindingContext {
 pub fn from_logical_plan(plan: &LogicalPlan, ctx: &mut QueryContext) -> FromDFResult<Operator> {
     let mut bindings = BindingContext::new();
     let root = convert_plan(plan, ctx, &mut bindings)?;
+    ctx.set_output_nullability(
+        plan.schema()
+            .fields()
+            .iter()
+            .map(|f| f.is_nullable())
+            .collect(),
+    );
     Ok(OperatorData::Output(Output {
         execution: optd_core::Execution::Logical,
         input: root,

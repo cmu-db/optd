@@ -116,7 +116,34 @@ pub async fn to_logical_plan(
     // Collect all table sources referenced in the plan (async, done once).
     let tables = collect_tables(root, ctx, session).await?;
 
-    convert_operator(root, ctx, Arc::clone(&planned.catalog), &tables, session)
+    let plan = convert_operator(root, ctx, Arc::clone(&planned.catalog), &tables, session)?;
+    let nullable = ctx.output_nullability();
+    if !matches!(root.get(ctx), OperatorData::Output(_))
+        || nullable.len() != plan.schema().fields().len()
+        || !plan
+            .schema()
+            .fields()
+            .iter()
+            .zip(nullable)
+            .any(|(f, &n)| n && !f.is_nullable())
+    {
+        return Ok(plan);
+    }
+    let exprs = plan
+        .schema()
+        .iter()
+        .zip(nullable)
+        .map(|((qualifier, field), &nullable)| {
+            let column = DFExpr::Column(DFColumn::new(qualifier.cloned(), field.name()));
+            if nullable && !field.is_nullable() {
+                datafusion::logical_expr::expr_fn::try_cast(column, field.data_type().clone())
+                    .alias_qualified(qualifier.cloned(), field.name())
+            } else {
+                column
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(LogicalPlanBuilder::from(plan).project(exprs)?.build()?)
 }
 
 /// Walks the plan and collects a `TableSource` for every `Scan`.

@@ -1,0 +1,93 @@
+statement ok
+CREATE TABLE l (k BIGINT, x BIGINT);
+
+statement ok
+CREATE TABLE r (k BIGINT, v BIGINT);
+
+statement ok
+INSERT INTO l VALUES (1,10),(2,20),(3,30),(NULL,40);
+
+statement ok
+INSERT INTO r VALUES (1,10),(1,11),(2,NULL),(4,40),(NULL,50);
+
+query I
+SELECT l.k FROM l LEFT JOIN r ON l.k=r.k WHERE r.v=10;
+----
+1
+
+query I
+SELECT r.k FROM l RIGHT JOIN r ON l.k=r.k WHERE l.x=20;
+----
+2
+
+query II
+SELECT l.k,r.k FROM l FULL JOIN r ON l.k=r.k WHERE r.k>2;
+----
+NULL	4
+
+query II
+SELECT l.k,r.k FROM l FULL JOIN r ON l.k=r.k WHERE l.k>2;
+----
+3	NULL
+
+query II rowsort
+SELECT l.k,r.k FROM l FULL JOIN r ON l.k=r.k WHERE l.k>0 AND r.k>0;
+----
+1	1
+1	1
+2	2
+
+query II rowsort
+SELECT l.k,r.v FROM l LEFT JOIN r ON l.k=r.k AND r.v=10;
+----
+1	10
+2	NULL
+3	NULL
+NULL	NULL
+
+query II rowsort
+SELECT l.k,r.v FROM l LEFT JOIN r ON l.k=r.k AND l.k=1;
+----
+1	10
+1	11
+2	NULL
+3	NULL
+NULL	NULL
+
+statement ok
+CREATE TABLE s (k BIGINT);
+
+statement ok
+INSERT INTO s VALUES (1),(4);
+
+query I
+SELECT l.k FROM l LEFT JOIN r ON l.k=r.k
+LEFT JOIN s ON r.k=s.k AND r.v=10 WHERE s.k IS NOT NULL;
+----
+1
+
+query I rowsort
+SELECT l.k FROM l LEFT JOIN r ON l.k=r.k WHERE COALESCE(r.v,10)=10;
+----
+1
+2
+3
+NULL
+
+query I rowsort
+SELECT l.k FROM l LEFT JOIN r ON l.k=r.k WHERE r.v IS NULL;
+----
+2
+3
+NULL
+
+query I rowsort
+SELECT l.k FROM l LEFT JOIN r ON l.k=r.k WHERE r.v IS NOT DISTINCT FROM l.k AND l.k IS NULL;
+----
+NULL
+
+query I rowsort
+SELECT l.k FROM l LEFT JOIN r ON l.k=r.k WHERE r.v=10 OR l.k=3;
+----
+1
+3

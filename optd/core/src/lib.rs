@@ -806,6 +806,11 @@ pub struct QueryContext {
     operators: Vec<OperatorData>,
     exprs: Vec<ExprData>,
     columns: Vec<ColumnData>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    output_nullability: Vec<bool>,
     #[cfg_attr(feature = "serde", serde(skip))]
     repeatable_scans: std::collections::HashSet<Operator>,
 }
@@ -930,6 +935,7 @@ impl QueryContext {
             operators: Vec::new(),
             exprs: Vec::new(),
             columns: Vec::new(),
+            output_nullability: Vec::new(),
             repeatable_scans: Default::default(),
         }
     }
@@ -999,6 +1005,18 @@ impl QueryContext {
             .collect();
 
         Ok(self.add_scan(TableRef::from(metadata.table), columns))
+    }
+
+    /// Records the imported output fields' nullability in result order. Logical rewrites
+    /// can prove a field non-null without changing what the caller expects at export.
+    pub fn set_output_nullability(&mut self, nullable: Vec<bool>) {
+        self.output_nullability = nullable;
+    }
+
+    /// Returns the imported result contract, or an empty slice if none was supplied.
+    /// This is not a proof of nullability for intermediate operators.
+    pub fn output_nullability(&self) -> &[bool] {
+        &self.output_nullability
     }
 
     /// Updates the root operator of the query graph.

@@ -30,7 +30,7 @@ use datafusion_common::{DFSchema, DFSchemaRef, JoinSide, NullEquality, TableRefe
 use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_optimizer::simplify_expressions::ExprSimplifier;
 use datafusion_physical_expr::aggregate::LoweredAggregateBuilder;
-use datafusion_physical_expr::expressions::Column as PhysicalColumn;
+use datafusion_physical_expr::expressions::{Column as PhysicalColumn, TryCastExpr};
 use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use optd_core::{
     BinaryOp, Catalog, ExprData, JoinType, NaryOp, Operator, OperatorData, PlannedQuery,
@@ -98,7 +98,30 @@ pub async fn to_physical_plan(
         .ok_or_else(|| ToPhysicalError::Unsupported("query has no root".into()))?;
     let required = output_columns(root, ctx, &planned.catalog)?;
     let node = convert_operator(root, &required, &planned.query, &planned.catalog, session).await?;
-    Ok(node.exec)
+    let schema = node.exec.schema();
+    let nullable = ctx.output_nullability();
+    if !matches!(root.get(ctx), OperatorData::Output(_))
+        || nullable.len() != schema.fields().len()
+        || !schema
+            .fields()
+            .iter()
+            .zip(nullable)
+            .any(|(f, &n)| n && !f.is_nullable())
+    {
+        return Ok(node.exec);
+    }
+    // ProjectionExec infers nullability from expressions. A same-type TRY_CAST
+    // widens the field without changing the column's values or position.
+    let exprs = schema.fields().iter().enumerate().map(|(i, field)| {
+        let column: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new(field.name(), i));
+        let expr = if nullable[i] && !field.is_nullable() {
+            Arc::new(TryCastExpr::new(column, field.data_type().clone())) as Arc<dyn PhysicalExpr>
+        } else {
+            column
+        };
+        ProjectionExpr::new(expr, field.name().clone())
+    });
+    Ok(Arc::new(ProjectionExec::try_new(exprs, node.exec)?))
 }
 
 /// Builds a physical plan that preserves row counts without materializing output columns.

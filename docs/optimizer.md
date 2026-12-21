@@ -173,6 +173,10 @@ A two-input WHERE condition can join the ON conditions only for INNER. A preserv
 condition must not filter out preserved rows. The pass does not reduce semi, anti, single, or
 mark joins. It does not infer new predicates across equality keys.
 
+DataFusion import records the original output nullability in result order. If a rewrite proves
+an output field non-null, both bridges restore the promised nullable field with a same-type
+`TRY_CAST` at export. This output contract does not supply facts to the optimizer.
+
 ## Adding or Changing a Pass
 
 1. Implement the pass under `optd/core/src/optimize/` and add its module/re-export.
