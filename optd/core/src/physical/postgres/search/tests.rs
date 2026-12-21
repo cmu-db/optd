@@ -1,0 +1,656 @@
+use super::*;
+use crate::physical::IndexBound;
+use crate::physical::postgres::{PgRelationStats, PgUniqueBTree};
+use crate::{
+    AggregateExpr, AggregateFunction, Aggregation, BinaryOp, Catalog, Column, ColumnData, Expr,
+    Limit, Map, MemoryCatalog, NaryOp, OptimizerContext, Output, PassManager, PassResult,
+    Projection, Rename, ScalarValue, Selection, TableRef, TableStatistics,
+};
+use arrow_schema::{DataType, Field, Schema};
+use std::sync::Arc;
+
+fn items(rows: usize) -> (OptimizerContext, Operator, Column, PgPlanningMetadata) {
+    let table = TableRef::bare("items");
+    let catalog = Arc::new(MemoryCatalog::new("memory", "public"));
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::FixedSizeBinary(65536), false),
+    ]);
+    catalog
+        .create_table(table.clone(), Arc::new(schema), None)
+        .unwrap();
+    catalog
+        .set_table_statistics(
+            table.clone(),
+            TableStatistics {
+                row_count: Some(rows),
+                size_bytes: None,
+                column_statistics: Default::default(),
+                constraints: Default::default(),
+            },
+        )
+        .unwrap();
+    let mut query = QueryContext::new();
+    let id = ColumnData::new("id", DataType::Int32).add(&mut query);
+    let scan = query.add_scan(table.clone(), vec![id]);
+    query.set_root(scan);
+    let mut metadata = PgPlanningMetadata::default();
+    metadata.relations.insert(
+        table,
+        PgRelationStats {
+            rows: rows as f64,
+            pages: 1_298.0,
+        },
+    );
+    (OptimizerContext::new(query, catalog), scan, id, metadata)
+}
+
+fn run(
+    ctx: &mut OptimizerContext,
+    pg: &PgPlanningMetadata,
+    required: RequiredProperties,
+) -> OptimizeResult<PhysicalDecision> {
+    let logical = ctx.query.root().unwrap();
+    let mut manager = PassManager::new();
+    manager.add_physical_planner(PostgresPhysicalPlanning {
+        metadata: pg.clone(),
+        required,
+    });
+    let trace = manager.run_with_trace(ctx)?;
+    let result = ctx.take_physical_planning().unwrap();
+    assert_eq!(result.logical_root, logical);
+    assert!(logical.get(&ctx.query).is_logical());
+    assert_eq!(ctx.rewrites.resolve(logical), logical);
+    match &result.decision {
+        PhysicalDecision::Selected { cost, .. } => {
+            assert_eq!(trace.len(), 2);
+            assert_eq!(trace[0].profile.result, Some(PassResult::Changed));
+            assert_eq!(trace[1].profile.result, Some(PassResult::Unchanged));
+            assert_eq!(ctx.query.root(), Some(cost.root()));
+            assert!(trace.iter().all(|t| t.query.root() == Some(cost.root())));
+            let plan =
+                crate::PlannedQuery::new(ctx.query.clone(), Arc::clone(ctx.analyses.catalog()));
+            let recost = PostgresCostModel::new(pg)
+                .unwrap()
+                .cost_plan(&plan, cost.root())
+                .unwrap();
+            assert_eq!(cost, &recost);
+        }
+        PhysicalDecision::Skipped(_) => {
+            assert_eq!(trace.len(), 1);
+            assert_eq!(ctx.query.root(), Some(logical));
+        }
+    }
+    Ok(result.decision)
+}
+
+fn select(
+    ctx: &mut OptimizerContext,
+    pg: &PgPlanningMetadata,
+    required: RequiredProperties,
+) -> (PlanCost, usize) {
+    let decision = run(ctx, pg, required).unwrap();
+    let PhysicalDecision::Selected { cost, comparisons } = decision else {
+        panic!("expected a winner, got {decision:?}")
+    };
+    (cost, comparisons)
+}
+
+#[test]
+fn serial_scan_prices_one_node() {
+    let (mut ctx, _, _, pg) = items(100);
+    let (cost, comparisons) = select(&mut ctx, &pg, RequiredProperties::default());
+    assert_eq!(comparisons, 1);
+    assert_eq!(cost.nodes().len(), 1);
+    assert_eq!(cost.get(cost.root()).unwrap().cost.first.total, 1299.0);
+    assert_eq!(RequiredProperties::default().comparison_budget, 2_000_000);
+}
+
+fn filter(query: &mut QueryContext, input: Operator, predicate: Expr) -> Operator {
+    OperatorData::Selection(Selection {
+        execution: Execution::Logical,
+        input,
+        predicate,
+    })
+    .add(query)
+}
+
+fn equality(query: &mut QueryContext, id: Column, literal: ScalarValue) -> Expr {
+    ExprData::Binary {
+        op: BinaryOp::Eq,
+        left: ExprData::Literal(literal).add(query),
+        right: ExprData::ColumnRef(id).add(query),
+    }
+    .add(query)
+}
+
+fn alias(query: &mut QueryContext, input: Operator, id: Column, name: &str) -> (Operator, Column) {
+    let renamed = ColumnData::new("id", DataType::Int32).add(query);
+    let op = OperatorData::Rename(Rename {
+        execution: Execution::Logical,
+        alias: name.into(),
+        defs: vec![(renamed, id)],
+        input,
+    })
+    .add(query);
+    (op, renamed)
+}
+
+fn workers(count: usize) -> RequiredProperties {
+    RequiredProperties {
+        workers_planned: NonZeroUsize::new(count),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn worker_request_competes_with_serial_and_obeys_settings() {
+    let (mut ctx, scan, _, mut pg) = items(240_000);
+    let (serial, comparisons) = select(&mut ctx, &pg, workers(2));
+    assert_eq!(comparisons, 3);
+    assert!(matches!(
+        serial.root().get(&ctx.query),
+        OperatorData::Scan(_)
+    ));
+    pg.parallel_tuple_cost = 0.0;
+    pg.parallel_setup_cost = 0.0;
+    for (limit, leader, comparisons, degree) in [
+        (2, true, 3, Some(3)),
+        (2, false, 3, Some(2)),
+        (1, false, 3, None),
+        (0, true, 1, None),
+    ] {
+        ctx.query.set_root(scan);
+        pg.max_parallel_workers_per_gather = limit;
+        pg.parallel_leader_participation = leader;
+        let (cost, priced) = select(&mut ctx, &pg, workers(usize::MAX));
+        assert_eq!(priced, comparisons);
+        match cost.root().get(&ctx.query) {
+            OperatorData::Gather(gather) => {
+                assert_eq!(gather.workers_planned.get(), limit);
+                assert_eq!(
+                    gather
+                        .input
+                        .get(&ctx.query)
+                        .parallelism()
+                        .map(NonZeroUsize::get),
+                    degree
+                );
+            }
+            OperatorData::Scan(_) => assert_eq!(degree, None),
+            _ => panic!("unexpected scan winner"),
+        }
+    }
+}
+
+#[test]
+fn aliased_filter_and_column_map_run_below_gather() {
+    let (mut ctx, scan, id, pg) = items(240_000);
+    let q = &mut ctx.query;
+    let (input, renamed) = alias(q, scan, id, "a");
+    let predicate = equality(q, renamed, ScalarValue::Int32(42));
+    let input = filter(q, input, predicate);
+    let mapped = ColumnData::new("key", DataType::Int32).add(q);
+    let reference = ExprData::ColumnRef(renamed).add(q);
+    let input = OperatorData::Map(Map {
+        execution: Execution::Logical,
+        input,
+        computations: vec![(mapped, reference)],
+    })
+    .add(q);
+    let input = OperatorData::Projection(Projection {
+        execution: Execution::Logical,
+        input,
+        columns: vec![mapped],
+    })
+    .add(q);
+    let logical = OperatorData::Output(Output {
+        execution: Execution::Logical,
+        input,
+    })
+    .add(q);
+    q.set_root(logical);
+    let (cost, comparisons) = select(&mut ctx, &pg, workers(2));
+    assert_eq!(comparisons, 13);
+    let q = &ctx.query;
+    let OperatorData::Output(output) = cost.root().get(q) else {
+        panic!()
+    };
+    let OperatorData::Gather(gather) = output.input.get(q) else {
+        panic!()
+    };
+    let OperatorData::Projection(project) = gather.input.get(q) else {
+        panic!()
+    };
+    assert_eq!(project.columns, [mapped]);
+    let OperatorData::Map(map) = project.input.get(q) else {
+        panic!()
+    };
+    assert_eq!(map.computations, [(mapped, reference)]);
+    let OperatorData::Selection(selection) = map.input.get(q) else {
+        panic!()
+    };
+    assert_eq!(selection.predicate, predicate);
+    let OperatorData::Rename(rename) = selection.input.get(q) else {
+        panic!()
+    };
+    assert_eq!(rename.defs, [(renamed, id)]);
+    assert_eq!(rename.alias, "a");
+}
+
+#[test]
+fn plain_aggregate_consumes_complete_input() {
+    let (mut ctx, input, id, mut pg) = items(240_000);
+    pg.parallel_tuple_cost = 0.0;
+    let q = &mut ctx.query;
+    let arg = ExprData::ColumnRef(id).add(q);
+    let call = |func| AggregateExpr::Func {
+        func,
+        arg,
+        distinct: false,
+    };
+    let aggregates = vec![
+        (
+            ColumnData::new("min", DataType::Int32).add(q),
+            call(AggregateFunction::Min),
+        ),
+        (
+            ColumnData::new("count", DataType::Int64).add(q),
+            AggregateExpr::CountStar,
+        ),
+        (
+            ColumnData::new("sum", DataType::Int64).add(q),
+            call(AggregateFunction::Sum),
+        ),
+    ];
+    let root = OperatorData::Aggregation(Aggregation {
+        execution: Execution::Logical,
+        input,
+        keys: vec![],
+        aggregates: aggregates.clone(),
+    })
+    .add(q);
+    q.set_root(root);
+    let (cost, _) = select(&mut ctx, &pg, workers(2));
+    let OperatorData::Aggregation(agg) = cost.root().get(&ctx.query) else {
+        panic!()
+    };
+    assert_eq!(agg.aggregates, aggregates);
+    assert!(matches!(agg.input.get(&ctx.query), OperatorData::Gather(_)));
+    assert_eq!(
+        agg.execution,
+        Execution::Physical {
+            method: AggregateMethod {
+                strategy: AggregateStrategy::Plain,
+                stage: AggregateStage::Single
+            },
+            parallelism: NonZeroUsize::MIN,
+        }
+    );
+    assert_eq!(cost.get(cost.root()).unwrap().rows, 1.0);
+}
+
+fn joined(query: &mut QueryContext, outer: Operator, inner: Operator, on: Expr) -> Operator {
+    OperatorData::Join(Join {
+        execution: Execution::Logical,
+        join_type: JoinType::Inner,
+        outer,
+        inner,
+        on,
+    })
+    .add(query)
+}
+
+#[test]
+fn reversed_self_join_tracks_projected_occurrences_and_residuals() {
+    for rows in [1, 4096] {
+        let (mut ctx, scan, id, pg) = items(rows);
+        let q = &mut ctx.query;
+        let (outer, left) = alias(q, scan, id, "a");
+        let (inner, right) = alias(q, scan, id, "b");
+        let inner = OperatorData::Projection(Projection {
+            execution: Execution::Logical,
+            columns: vec![right],
+            input: inner,
+        })
+        .add(q);
+        let outer_key = ExprData::ColumnRef(left).add(q);
+        let inner_key = ExprData::ColumnRef(right).add(q);
+        let key = ExprData::Binary {
+            op: BinaryOp::Eq,
+            left: inner_key,
+            right: outer_key,
+        }
+        .add(q);
+        let residual = ExprData::Binary {
+            op: BinaryOp::GtEq,
+            left: outer_key,
+            right: inner_key,
+        }
+        .add(q);
+        let on = ExprData::Nary {
+            op: NaryOp::And,
+            exprs: vec![residual, key],
+        }
+        .add(q);
+        let root = joined(q, outer, inner, on);
+        q.set_root(root);
+        let (cost, comparisons) = select(&mut ctx, &pg, RequiredProperties::default());
+        assert_eq!(comparisons, 10);
+        let q = &ctx.query;
+        let OperatorData::Join(join) = cost.root().get(q) else {
+            panic!()
+        };
+        assert_eq!(join.on, on);
+        let OperatorData::Rename(a) = join.outer.get(q) else {
+            panic!()
+        };
+        let OperatorData::Projection(p) = join.inner.get(q) else {
+            panic!()
+        };
+        let OperatorData::Rename(b) = p.input.get(q) else {
+            panic!()
+        };
+        assert_eq!(a.defs, [(left, id)]);
+        assert_eq!(b.defs, [(right, id)]);
+        let method = if rows == 1 {
+            JoinMethod::NestedLoop
+        } else {
+            JoinMethod::Hash {
+                keys: vec![(outer_key, inner_key)],
+                build: HashBuild::Private,
+            }
+        };
+        assert_eq!(
+            join.execution,
+            Execution::Physical {
+                method,
+                parallelism: NonZeroUsize::MIN
+            }
+        );
+    }
+}
+
+fn add_index(pg: &mut PgPlanningMetadata, height: Option<u32>) {
+    let index = PgUniqueBTree {
+        column: "id".into(),
+        pages: 16.0,
+        rows: 1024.0,
+        tree_height: height,
+    };
+    pg.unique_btrees.insert(
+        TableRef::bare("items"),
+        [("items_pkey".into(), index)].into(),
+    );
+}
+
+#[test]
+fn literal_probe_retains_residual_and_competes_on_cost() {
+    let (mut ctx, scan, id, mut pg) = items(1024);
+    add_index(&mut pg, Some(1));
+    let q = &mut ctx.query;
+    let bound = equality(q, id, ScalarValue::Int32(42));
+    let residual = ExprData::Binary {
+        op: BinaryOp::Gt,
+        left: ExprData::ColumnRef(id).add(q),
+        right: ExprData::Literal(ScalarValue::Int32(0)).add(q),
+    }
+    .add(q);
+    let predicate = ExprData::Nary {
+        op: NaryOp::And,
+        exprs: vec![residual, bound],
+    }
+    .add(q);
+    let root = filter(q, scan, predicate);
+    q.set_root(root);
+    let (cost, count) = select(&mut ctx, &pg, RequiredProperties::default());
+    assert_eq!(count, 4);
+    let OperatorData::Selection(s) = cost.root().get(&ctx.query) else {
+        panic!()
+    };
+    assert_eq!(s.predicate, predicate);
+    let OperatorData::Scan(Scan {
+        execution:
+            Execution::Physical {
+                method: ScanMethod::BTree(path),
+                ..
+            },
+        ..
+    }) = s.input.get(&ctx.query)
+    else {
+        panic!()
+    };
+    assert_eq!(path.index.name, "items_pkey");
+    assert_eq!(
+        path.bounds,
+        [IndexBound {
+            key: 0,
+            predicate: bound,
+            recheck: false
+        }]
+    );
+    assert!(!path.index_only);
+    let estimate = cost.get(cost.root()).unwrap();
+    assert_eq!(estimate.rows, 1.0);
+    assert_eq!(
+        estimate.cost.first.total,
+        cost.get(s.input).unwrap().cost.first.total + pg.cpu_operator_cost
+    );
+    ctx.query.set_root(root);
+    pg.random_page_cost = 1000.0;
+    let (cost, count) = select(&mut ctx, &pg, RequiredProperties::default());
+    assert_eq!(count, 4);
+    assert_sequential(&ctx.query, cost.root());
+}
+
+fn assert_sequential(query: &QueryContext, root: Operator) {
+    let OperatorData::Selection(s) = root.get(query) else {
+        panic!()
+    };
+    assert!(matches!(
+        s.input.get(query),
+        OperatorData::Scan(Scan {
+            execution: Execution::Physical {
+                method: ScanMethod::Sequential {
+                    parallel_aware: false
+                },
+                ..
+            },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn unknown_height_null_type_mismatch_and_disjunction_cannot_bound_a_scan() {
+    for (value, height, or) in [
+        (ScalarValue::Int32(42), None, false),
+        (ScalarValue::Null(DataType::Int32), Some(1), false),
+        (ScalarValue::Int64(42), Some(1), false),
+        (ScalarValue::Int32(42), Some(1), true),
+    ] {
+        let (mut ctx, scan, id, mut pg) = items(1024);
+        add_index(&mut pg, height);
+        let q = &mut ctx.query;
+        let mut predicate = equality(q, id, value);
+        if or {
+            let other = equality(q, id, ScalarValue::Int32(43));
+            predicate = ExprData::Nary {
+                op: NaryOp::Or,
+                exprs: vec![predicate, other],
+            }
+            .add(q);
+        }
+        let root = filter(q, scan, predicate);
+        q.set_root(root);
+        let (cost, count) = select(&mut ctx, &pg, RequiredProperties::default());
+        assert_eq!(count, 2);
+        assert_sequential(&ctx.query, cost.root());
+    }
+}
+
+#[test]
+fn repeated_literal_probes_require_sufficient_heap_pages() {
+    let (mut ctx, outer, left, mut pg) = items(1024);
+    add_index(&mut pg, Some(1));
+    // A wide build exceeds the hash memory budget, so replay cost decides the loop's inner.
+    pg.work_mem_bytes = 65536;
+    pg.hash_mem_multiplier = 1.0;
+    let q = &mut ctx.query;
+    let right = ColumnData::new("id", DataType::Int32).add(q);
+    let payload = ColumnData::new("payload", DataType::FixedSizeBinary(65536)).add(q);
+    let scan = q.add_scan(TableRef::bare("items"), vec![right, payload]);
+    let predicate = equality(q, right, ScalarValue::Int32(42));
+    let inner = filter(q, scan, predicate);
+    let on = ExprData::Binary {
+        op: BinaryOp::Eq,
+        left: ExprData::ColumnRef(left).add(q),
+        right: ExprData::ColumnRef(right).add(q),
+    }
+    .add(q);
+    let root = joined(q, outer, inner, on);
+    for (pages, comparisons) in [(None, 10), (Some(1.0), 10), (Some(2596.0), 13)] {
+        ctx.query.set_root(root);
+        pg.total_table_pages = pages;
+        let (cost, count) = select(&mut ctx, &pg, RequiredProperties::default());
+        assert_eq!(count, comparisons);
+        let OperatorData::Join(join) = cost.root().get(&ctx.query) else {
+            panic!()
+        };
+        assert!(matches!(
+            join.execution,
+            Execution::Physical {
+                method: JoinMethod::NestedLoop,
+                ..
+            }
+        ));
+        if pages == Some(2596.0) {
+            let OperatorData::Selection(s) = join.inner.get(&ctx.query) else {
+                panic!()
+            };
+            assert!(cost.get(s.input).unwrap().cost.first.total < 8.0);
+        } else {
+            assert_sequential(&ctx.query, join.inner);
+        }
+    }
+}
+
+#[test]
+fn exact_budget_succeeds_and_one_short_never_publishes_a_partial_winner() {
+    let (mut ctx, scan, id, mut pg) = items(1024);
+    add_index(&mut pg, Some(0));
+    let indexes = pg.unique_btrees.get_mut(&TableRef::bare("items")).unwrap();
+    indexes.insert("another_key".into(), indexes["items_pkey"].clone());
+    let predicate = equality(&mut ctx.query, id, ScalarValue::Int32(42));
+    let logical = filter(&mut ctx.query, scan, predicate);
+    let mut previous = None;
+    for limit in [0, 5, 6, usize::MAX] {
+        ctx.query.set_root(logical);
+        let required = RequiredProperties {
+            comparison_budget: limit,
+            ..Default::default()
+        };
+        if limit < 6 {
+            assert_eq!(
+                run(&mut ctx, &pg, required).unwrap(),
+                PhysicalDecision::Skipped(PhysicalSkip::BudgetExhausted { limit })
+            );
+        } else {
+            let (cost, count) = select(&mut ctx, &pg, required);
+            assert_eq!(count, 6);
+            let OperatorData::Selection(s) = cost.root().get(&ctx.query) else {
+                panic!()
+            };
+            let OperatorData::Scan(scan) = s.input.get(&ctx.query) else {
+                panic!()
+            };
+            let Execution::Physical {
+                method: ScanMethod::BTree(path),
+                ..
+            } = &scan.execution
+            else {
+                panic!()
+            };
+            assert_eq!(path.index.name, "another_key");
+            let estimates = (*cost.get(cost.root()).unwrap(), *cost.get(s.input).unwrap());
+            if let Some(previous) = previous.replace(estimates) {
+                assert_eq!(previous, estimates);
+            }
+        }
+    }
+}
+
+#[test]
+fn two_joins_fit_the_budget_after_pruning_a_dominated_prefix() {
+    let (mut ctx, scan, id, pg) = items(4096);
+    let q = &mut ctx.query;
+    let (mut outer, left) = alias(q, scan, id, "a");
+    let left = ExprData::ColumnRef(left).add(q);
+    for name in ["b", "c"] {
+        let (inner, right) = alias(q, scan, id, name);
+        let right = ExprData::ColumnRef(right).add(q);
+        let on = ExprData::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        }
+        .add(q);
+        outer = joined(q, outer, inner, on);
+    }
+    q.set_root(outer);
+    let required = RequiredProperties {
+        comparison_budget: 14,
+        ..Default::default()
+    };
+    let (cost, comparisons) = select(&mut ctx, &pg, required);
+    assert_eq!(comparisons, 14);
+    let joins = cost
+        .nodes()
+        .keys()
+        .filter(|op| matches!(op.get(&ctx.query), OperatorData::Join(_)));
+    assert_eq!(joins.count(), 2);
+}
+
+#[test]
+fn unsupported_plans_skip_but_invalid_metadata_and_bindings_fail() {
+    let (mut ctx, scan, _, pg) = items(100);
+    let limit = OperatorData::Limit(Limit {
+        execution: Execution::Logical,
+        input: scan,
+        fetch: Some(1),
+        offset: 0,
+    })
+    .add(&mut ctx.query);
+    ctx.query.set_root(limit);
+    assert!(matches!(
+        run(&mut ctx, &pg, RequiredProperties::default()).unwrap(),
+        PhysicalDecision::Skipped(PhysicalSkip::Unsupported(_))
+    ));
+    let other = ColumnData::new("id", DataType::Int32).add(&mut ctx.query);
+    let malformed = OperatorData::Projection(Projection {
+        execution: Execution::Logical,
+        input: scan,
+        columns: vec![other],
+    })
+    .add(&mut ctx.query);
+    let bad = PgPlanningMetadata {
+        cpu_tuple_cost: f64::NAN,
+        ..pg.clone()
+    };
+    for (root, metadata) in [
+        (scan, &PgPlanningMetadata::default()),
+        (scan, &bad),
+        (malformed, &pg),
+    ] {
+        ctx.query.set_root(root);
+        assert!(matches!(
+            run(&mut ctx, metadata, RequiredProperties::default()),
+            Err(OptimizeError::PassError {
+                pass: "PostgresPhysicalPlanning",
+                ..
+            })
+        ));
+        assert_eq!(ctx.query.root(), Some(root));
+        assert!(ctx.physical_planning().is_none());
+    }
+}
