@@ -17,7 +17,7 @@ use optd_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::runner::{default_pass_manager, optimizer_context_from_logical_plan};
+use crate::runner::{optimize, optimizer_context_from_logical_plan};
 use crate::runtime_statistics::RuntimeStatisticsCatalogBuilder;
 use crate::to_df_physical::to_physical_plan_for_row_count;
 
@@ -98,7 +98,7 @@ impl CardinalityRegressionHarness {
             optimizer_context_from_logical_plan(&self.session, &self.runtime_stats, &logical)
                 .await
                 .map_err(|error| CardinalityRegressionError::Planning(error.to_string()))?;
-        let planned = optimize_for_regression(optimizer)
+        let planned = optimize(optimizer)
             .map_err(|error| CardinalityRegressionError::Planning(error.to_string()))?;
         self.measure_planned_query(query_name, &planned).await
     }
@@ -229,18 +229,6 @@ impl CardinalityRegressionHarness {
         }
         Ok(rows)
     }
-}
-
-fn optimize_for_regression(
-    mut optimizer: optd_core::OptimizerContext,
-) -> Result<PlannedQuery, optd_core::OptimizeError> {
-    let mut pass_manager = default_pass_manager();
-    pass_manager.run(&mut optimizer)?;
-    if let Some(root) = optimizer.query.root() {
-        let resolved = optimizer.rewrites.resolve(root);
-        optimizer.query.set_root(resolved);
-    }
-    Ok(optimizer.into_planned_query())
 }
 
 /// Loads `.sql` files or the first `query` block from `.slt` files.
