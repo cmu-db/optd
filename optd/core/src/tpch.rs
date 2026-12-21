@@ -463,6 +463,7 @@ pub fn tpch_q6() -> QueryContext {
         ColumnData::new("revenue", arrow_schema::DataType::Decimal128(15, 2)).add(&mut ctx);
 
     let lineitem = OperatorData::Scan(Scan {
+        execution: crate::Execution::Logical,
         table: TableRef::bare("lineitem"),
         columns: vec![shipdate, discount, quantity, extendedprice],
     })
@@ -534,6 +535,7 @@ pub fn tpch_q6() -> QueryContext {
     }
     .add(&mut ctx);
     let selection = OperatorData::Selection(Selection {
+        execution: crate::Execution::Logical,
         predicate,
         input: lineitem,
     })
@@ -547,6 +549,7 @@ pub fn tpch_q6() -> QueryContext {
     }
     .add(&mut ctx);
     let aggregation = OperatorData::Aggregation(Aggregation {
+        execution: crate::Execution::Logical,
         keys: Vec::new(),
         aggregates: vec![(
             revenue,
@@ -559,7 +562,11 @@ pub fn tpch_q6() -> QueryContext {
         input: selection,
     })
     .add(&mut ctx);
-    let output = OperatorData::Output(Output { input: aggregation }).add(&mut ctx);
+    let output = OperatorData::Output(Output {
+        execution: crate::Execution::Logical,
+        input: aggregation,
+    })
+    .add(&mut ctx);
     ctx.set_root(output);
 
     ctx
@@ -1751,6 +1758,7 @@ pub fn scan_rel_as(
     }
 
     let input = OperatorData::Scan(Scan {
+        execution: crate::Execution::Logical,
         table: TableRef::bare(table),
         columns: scan_columns,
     })
@@ -1764,6 +1772,7 @@ pub fn scan_rel_as(
 
 pub fn cross_rel(ctx: &mut QueryContext, left: Rel, right: Rel) -> Rel {
     let input = OperatorData::CrossProduct(CrossProduct {
+        execution: crate::Execution::Logical,
         outer: left.input,
         inner: right.input,
     })
@@ -1782,6 +1791,7 @@ pub fn join_rel(
     let left = materialize_rel(ctx, left);
     let right = materialize_rel(ctx, right);
     let input = OperatorData::Join(Join {
+        execution: crate::Execution::Logical,
         join_type: join_type.clone(),
         on,
         outer: left.input,
@@ -1848,12 +1858,14 @@ pub fn select_rel(ctx: &mut QueryContext, rel: Rel, predicate: Expr) -> Rel {
             push_conjuncts(ctx, predicate, &mut predicates);
             let predicate = and(ctx, predicates);
             OperatorData::Selection(Selection {
+                execution: crate::Execution::Logical,
                 predicate,
                 input: existing.input,
             })
             .add(ctx)
         }
         _ => OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: rel.input,
         })
@@ -1918,6 +1930,7 @@ pub fn map_rel(
     }
 
     let input = OperatorData::Map(Map {
+        execution: crate::Execution::Logical,
         computations: map_computations,
         input: rel.input,
     })
@@ -1955,6 +1968,7 @@ pub fn aggregate_rel(
         .collect();
 
     let input = OperatorData::Aggregation(Aggregation {
+        execution: crate::Execution::Logical,
         keys,
         aggregates,
         input: rel.input,
@@ -1978,6 +1992,7 @@ pub fn sort_rel(ctx: &mut QueryContext, rel: Rel, keys: Vec<(&str, SortDirection
         })
         .collect();
     let input = OperatorData::Sort(Sort {
+        execution: crate::Execution::Logical,
         keys: sort_keys,
         input: rel.input,
     })
@@ -1992,6 +2007,7 @@ pub fn sort_rel(ctx: &mut QueryContext, rel: Rel, keys: Vec<(&str, SortDirection
 pub fn limit_rel(ctx: &mut QueryContext, rel: Rel, fetch: usize) -> Rel {
     let rel = materialize_rel(ctx, rel);
     let input = OperatorData::Limit(Limit {
+        execution: crate::Execution::Logical,
         fetch: Some(fetch),
         offset: 0,
         input: rel.input,
@@ -2011,6 +2027,7 @@ pub fn project_rel(ctx: &mut QueryContext, rel: Rel, output_columns: &[&str]) ->
         .map(|name| rel.col(name))
         .collect::<Vec<_>>();
     let input = OperatorData::Projection(Projection {
+        execution: crate::Execution::Logical,
         columns: columns.clone(),
         input: rel.input,
     })
@@ -2031,11 +2048,16 @@ pub fn finish(ctx: &mut QueryContext, rel: Rel, output_columns: &[&str]) {
     let rel = materialize_rel(ctx, rel);
     let columns = output_columns.iter().map(|name| rel.col(name)).collect();
     let projection = OperatorData::Projection(Projection {
+        execution: crate::Execution::Logical,
         columns,
         input: rel.input,
     })
     .add(ctx);
-    let output = OperatorData::Output(Output { input: projection }).add(ctx);
+    let output = OperatorData::Output(Output {
+        execution: crate::Execution::Logical,
+        input: projection,
+    })
+    .add(ctx);
     ctx.set_root(output);
 }
 

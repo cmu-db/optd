@@ -28,6 +28,7 @@ impl OperatorRewrite for ProjectionElimination {
         // Collapse consecutive projections.
         if let OperatorData::Projection(inner_proj) = ctx.query.operator(proj.input).clone() {
             let new_op = OperatorData::Projection(Projection {
+                execution: crate::Execution::Logical,
                 columns: proj.columns,
                 input: inner_proj.input,
             })

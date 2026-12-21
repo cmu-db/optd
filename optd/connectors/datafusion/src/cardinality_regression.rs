@@ -398,6 +398,8 @@ fn collect_subtrees(
 
 fn operator_name(operator: &OperatorData) -> &'static str {
     match operator {
+        OperatorData::Gather(_) => "gather",
+        OperatorData::GatherMerge(_) => "gather_merge",
         OperatorData::Scan(_) => "scan",
         OperatorData::ConstScan(_) => "const_scan",
         OperatorData::TableFunction(_) => "table_function",
@@ -481,26 +483,31 @@ mod tests {
     fn subtree_join_count_includes_cross_products_and_accumulates_recursively() {
         let mut ctx = QueryContext::new();
         let left = OperatorData::Scan(Scan {
+            execution: optd_core::Execution::Logical,
             table: TableRef::bare("left"),
             columns: Vec::new(),
         })
         .add(&mut ctx);
         let middle = OperatorData::Scan(Scan {
+            execution: optd_core::Execution::Logical,
             table: TableRef::bare("middle"),
             columns: Vec::new(),
         })
         .add(&mut ctx);
         let right = OperatorData::Scan(Scan {
+            execution: optd_core::Execution::Logical,
             table: TableRef::bare("right"),
             columns: Vec::new(),
         })
         .add(&mut ctx);
         let lower = OperatorData::CrossProduct(CrossProduct {
+            execution: optd_core::Execution::Logical,
             outer: left,
             inner: middle,
         })
         .add(&mut ctx);
         let root = OperatorData::CrossProduct(CrossProduct {
+            execution: optd_core::Execution::Logical,
             outer: lower,
             inner: right,
         })
