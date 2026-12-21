@@ -1326,16 +1326,18 @@ mod tests {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].column(0).as_ref(), &Int64Array::from(vec![1]));
         };
-        for (value, limit) in [
-            ("MAX(10/v)", " LIMIT 1"),
-            ("MAX(10/v)", ""),
-            ("10/MAX(v)", ""),
-            ("SUM(10/v)", ""),
-            ("AVG(v)", ""),
+        for (consumer, value, limit) in [
+            ("10/", "MAX(v)", " LIMIT 1"),
+            ("10/", "MAX(v)", ""),
+            ("", "MAX(10/v)", " LIMIT 1"),
+            ("", "MAX(10/v)", ""),
+            ("", "10/MAX(v)", ""),
+            ("", "SUM(10/v)", ""),
+            ("", "AVG(v)", ""),
         ] {
             let sql = format!(
                 "SELECT k FROM l WHERE k=1 AND k IN (SELECT id FROM p) \
-                 AND (SELECT {value} FROM r WHERE a=k)>0{limit}"
+                 AND {consumer}(SELECT {value} FROM r WHERE a=k)>0{limit}"
             );
             check(
                 &runner
