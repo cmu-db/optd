@@ -30,8 +30,8 @@ potentially failing expressions. It does not cross `HAVING`, `LIMIT`, or
 The aggregate rewrite admits a single aggregate with a repeatable, closed
 outer input and a repeatable, closed inner input beneath a chain of filters.
 It allows supported maps, projections, renames, sorts, and filters above the
-aggregate. It rejects unknown functions and table providers, nested correlated
-inputs, and row limits. The connector marks `MemTable` and `ListingTable` scans
+aggregate. It rejects unknown functions and table providers, mixed-scope
+nested inputs, and row limits. The connector marks `MemTable` and `ListingTable` scans
 as repeatable under the assumption that source data stays stable during a
 statement. Other providers are not marked by default.
 
@@ -72,8 +72,15 @@ inequalities. The rewrite targets correctness, not a guaranteed speedup.
 
 ## Limits and verification
 
-The pass does not push a correlation through another `Single`, through a
-null-supplying join, or across a row limit. General nested propagation, shared
+A scalar filter can read one nested scalar aggregate that depends only on the
+same ancestor binding. For example, an order filter may compare the order total
+to the average shipment total for the outer customer. The projected, ungrouped
+nested aggregate must have one result and no `HAVING`. Its seeded output has
+exactly one row per customer, so it can supply the domain for matching orders.
+This does not cover references to both the customer and the current order.
+
+The pass does not push a correlation through a null-supplying join or across a
+row limit. General nested propagation, shared
 subquery materialization, and checked per-binding scalar cardinality in the
 physical converter are separate work.
 

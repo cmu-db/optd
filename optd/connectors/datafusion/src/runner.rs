@@ -1231,6 +1231,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn correlated_aggregate_nested_ancestor_is_physical() {
+        let runner = correlated_aggregate_runner().await;
+        for sql in [
+            "CREATE TABLE shipments (customer BIGINT, amount BIGINT)",
+            "INSERT INTO shipments VALUES (3, 1), (3, 2)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        assert_physical_int_rows(
+            &runner,
+            "SELECT k, (SELECT MAX(v) FROM r WHERE v < k AND v > \
+             (SELECT AVG(amount) FROM shipments WHERE customer = k)) AS high_total \
+             FROM l ORDER BY k NULLS LAST",
+            &[
+                &[Some(1), None],
+                &[Some(3), Some(2)],
+                &[Some(3), Some(2)],
+                &[None, None],
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn correlated_aggregate_with_multiple_groups_rejects_direct_execution() {
         let runner = correlated_aggregate_runner().await;
         let sql = "SELECT (SELECT COUNT(*) FROM r WHERE v < k GROUP BY v) AS n FROM l";

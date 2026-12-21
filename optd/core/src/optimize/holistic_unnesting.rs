@@ -4,7 +4,7 @@
 //! described by Neumann, "Improving Unnesting of Complex Queries" (BTW 2025).
 //! The implemented subset is deliberately conservative: it decorrelates
 //! subquery-derived joins by lifting safe correlated predicates or introducing
-//! a binding domain for one aggregate. More general nested propagation and
+//! a binding domain for aggregates. General nested propagation and
 //! correlated limits are not supported.
 
 mod aggregate;

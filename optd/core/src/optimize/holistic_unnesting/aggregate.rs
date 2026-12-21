@@ -1,4 +1,4 @@
-//! Single-scope aggregate unnesting using distinct outer bindings.
+//! Aggregate unnesting over one distinct domain of outer bindings.
 
 use arrow_schema::DataType;
 
@@ -60,7 +60,7 @@ pub(super) fn rewrite(
     let safe = Evaluation::Repeat;
     let mut wrappers = Vec::new();
     let mut current = site.inner;
-    let mut aggregate = loop {
+    let aggregate = loop {
         match current.get(&ctx.query).clone() {
             OperatorData::Aggregation(aggregate) => break aggregate,
             OperatorData::Map(map)
@@ -111,6 +111,82 @@ pub(super) fn rewrite(
         .filter(|key| free.contains(key))
         .collect();
     super::dedup_columns(&mut outer_keys);
+    let domain = BindingDomain::new(site.outer, outer_keys, &mut ctx.query);
+    let mode = if site.join_type == JoinType::Single {
+        Partition::Scalar
+    } else {
+        Partition::Relation
+    };
+    let Some((repaired, keys)) = partition(aggregate, &domain, mode, ctx)? else {
+        return Ok(None);
+    };
+    let output = available_columns_for(ctx, site.join)?;
+    let query = &mut ctx.query;
+    let rebase = column_rewrite(&domain.keys, &keys);
+    let mut rhs = repaired;
+    for wrapper in wrappers.into_iter().rev() {
+        let mut data = wrapper.get(query).clone().map_inputs(|_| rhs);
+        match &mut data {
+            OperatorData::Projection(projection) => projection.columns.extend(keys.iter().copied()),
+            OperatorData::Rename(rename) => rename.defs.extend(keys.iter().map(|key| (*key, *key))),
+            OperatorData::Map(map) => {
+                for (_, expr) in &mut map.computations {
+                    *expr = rebase.rewrite_expr(*expr, query);
+                }
+            }
+            OperatorData::Selection(selection) => {
+                selection.predicate = rebase.rewrite_expr(selection.predicate, query)
+            }
+            OperatorData::Sort(sort) => {
+                for key in &mut sort.keys {
+                    key.expr = rebase.rewrite_expr(key.expr, query);
+                }
+            }
+            _ => unreachable!("supported aggregate wrapper"),
+        }
+        rhs = data.add(query);
+    }
+    let on = binding_identity(&domain.keys, &keys, query);
+    let join = OperatorData::Join(Join {
+        execution: crate::Execution::Logical,
+        join_type: if site.join_type == JoinType::Single {
+            JoinType::LeftOuter
+        } else {
+            site.join_type.clone()
+        },
+        on: make_and(vec![on, site.on], query),
+        outer: site.outer,
+        inner: rhs,
+    })
+    .add(query);
+    let available = available_columns_for(ctx, join)?;
+    if !closed_tree(join, ctx)? || !output.iter().all(|column| available.contains(column)) {
+        return Ok(None);
+    }
+    Ok(Some(
+        OperatorData::Projection(Projection {
+            execution: crate::Execution::Logical,
+            columns: output,
+            input: join,
+        })
+        .add(&mut ctx.query),
+    ))
+}
+
+enum Partition {
+    Relation,
+    Scalar,
+    AncestorOnly,
+}
+
+/// Return the aggregate and one representative per domain key, in domain order.
+fn partition(
+    mut aggregate: Aggregation,
+    domain: &BindingDomain,
+    mode: Partition,
+    ctx: &mut OptimizerContext,
+) -> OptimizeResult<Option<(Operator, Vec<Column>)>> {
+    let safe = Evaluation::Repeat;
     let mut predicates = Vec::new();
     let mut inner = aggregate.input;
     while let OperatorData::Selection(selection) = inner.get(&ctx.query) {
@@ -120,6 +196,33 @@ pub(super) fn rewrite(
         predicates.push(selection.predicate);
         inner = selection.input;
     }
+    // An ancestor-only scalar depends on the binding, not on the intermediate row.
+    // Its seeded result is itself a complete domain with one extra value per key.
+    let nested = if let OperatorData::Join(join) = inner.get(&ctx.query).clone()
+        && join.join_type == JoinType::Single
+        && matches!(mode, Partition::Scalar)
+        && super::is_true_literal(join.on, &ctx.query)
+    {
+        let refs = free_columns_for(ctx, join.inner)?;
+        if refs.is_empty() || !refs.iter().all(|key| domain.keys.contains(key)) {
+            return Ok(None);
+        }
+        let OperatorData::Projection(project) = join.inner.get(&ctx.query) else {
+            return Ok(None);
+        };
+        let OperatorData::Aggregation(nested) = project.input.get(&ctx.query) else {
+            return Ok(None);
+        };
+        if !nested.keys.is_empty()
+            || !matches!(nested.aggregates.as_slice(), [(value, _)] if project.columns == [*value])
+        {
+            return Ok(None);
+        }
+        inner = join.outer;
+        Some(nested.clone())
+    } else {
+        None
+    };
     if !safe.input(inner, &ctx.query) || !closed_tree(inner, ctx)? {
         return Ok(None);
     }
@@ -130,8 +233,8 @@ pub(super) fn rewrite(
             return false;
         };
         inner_columns.contains(column)
-            && (!matches!(site.join_type, JoinType::Single)
-                || fixed_by_binding(*column, &outer_keys, &predicates, &ctx.query))
+            && (matches!(mode, Partition::Relation)
+                || fixed_by_binding(*column, &domain.keys, &predicates, &ctx.query))
     }) || !aggregate.aggregates.iter().all(|(column, expr)| {
         safe.aggregate(expr, &ctx.query)
             && (!scalar || !is_count_aggregate(expr) || zero(*column, &ctx.query).is_some())
@@ -139,10 +242,15 @@ pub(super) fn rewrite(
         return Ok(None);
     }
 
-    let output = available_columns_for(ctx, site.join)?;
+    let (match_domain, match_keys) = if let Some(nested) = nested {
+        let Some(result) = partition(nested, domain, Partition::AncestorOnly, ctx)? else {
+            return Ok(None);
+        };
+        result
+    } else {
+        domain.representatives(&mut ctx.query)
+    };
     let query = &mut ctx.query;
-    let domain = BindingDomain::new(site.outer, outer_keys, query);
-    let (match_domain, match_keys) = domain.representatives(query);
     let rebase = column_rewrite(&domain.keys, &match_keys);
     let predicate = make_and(predicates, query);
     aggregate.input = OperatorData::Join(Join {
@@ -208,55 +316,7 @@ pub(super) fn rewrite(
         (grouped, match_keys)
     };
 
-    let rebase = column_rewrite(&domain.keys, &keys);
-    let mut rhs = repaired;
-    for wrapper in wrappers.into_iter().rev() {
-        let mut data = wrapper.get(query).clone().map_inputs(|_| rhs);
-        match &mut data {
-            OperatorData::Projection(projection) => projection.columns.extend(keys.iter().copied()),
-            OperatorData::Rename(rename) => rename.defs.extend(keys.iter().map(|key| (*key, *key))),
-            OperatorData::Map(map) => {
-                for (_, expr) in &mut map.computations {
-                    *expr = rebase.rewrite_expr(*expr, query);
-                }
-            }
-            OperatorData::Selection(selection) => {
-                selection.predicate = rebase.rewrite_expr(selection.predicate, query)
-            }
-            OperatorData::Sort(sort) => {
-                for key in &mut sort.keys {
-                    key.expr = rebase.rewrite_expr(key.expr, query);
-                }
-            }
-            _ => unreachable!("supported aggregate wrapper"),
-        }
-        rhs = data.add(query);
-    }
-    let on = binding_identity(&domain.keys, &keys, query);
-    let join = OperatorData::Join(Join {
-        execution: crate::Execution::Logical,
-        join_type: if site.join_type == JoinType::Single {
-            JoinType::LeftOuter
-        } else {
-            site.join_type.clone()
-        },
-        on: make_and(vec![on, site.on], query),
-        outer: site.outer,
-        inner: rhs,
-    })
-    .add(query);
-    let available = available_columns_for(ctx, join)?;
-    if !closed_tree(join, ctx)? || !output.iter().all(|column| available.contains(column)) {
-        return Ok(None);
-    }
-    Ok(Some(
-        OperatorData::Projection(Projection {
-            execution: crate::Execution::Logical,
-            columns: output,
-            input: join,
-        })
-        .add(&mut ctx.query),
-    ))
+    Ok(Some((repaired, keys)))
 }
 
 fn closed_tree(op: Operator, ctx: &mut OptimizerContext) -> OptimizeResult<bool> {
