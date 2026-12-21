@@ -6,6 +6,9 @@
 //!   column; that column is joined in and the expression is replaced with a
 //!   `ColumnRef` to it.
 //!
+//! - `EXISTS` over a proven one-row subquery folds to a boolean when evaluation
+//!   can be skipped safely. The join rules below apply to the remaining cases.
+//!
 //! - `Exists` and positive `InSubquery` as the **direct predicate** of a
 //!   `Selection` → `JoinType::LeftSemi`. `NOT EXISTS` → `JoinType::LeftAnti`.
 //!   `NOT IN` only becomes `LeftAnti` when both sides are proven non-null;
@@ -110,9 +113,8 @@ fn rewrite_operator(op: Operator, ctx: &mut OptimizerContext) -> Option<Operator
     }
 }
 
-/// Rewrites a `Selection`. If the predicate is a bare `Exists`/`InSubquery`
-/// (or its negation), we emit a semi/anti join directly. Otherwise we lift
-/// subqueries from the predicate expression into mark joins.
+/// Rewrites bare existence and membership predicates before lifting subqueries
+/// from larger expressions.
 fn rewrite_selection(
     _op: Operator,
     sel: crate::Selection,
@@ -174,9 +176,8 @@ fn is_nullable_direct_not_in(sel: &crate::Selection, ctx: &mut OptimizerContext)
     negated && !not_in_inputs_proven_non_null(sel.input, lhs_expr, subquery, ctx)
 }
 
-/// If `sel.predicate` is exactly `Exists(subquery)`, `NOT Exists(subquery)`,
-/// `InSubquery(expr, subquery)`, or `NOT InSubquery(expr, subquery)`, emit a
-/// `LeftSemi` or `LeftAnti` join and return it.
+/// Folds a proven one-row `EXISTS` or `NOT EXISTS`. Otherwise lowers eligible
+/// bare predicates to a semi or anti join.
 fn try_direct_semijoin(sel: &crate::Selection, ctx: &mut OptimizerContext) -> Option<Operator> {
     // Unwrap single-element And (produced by select_rel's and() helper).
     let predicate = match ctx.query.expr(sel.predicate) {
