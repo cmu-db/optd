@@ -164,6 +164,45 @@ async fn execute(planned: &PlannedQuery, session: &SessionContext) -> [Vec<Recor
 }
 
 #[tokio::test]
+async fn catalog_round_trip_reads_second_column_values_in_both_bridges() {
+    let session = SessionContext::new();
+    for sql in [
+        "CREATE TABLE t (a INT NOT NULL, b BIGINT)",
+        "INSERT INTO t VALUES (1,4294967296),(2,NULL)",
+    ] {
+        session.sql(sql).await.unwrap().collect().await.unwrap();
+    }
+    let catalog = Arc::new(MemoryCatalog::new("datafusion", "public"));
+    catalog
+        .create_table(
+            TableRef::bare("t"),
+            session.table_provider("t").await.unwrap().schema(),
+            None,
+        )
+        .unwrap();
+    let original = session
+        .sql("SELECT b FROM t")
+        .await
+        .unwrap()
+        .into_unoptimized_plan();
+    let mut q = QueryContext::new();
+    let root = from_logical_plan(&original, &mut q).unwrap();
+    q.set_root(root);
+    let mut ctx = OptimizerContext::new(q, catalog.clone());
+    default_pass_manager().run(&mut ctx).unwrap();
+    let plan = optd_core::substrait::to_plan(&ctx.query).unwrap();
+    let restored = optd_core::substrait::from_plan_with_catalog(&plan, catalog.clone()).unwrap();
+    let planned = PlannedQuery::new(restored, catalog);
+    for batches in execute(&planned, &session).await {
+        assert_eq!(batches[0].schema().fields(), original.schema().fields());
+        assert_eq!(
+            batches[0].column(0).as_ref(),
+            &Int64Array::from(vec![Some(4294967296), None])
+        );
+    }
+}
+
+#[tokio::test]
 async fn projected_scan_exports_exact_fields_and_zero_width_row_count() {
     let session = session().await;
     for names in [vec!["payload", "v"], vec![]] {

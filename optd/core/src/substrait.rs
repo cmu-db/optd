@@ -2795,6 +2795,88 @@ mod tests {
         }
     }
 
+    fn two_column_catalog() -> Arc<MemoryCatalog> {
+        let catalog = Arc::new(MemoryCatalog::new("memory", "public"));
+        catalog
+            .create_table(
+                TableRef::bare("t"),
+                Arc::new(Schema::new(vec![
+                    Field::new("a", DataType::Int32, false),
+                    Field::new("b", DataType::Int64, true),
+                ])),
+                None,
+            )
+            .unwrap();
+        catalog
+    }
+
+    #[test]
+    fn pruned_scan_round_trip_keeps_second_catalog_ordinal() {
+        let catalog = two_column_catalog();
+        let mut q = QueryContext::new();
+        let a = ColumnData::new("a", DataType::Int32).add(&mut q);
+        let b = ColumnData::new("b", DataType::Int64).add(&mut q);
+        let input = q.add_repeatable_scan(TableRef::bare("t"), vec![a, b]);
+        let root = OperatorData::Projection(Projection {
+            execution: crate::Execution::Logical,
+            input,
+            columns: vec![b],
+        })
+        .add(&mut q);
+        q.set_root(root);
+        let mut ctx = crate::OptimizerContext::new(q, catalog.clone());
+        let mut pm = crate::PassManager::with_max_iterations(2);
+        pm.add_pass(crate::ColumnPruning);
+        pm.run(&mut ctx).unwrap();
+        let plan = to_plan(&ctx.query).unwrap();
+        let q = from_plan_with_catalog(&plan, catalog.clone()).unwrap();
+        let mut analyses = crate::AnalysisContext::new(catalog);
+        let root = q.root().unwrap();
+        let columns = analyses.get::<crate::AvailableColumns>(&q, root).unwrap();
+        assert_eq!(columns.len(), 1);
+        assert_eq!(q.column(columns[0]).ty, DataType::Int64);
+        assert_eq!(q.column(columns[0]).name, "b");
+        assert_eq!(columns[0], q.scans().next().unwrap().columns[1]);
+        assert_eq!(
+            analyses.get::<crate::ColumnNullability>(&q, root).unwrap(),
+            [(columns[0], true)]
+        );
+    }
+
+    #[test]
+    fn root_alias_does_not_bind_nullable_b_to_nonnullable_sibling_a() {
+        let catalog = two_column_catalog();
+        let project = ProjectRel {
+            common: Some(emit_common(vec![1])),
+            input: Some(Box::new(named_read("t", &["a", "b"]))),
+            ..Default::default()
+        };
+        let plan = Plan {
+            relations: vec![PlanRel {
+                rel_type: Some(plan_rel::RelType::Root(proto::RelRoot {
+                    input: Some(Rel {
+                        rel_type: Some(rel::RelType::Project(Box::new(project))),
+                    }),
+                    names: vec!["a".into()],
+                })),
+            }],
+            ..Default::default()
+        };
+        let q = from_plan_with_catalog(&plan, catalog.clone()).unwrap();
+        let mut analyses = crate::AnalysisContext::new(catalog);
+        let root = q.root().unwrap();
+        let columns = analyses.get::<crate::AvailableColumns>(&q, root).unwrap();
+        assert_eq!(columns.len(), 1);
+        assert_eq!(q.column(columns[0]).name, "a");
+        assert_eq!(q.column(columns[0]).ty, DataType::Int64);
+        assert_eq!(
+            analyses.get::<crate::ColumnNullability>(&q, root).unwrap(),
+            [(columns[0], true)]
+        );
+        let scan = q.scans().next().unwrap();
+        assert_eq!(q.column(scan.columns[1]).name, "b");
+    }
+
     #[test]
     fn exports_projection_over_named_table_read() {
         let mut ctx = QueryContext::new();
