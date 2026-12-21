@@ -151,14 +151,13 @@ selections and moves filters through projections and renames by column handle. D
 binds aliases by projection position or qualified input field. Pushdown checks that each renamed
 reference maps to a column available below the rename. It stops at maps and aggregations.
 
-The pass uses `Evaluation::Skip` for filters and join conditions because changing where a
-predicate runs can change which rows evaluate it. Casts, arithmetic, subqueries, and unknown
-functions block these rewrites. Combining selections requires skippable inputs, including
-repeatable scans. Changing the join kind or the shape of ON requires both inputs to be skippable.
-Even removing a conjunct can expose a hash key and allow execution to skip a throwing probe.
-When only a WHERE filter moves to an input, the pass retains the original ON expression and
-checks that the opposite input can be skipped. These checks also apply after crossing projections
-and renames.
+Before any rewrite, `Evaluation::Skip` checks the entire candidate subtree, including both
+join inputs, the ON condition, and any filter. This also applies to adjacent selections,
+projections, and renames. The proof requires repeatable scans and excludes arithmetic, casts,
+unknown functions, aggregates, and limits. A filter can change which batches execution reads
+even when every row passes. For example, a filter below a join can request another batch from
+a throwing projection before `LIMIT 1` stops execution. Changing ON can also expose a hash key
+and skip a throwing input. When only WHERE moves, the pass retains the original ON expression.
 
 Only a post-join filter can remove unmatched rows. For each null-supplying side, the pass asks
 whether the filter can be true when every column on that side is NULL. Ordinary comparisons with

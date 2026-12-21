@@ -22,21 +22,20 @@ impl OperatorRewrite for PredicatePushdown {
 
     fn rewrite(&mut self, op: Operator, ctx: &mut OptimizerContext) -> OptimizeResult<Rewrite> {
         let (input, predicate) = match op.get(&ctx.query) {
-            OperatorData::Selection(sel) if Evaluation::Skip.expr(sel.predicate, &ctx.query) => {
-                (sel.input, Some(sel.predicate))
-            }
+            OperatorData::Selection(sel) => (sel.input, Some(sel.predicate)),
             OperatorData::Join(_) => (op, None),
             _ => return Ok(Rewrite::Keep),
         };
+        // Moving a filter can read more batches from its own input or skip the
+        // other input entirely. Check the whole subtree, not just the predicate.
+        if !Evaluation::Skip.input(op, &ctx.query) {
+            return Ok(Rewrite::Keep);
+        }
         let (original, existing_on, outer, inner) = match (input.get(&ctx.query).clone(), predicate)
         {
-            (OperatorData::Join(j), _) if Evaluation::Skip.expr(j.on, &ctx.query) => {
-                (j.join_type, Some(j.on), j.outer, j.inner)
-            }
+            (OperatorData::Join(j), _) => (j.join_type, Some(j.on), j.outer, j.inner),
             (OperatorData::CrossProduct(cp), _) => (JoinType::Inner, None, cp.outer, cp.inner),
-            (OperatorData::Selection(sel), Some(filter))
-                if Evaluation::Skip.input(input, &ctx.query) =>
-            {
+            (OperatorData::Selection(sel), Some(filter)) => {
                 return Ok(Rewrite::Replace(wrap_selection(
                     vec![sel.predicate, filter],
                     sel.input,
@@ -112,17 +111,7 @@ impl OperatorRewrite for PredicatePushdown {
             }
         }
 
-        // Even removing an ON conjunct can expose a hash key and change which
-        // input executes. Keep the original ON handle when only WHERE moves.
-        let join_changed = original != join_type || on_changed;
-        if !join_changed && push_outer.is_empty() && push_inner.is_empty() {
-            return Ok(Rewrite::Keep);
-        }
-        let may_skip_outer = join_changed || !push_inner.is_empty();
-        let may_skip_inner = join_changed || !push_outer.is_empty();
-        if (may_skip_outer && !Evaluation::Skip.input(outer, &ctx.query))
-            || (may_skip_inner && !Evaluation::Skip.input(inner, &ctx.query))
-        {
+        if original == join_type && !on_changed && push_outer.is_empty() && push_inner.is_empty() {
             return Ok(Rewrite::Keep);
         }
 
@@ -250,12 +239,7 @@ fn rejects_nulls(predicate: Expr, side: &[Column], q: &QueryContext) -> bool {
 fn can_push_outer(join_type: &JoinType) -> bool {
     matches!(
         join_type,
-        JoinType::Inner
-            | JoinType::LeftSemi
-            | JoinType::LeftAnti
-            | JoinType::LeftOuter
-            | JoinType::Single
-            | JoinType::LeftMark { .. }
+        JoinType::Inner | JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftOuter
     )
 }
 
@@ -313,7 +297,7 @@ mod tests {
     use super::*;
     use crate::{
         BinaryOp, ColumnData, CrossProduct, OperatorRewriteAdaptor, PassManager, QueryContext,
-        Scan, TableRef,
+        TableRef,
     };
     use arrow_schema::DataType;
 
@@ -322,12 +306,7 @@ mod tests {
         let mut query = QueryContext::new();
         let a = ColumnData::new("a", DataType::Int64).add(&mut query);
         let b = ColumnData::new("b", DataType::Int64).add(&mut query);
-        let scan_a = OperatorData::Scan(Scan {
-            execution: crate::Execution::Logical,
-            table: TableRef::bare("A"),
-            columns: vec![a],
-        })
-        .add(&mut query);
+        let scan_a = query.add_repeatable_scan(TableRef::bare("A"), vec![a]);
         let scan_b = query.add_repeatable_scan(TableRef::bare("B"), vec![b]);
         let cross = OperatorData::CrossProduct(CrossProduct {
             execution: crate::Execution::Logical,

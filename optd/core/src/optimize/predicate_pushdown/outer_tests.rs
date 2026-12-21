@@ -233,21 +233,74 @@ fn removing_on_conjunct_requires_the_filtered_input_to_be_skippable() {
 }
 
 #[test]
+fn where_placement_does_not_change_demand_on_a_fallible_input() {
+    use JoinType::*;
+    let mut q = QueryContext::new();
+    let (a, l) = scan(&mut q, "a");
+    let (map, r, _) = throwing_map(&mut q);
+    let key = binary(&mut q, BinaryOp::Eq, l, Some(r));
+    let filter = binary(&mut q, BinaryOp::Eq, r, None);
+    for (kind, left, right) in [
+        (Inner, a, map),
+        (Inner, map, a),
+        (LeftOuter, map, a),
+        (RightOuter, a, map),
+    ] {
+        let input = join(&mut q, kind, left, right, key);
+        let root = wrap_selection(vec![filter], input, &mut q);
+        assert_eq!(optimize(q.clone(), root).root(), Some(root));
+    }
+}
+
+#[test]
+fn wrappers_do_not_move_filters_over_a_fallible_input() {
+    let mut q = QueryContext::new();
+    let (map, r, value) = throwing_map(&mut q);
+    let filter = binary(&mut q, BinaryOp::Gt, r, None);
+    let alias = ColumnData::new("k", DataType::Int64).add(&mut q);
+    let alias_filter = binary(&mut q, BinaryOp::Gt, alias, None);
+    let projection = OperatorData::Projection(crate::Projection {
+        execution: Execution::Logical,
+        columns: vec![r, value],
+        input: map,
+    })
+    .add(&mut q);
+    let rename = OperatorData::Rename(crate::Rename {
+        execution: Execution::Logical,
+        alias: "x".into(),
+        defs: vec![(alias, r)],
+        input: map,
+    })
+    .add(&mut q);
+    let selection = wrap_selection(vec![filter], map, &mut q);
+    for (input, predicate) in [
+        (projection, filter),
+        (rename, alias_filter),
+        (selection, filter),
+    ] {
+        let root = wrap_selection(vec![predicate], input, &mut q);
+        assert_eq!(optimize(q.clone(), root).root(), Some(root));
+    }
+}
+
+#[test]
 fn where_only_pushdown_preserves_the_original_on_expression() {
     let mut q = QueryContext::new();
     let (a, l) = scan(&mut q, "a");
-    let (map, r, value) = throwing_map(&mut q);
+    let r = ColumnData::new("k", DataType::Int64).add(&mut q);
+    let value = ColumnData::new("v", DataType::Int64).add(&mut q);
+    let b = q.add_repeatable_scan(TableRef::bare("b"), vec![r, value]);
     let key = binary(&mut q, BinaryOp::Eq, l, Some(r));
     let other = binary(&mut q, BinaryOp::Gt, l, Some(value));
     let nested = make_and(vec![key, other], &mut q);
     let on = make_and(vec![key, nested], &mut q);
-    let input = join(&mut q, JoinType::Inner, a, map, on);
+    let input = join(&mut q, JoinType::Inner, a, b, on);
     let filter = binary(&mut q, BinaryOp::Gt, r, None);
     let root = wrap_selection(vec![filter], input, &mut q);
     let q = optimize(q, root);
     let j = expect_join(&q, q.root().unwrap());
     assert_eq!(j.on, on);
-    expect_filter(&q, j.inner, map, filter);
+    expect_filter(&q, j.inner, b, filter);
 }
 
 #[test]
