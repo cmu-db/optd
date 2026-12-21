@@ -75,9 +75,11 @@ inequalities. The rewrite targets correctness, not a guaranteed speedup.
 A scalar aggregate filter can read one projected, ungrouped scalar aggregate
 with one result and no `HAVING`. The nested domain comes from the filtered
 left input of `Single`, even if the aggregate reads only ancestor values.
-The pass moves safe conjuncts that do not read the scalar onto that input.
-For example, if `t.k = l.k` eliminates key zero, `MAX(10 / u.k)` with
-`u.k = l.k` must not evaluate the division for that key.
+Only the selection directly above `Single` can supply safe, independent
+conjuncts to that input. For example, if `t.k = l.k` in that selection
+eliminates key zero, `MAX(10 / u.k)` with `u.k = l.k` does not divide by zero.
+If the equality is in a separate selection above the scalar filter, the pass
+keeps it there. Moving it below the scalar filter could suppress the error.
 
 If the nested filter reads both `l.k` and `t.b`, the pass first joins the
 parent domain to `t`, rebasing any filters on that input. Each resulting row
