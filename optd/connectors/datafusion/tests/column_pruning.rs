@@ -148,8 +148,15 @@ async fn session() -> SessionContext {
 }
 
 async fn execute(planned: &PlannedQuery, session: &SessionContext) -> [Vec<RecordBatch>; 2] {
-    let logical = to_logical_plan(planned, session).await.unwrap();
-    let direct = to_physical_plan(planned, session).await.unwrap();
+    let logical = to_logical_plan(planned, session).await;
+    let direct = to_physical_plan(planned, session).await;
+    assert!(
+        logical.is_ok() && direct.is_ok(),
+        "logical: {:?}, direct: {:?}",
+        logical.as_ref().err(),
+        direct.as_ref().err()
+    );
+    let (logical, direct) = (logical.unwrap(), direct.unwrap());
     assert_eq!(logical.schema().fields(), direct.schema().fields());
     let logical = session
         .execute_logical_plan(logical)
@@ -395,6 +402,168 @@ async fn catalog_round_trip_reads_second_column_values_in_both_bridges() {
             &Int64Array::from(vec![Some(4294967296), None])
         );
     }
+}
+
+async fn check_substrait_sibling_names(source: &str, suffix_collision: bool) {
+    use substrait::proto::{
+        CrossRel, Expression, ProjectRel, ReadRel, Rel, RelCommon, expression, read_rel, rel,
+        rel_common,
+    };
+
+    let session = SessionContext::new();
+    let left_read = if suffix_collision {
+        [
+            "CREATE TABLE l (a BIGINT, expr_0 BIGINT)",
+            "INSERT INTO l VALUES (3,99)",
+        ]
+    } else {
+        ["CREATE TABLE l (a BIGINT)", "INSERT INTO l VALUES (3)"]
+    };
+    for sql in left_read.map(str::to_owned).into_iter().chain([
+        format!("CREATE TABLE r ({source} BIGINT)"),
+        "INSERT INTO r VALUES (7)".into(),
+    ]) {
+        session.sql(&sql).await.unwrap().collect().await.unwrap();
+    }
+    let catalog = Arc::new(MemoryCatalog::new("datafusion", "public"));
+    for table in ["l", "r"] {
+        catalog
+            .create_table(
+                TableRef::bare(table),
+                session.table_provider(table).await.unwrap().schema(),
+                None,
+            )
+            .unwrap();
+    }
+    let emit = |output_mapping| RelCommon {
+        emit_kind: Some(rel_common::EmitKind::Emit(rel_common::Emit {
+            output_mapping,
+        })),
+        ..Default::default()
+    };
+    let read = |name: &str, common| Rel {
+        rel_type: Some(rel::RelType::Read(Box::new(ReadRel {
+            common,
+            read_type: Some(read_rel::ReadType::NamedTable(read_rel::NamedTable {
+                names: vec![name.into()],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))),
+    };
+    let computed = Rel {
+        rel_type: Some(rel::RelType::Project(Box::new(ProjectRel {
+            input: Some(Box::new(read("l", suffix_collision.then(|| emit(vec![0]))))),
+            expressions: vec![Expression {
+                rex_type: Some(expression::RexType::Literal(expression::Literal {
+                    literal_type: Some(expression::literal::LiteralType::I64(12)),
+                    ..Default::default()
+                })),
+            }],
+            common: Some(emit(vec![1])),
+            ..Default::default()
+        }))),
+    };
+    let source_read = read("r", None);
+    for (left, right, values, source_index) in [
+        (source_read.clone(), computed.clone(), [7, 12], 0),
+        (computed, source_read, [12, 7], 1),
+    ] {
+        let rel = Rel {
+            rel_type: Some(rel::RelType::Cross(Box::new(CrossRel {
+                left: Some(Box::new(left)),
+                right: Some(Box::new(right)),
+                ..Default::default()
+            }))),
+        };
+        let q = optd_core::substrait::from_rel_with_catalog(&rel, catalog.clone()).unwrap();
+        for batches in execute(&PlannedQuery::new(q, catalog.clone()), &session).await {
+            assert_eq!(batches.len(), 1);
+            let batch = &batches[0];
+            assert_eq!(batch.schema().field(source_index).name(), source);
+            assert_ne!(
+                batch.schema().field(0).name(),
+                batch.schema().field(1).name()
+            );
+            assert_eq!(batch.num_columns(), 2);
+            for (column, value) in batch.columns().iter().zip(values) {
+                assert_eq!(column.as_ref(), &Int64Array::from(vec![value]));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn substrait_generated_name_avoids_later_sibling_source() {
+    check_substrait_sibling_names("expr_0", false).await;
+}
+
+#[tokio::test]
+async fn substrait_generated_suffix_avoids_later_sibling_source() {
+    check_substrait_sibling_names("expr_0_0", true).await;
+}
+
+#[tokio::test]
+async fn substrait_catalog_round_trip_preserves_projected_scan_ordinals() {
+    use optd_core::{Execution, OperatorData, Projection, Rename};
+
+    let session = SessionContext::new();
+    for sql in [
+        "CREATE TABLE t (a INT NOT NULL, b BIGINT)",
+        "INSERT INTO t VALUES (1,4294967296),(2,NULL)",
+    ] {
+        session.sql(sql).await.unwrap().collect().await.unwrap();
+    }
+    let catalog = Arc::new(MemoryCatalog::new("datafusion", "public"));
+    catalog
+        .create_table(
+            TableRef::bare("t"),
+            session.table_provider("t").await.unwrap().schema(),
+            None,
+        )
+        .unwrap();
+    let expected = session
+        .sql("SELECT b AS x FROM t ORDER BY a")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut actual = Vec::new();
+    for with_a in [false, true] {
+        let mut q = QueryContext::new();
+        let b = ColumnData::new("b", DataType::Int64).add(&mut q);
+        let mut columns = vec![b];
+        if with_a {
+            columns.push(ColumnData::new("a", DataType::Int32).add(&mut q));
+        }
+        let scan = q.add_scan(TableRef::bare("t"), columns);
+        let project = OperatorData::Projection(Projection {
+            execution: Execution::Logical,
+            columns: vec![b],
+            input: scan,
+        })
+        .add(&mut q);
+        let x = ColumnData::new("x", DataType::Int64).add(&mut q);
+        let root = OperatorData::Rename(Rename {
+            execution: Execution::Logical,
+            alias: String::new(),
+            defs: vec![(x, b)],
+            input: project,
+        })
+        .add(&mut q);
+        q.set_root(root);
+        let plan = optd_core::substrait::to_plan(&q).unwrap();
+        let q = optd_core::substrait::from_plan_with_catalog(&plan, catalog.clone()).unwrap();
+        actual.push(execute(&PlannedQuery::new(q, catalog.clone()), &session).await);
+    }
+    assert_eq!(
+        actual,
+        vec![
+            [expected.clone(), expected.clone()],
+            [expected.clone(), expected]
+        ]
+    );
 }
 
 #[tokio::test]
