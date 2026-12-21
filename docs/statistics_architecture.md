@@ -81,13 +81,16 @@ sorts can carry it through if the population stays the same. Filters, limits, jo
 invalidate it. Opaque computations do not inherit the input column's distribution.
 
 Equality estimates use the most-common-value (MCV) frequencies and spread the remaining non-null
-rows across the estimated number of untracked values. Range estimates combine matching MCV rows
-with matching fractions of residual histogram buckets. The histogram excludes MCV rows and nulls.
-Unrepresented non-null rows use the range fallback rather than being assigned to a bucket. When
-non-null frequency is missing, a complete null count and the table row count supply it.
+rows across the estimated number of untracked values. An empty MCV list leaves sketch estimation
+available. Range estimates use matching MCV rows and matching fractions of residual histogram
+buckets when either component is present. For discrete buckets, interpolation excludes tracked MCV
+coordinates from the bucket's support. Unrepresented non-null rows use the range fallback rather
+than being assigned to a bucket. If non-null frequency is missing, the table row count minus the
+catalog null count is the non-null estimate. With a partial null count, this is an upper bound on
+the estimated non-null population, not an assertion that there are no other nulls.
 
-A conjunction of ranges on one column intersects the tightest bounds against one distribution
-before the filter invalidates it. Int32 and Int64 compare without rounding. Other scalar types must
+The estimator intersects ranges on each column against the base population before estimating the
+remaining conjuncts. Int32 and Int64 compare without rounding. Other scalar types must
 match the catalog's comparison rules. Unusable distributions fall back to the existing estimator.
 Histogram endpoints never become logical bounds, and distribution frequencies are estimates in
 full-table row units, not measured query results. The DataFusion runtime collector does not acquire

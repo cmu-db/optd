@@ -1,4 +1,3 @@
-//! Replay catalog statistics against independently counted fixture rows.
 use arrow_schema::{DataType, Field, Schema};
 use optd_core::{
     AnalysisContext, BinaryOp, CardinalityEstimationV1, Catalog, Column, ColumnData,
@@ -302,7 +301,6 @@ fn later_filters_and_joins_do_not_use_base_population() {
     assert_rows(fixture.estimate(selection), 200.0);
     assert_rows(fixture.estimate(stacked), 66.0);
 
-    // Doubling the population does not turn base MCV frequencies into joined counts.
     let other = OperatorData::ConstScan(ConstScan {
         execution: Execution::Logical,
         columns: vec![],
@@ -344,4 +342,201 @@ fn column_profiles_round_trip_and_read_the_old_shape() {
     let old_profile: ColumnProfile = serde_json::from_value(json.clone()).unwrap();
     assert!(old_profile.distribution.is_none());
     assert_eq!(serde_json::to_value(old_profile).unwrap(), json);
+}
+
+#[test]
+fn residual_buckets_exclude_rare_mcv_slots() {
+    let mut f = Fixture::new(Some(900), Some(distribution(200)));
+    let eq = f.compare(BinaryOp::Eq, 9);
+    let lt = f.compare(BinaryOp::Lt, 9);
+    let le = f.compare(BinaryOp::LtEq, 9);
+    let ge = f.compare(BinaryOp::GtEq, 9);
+    let same = f.and(vec![ge, le]);
+    let eq_rows = f.estimate_filter(eq);
+    let lt_rows = f.estimate_filter(lt);
+    let le_rows = f.estimate_filter(le);
+    let same_rows = f.estimate_filter(same);
+    println!("x = 9: {eq_rows}; x < 9: {lt_rows}; x <= 9: {le_rows}; [9,9]: {same_rows}");
+    assert_rows(eq_rows, 1.0);
+    assert_rows(lt_rows, 700.0 + 199.0 * 3.0 / 4.0);
+    assert_rows(same_rows, eq_rows);
+    assert_rows(le_rows - lt_rows, eq_rows);
+}
+
+#[test]
+fn unrelated_conjunct_does_not_disable_bound_intersection() {
+    let d = ColumnDistributionStatistics {
+        null_count: Some(NullCountStatistics {
+            count: 0,
+            completeness: StatisticsCompleteness::Complete,
+            provenance: StatisticsProvenance::Synthetic,
+        }),
+        histogram: Some(
+            Histogram::try_new(
+                vec![HistogramBucket {
+                    lower_bound: ScalarValue::Int64(0),
+                    upper_bound: ScalarValue::Int64(9),
+                    frequency: 1000,
+                }],
+                StatisticsCompleteness::Complete,
+                StatisticsProvenance::Synthetic,
+            )
+            .unwrap(),
+        ),
+        ..Default::default()
+    };
+    let mut f = Fixture::new(Some(1000), Some(d));
+    let lower = f.compare(BinaryOp::GtEq, 2);
+    let upper = f.compare(BinaryOp::LtEq, 7);
+    let not_equal = f.compare(BinaryOp::NotEq, 10);
+    let pair = f.and(vec![lower, upper]);
+    let triple = f.and(vec![lower, upper, not_equal]);
+    let reverse = f.and(vec![not_equal, upper, lower]);
+    let pair_rows = f.estimate_filter(pair);
+    let triple_rows = f.estimate_filter(triple);
+    let reverse_rows = f.estimate_filter(reverse);
+    println!(
+        "pair: {pair_rows}; pair AND x <> 10: {triple_rows}; reversed pair AND x <> 10: {reverse_rows}"
+    );
+    assert_rows(
+        pair_rows,
+        (0..1000)
+            .filter(|row| (2..=7).contains(&(row % 10)))
+            .count() as f64,
+    );
+    assert_rows(triple_rows, reverse_rows);
+    assert!(
+        triple_rows > 500.0,
+        "expected the 600-row range estimate before estimating the remaining clause, got {triple_rows}"
+    );
+}
+
+#[test]
+fn complete_mcv_only_has_no_unknown_range_mass() {
+    let complete_mcv = ColumnDistributionStatistics {
+        null_count: Some(NullCountStatistics {
+            count: 100,
+            completeness: StatisticsCompleteness::Complete,
+            provenance: StatisticsProvenance::Synthetic,
+        }),
+        most_common_values: Some(
+            MostCommonValues::try_new(
+                vec![
+                    MostCommonValue {
+                        value: ScalarValue::Int64(7),
+                        frequency: 899,
+                    },
+                    MostCommonValue {
+                        value: ScalarValue::Int64(9),
+                        frequency: 1,
+                    },
+                ],
+                StatisticsCompleteness::Complete,
+                StatisticsProvenance::Synthetic,
+            )
+            .unwrap(),
+        ),
+        histogram: None,
+    };
+    let mut f = Fixture::new(None, Some(complete_mcv));
+    let lt = f.compare(BinaryOp::Lt, 8);
+    let rows = f.estimate_filter(lt);
+    println!("complete MCV-only x < 8: {rows}");
+    assert_rows(rows, 899.0);
+
+    let mut partial_mcv = distribution(200);
+    partial_mcv.histogram = None;
+    let mut f = Fixture::new(None, Some(partial_mcv));
+    let lt = f.compare(BinaryOp::Lt, 8);
+    assert_rows(f.estimate_filter(lt), 500.0 + 399.0 * 0.33);
+}
+
+#[test]
+fn incomplete_null_count_cannot_be_residual_non_null_mass() {
+    let mut d = distribution(200);
+    d.null_count.as_mut().unwrap().completeness = StatisticsCompleteness::Partial;
+    let mut f = Fixture::new(None, Some(d));
+    let ne = f.compare(BinaryOp::NotEq, 7);
+    let le = f.compare(BinaryOp::LtEq, 10);
+    let ne = f.estimate_filter(ne);
+    let le = f.estimate_filter(le);
+    println!("100 known nulls, frequency absent: x <> 7: {ne}; x <= 10: {le}");
+    assert!(
+        ne <= 400.0 && le <= 900.0,
+        "at least 100 known nulls must not enter ordinary comparisons"
+    );
+}
+
+#[test]
+fn no_row_count_ignores_distribution() {
+    let catalog = Arc::new(MemoryCatalog::new("memory", "public"));
+    let table = TableRef::bare("t");
+    catalog
+        .create_table(
+            table.clone(),
+            Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)])),
+            None,
+        )
+        .unwrap();
+    let evaluate = |d| {
+        catalog
+            .set_table_statistics(
+                table.clone(),
+                TableStatistics {
+                    row_count: None,
+                    size_bytes: None,
+                    column_statistics: BTreeMap::from([(
+                        "x".into(),
+                        ColumnStatistics {
+                            lower_bound: None,
+                            upper_bound: None,
+                            frequency: None,
+                            distinct: Some(11),
+                            distribution: d,
+                            sketches: None,
+                        },
+                    )]),
+                    constraints: Default::default(),
+                },
+            )
+            .unwrap();
+        let mut f = Fixture::new(None, None);
+        f.analyses = AnalysisContext::new(catalog.clone());
+        let eq = f.compare(BinaryOp::Eq, 7);
+        f.estimate_filter(eq)
+    };
+    let observed = evaluate(Some(distribution(200)));
+    let baseline = evaluate(None);
+    println!("no row count: estimate={observed}, baseline={baseline}");
+    assert_rows(observed, baseline);
+}
+
+#[test]
+fn empty_mcv_preserves_spacesaving_fallback() {
+    let eval = |distribution| {
+        let mut fixture = Fixture::new(Some(900), distribution);
+        let mut sketches = optd_core::ColumnSketches::new(1000)
+            .space_saving(11)
+            .unwrap();
+        for (value, frequency) in [(7, 500), (9, 1), (0, 399)] {
+            for _ in 0..frequency {
+                sketches.observe(&ScalarValue::Int64(value));
+            }
+        }
+        fixture
+            .analyses
+            .set_column_sketches(TableRef::bare("t"), "x", sketches)
+            .unwrap();
+        let eq = fixture.compare(BinaryOp::Eq, 7);
+        fixture.estimate_filter(eq)
+    };
+    let d = ColumnDistributionStatistics {
+        most_common_values: Some(MostCommonValues::default()),
+        ..Default::default()
+    };
+    let baseline = eval(None);
+    let empty_mcv = eval(Some(d));
+    println!("x = 7 with query-local SpaceSaving: absent MCV {baseline}; empty MCV {empty_mcv}");
+    assert_rows(baseline, 500.0);
+    assert_rows(empty_mcv, baseline);
 }

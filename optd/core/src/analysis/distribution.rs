@@ -1,7 +1,6 @@
-//! Estimates from catalog distributions, independent of logical facts.
 use super::{CardinalityEstimationConfig, CardinalityProfile, ColumnProfile};
 use crate::{BinaryOp, Column, Expr, ExprData, QueryContext, ScalarValue, catalog::scalar_order};
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::BTreeMap};
 
 fn compare(left: &ScalarValue, right: &ScalarValue) -> Option<Ordering> {
     match (left, right) {
@@ -13,6 +12,9 @@ fn compare(left: &ScalarValue, right: &ScalarValue) -> Option<Ordering> {
 
 pub(super) fn equality(profile: &ColumnProfile, literal: &ScalarValue, rows: f64) -> Option<f64> {
     let mcv = profile.distribution.as_ref()?.most_common_values.as_ref()?;
+    if mcv.entries().is_empty() {
+        return None;
+    }
     let mut tracked = 0.0;
     let mut matched = None;
     for item in mcv.entries() {
@@ -40,40 +42,56 @@ pub(super) fn range(
     estimate_range(profile, bounds, rows, unknown_fraction)
 }
 
-/// Combine bounds before the first filter discards the base-population statistics.
-pub(super) fn bounded_conjunction(
-    input: &CardinalityProfile,
+pub(super) fn base_range_conjunctions(
+    base: &CardinalityProfile,
     predicates: &[Expr],
     ctx: &QueryContext,
     config: &CardinalityEstimationConfig,
-) -> Option<(Column, f64)> {
-    let [first, _, ..] = predicates else {
-        return None;
-    };
-    let column_literal = |predicate: Expr| {
-        let ExprData::Binary { op, left, right } = predicate.get(ctx) else {
-            return None;
-        };
-        super::column_literal(*op, *left, *right, ctx)
-    };
-    let (column, _, _) = column_literal(*first)?;
-    let profile = input.columns.get(&column)?;
-    profile.distribution.as_ref()?.histogram.as_ref()?;
-    let mut bounds = Bounds::default();
-    for &predicate in predicates {
-        let (candidate, literal, op) = column_literal(predicate)?;
-        if candidate != column {
-            return None;
-        }
-        bounds.add(op, literal)?;
+) -> Vec<(Column, f64, Vec<Expr>)> {
+    if predicates.len() < 2 {
+        return Vec::new();
     }
-    let unknown_fraction = [bounds.lower, bounds.upper]
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for &predicate in predicates {
+        let ExprData::Binary { op, left, right } = predicate.get(ctx) else {
+            continue;
+        };
+        if let Some((column, literal, op)) = super::column_literal(*op, *left, *right, ctx)
+            && matches!(
+                op,
+                BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
+            )
+            && let Some(profile) = base.columns.get(&column)
+            && profile.distribution.is_some()
+        {
+            groups
+                .entry(column)
+                .or_default()
+                .push((predicate, literal, op));
+        }
+    }
+    groups
         .into_iter()
-        .flatten()
-        .map(|(literal, op)| super::range_selectivity(profile, literal, op, config).value)
-        .product();
-    let selectivity = estimate_range(profile, bounds, input.rows.value, unknown_fraction)?;
-    Some((column, selectivity))
+        .filter(|(_, group)| group.len() > 1)
+        .filter_map(|(column, group)| {
+            let profile = &base.columns[&column];
+            let mut bounds = Bounds::default();
+            for &(_, literal, op) in &group {
+                bounds.add(op, literal)?;
+            }
+            let unknown_fraction = [bounds.lower, bounds.upper]
+                .into_iter()
+                .flatten()
+                .map(|(literal, op)| super::range_selectivity(profile, literal, op, config).value)
+                .product();
+            let selectivity = estimate_range(profile, bounds, base.rows.value, unknown_fraction)?;
+            Some((
+                column,
+                selectivity,
+                group.into_iter().map(|(expr, _, _)| expr).collect(),
+            ))
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -128,9 +146,12 @@ impl<'a> Bounds<'a> {
             return Some(true);
         }
         if let (Some(lower), Some(upper)) = (coordinate(lower), coordinate(upper)) {
-            // Strict bounds can exclude every discrete value even if lower < upper.
-            let gap = i128::from(strict(lo)) + i128::from(strict(hi));
-            return Some(upper.checked_sub(lower).is_some_and(|width| width < gap));
+            let excluded_endpoints = i128::from(strict(lo)) + i128::from(strict(hi));
+            return Some(
+                upper
+                    .checked_sub(lower)
+                    .is_some_and(|width| width < excluded_endpoints),
+            );
         }
         Some(false)
     }
@@ -156,21 +177,37 @@ fn estimate_range(
     unknown_fraction: f64,
 ) -> Option<f64> {
     let distribution = profile.distribution.as_ref()?;
-    let histogram = distribution.histogram.as_ref()?;
     let mut represented = 0.0;
     let mut matching = 0.0;
-    if let Some(mcv) = &distribution.most_common_values {
-        for item in mcv.entries() {
-            represented += item.frequency as f64;
-            if bounds.contains(&item.value)? {
-                matching += item.frequency as f64;
-            }
+    let mcv = distribution
+        .most_common_values
+        .as_ref()
+        .map_or(&[][..], |mcv| mcv.entries());
+    for item in mcv {
+        represented += item.frequency as f64;
+        if bounds.contains(&item.value)? {
+            matching += item.frequency as f64;
         }
     }
-    for bucket in histogram.buckets() {
-        represented += bucket.frequency as f64;
-        matching += bucket.frequency as f64
-            * bucket_fraction(&bucket.lower_bound, &bucket.upper_bound, &bounds)?;
+    if let Some(histogram) = &distribution.histogram {
+        let mut excluded: Vec<_> = mcv
+            .iter()
+            .filter_map(|item| coordinate(&item.value))
+            .collect();
+        excluded.sort_unstable();
+        excluded.dedup();
+        for bucket in histogram
+            .buckets()
+            .iter()
+            .filter(|bucket| bucket.frequency > 0)
+        {
+            represented += bucket.frequency as f64;
+            matching += bucket.frequency as f64
+                * bucket_fraction(&bucket.lower_bound, &bucket.upper_bound, &bounds, &excluded)?;
+        }
+    }
+    if represented == 0.0 {
+        return None;
     }
     let remaining = unrepresented(profile, represented, rows)?;
     if bounds.is_empty()? {
@@ -184,10 +221,13 @@ fn unrepresented(profile: &ColumnProfile, represented: f64, rows: f64) -> Option
     (rows > 0.0 && represented <= non_null && non_null <= rows).then_some(non_null - represented)
 }
 
-fn bucket_fraction(low: &ScalarValue, high: &ScalarValue, bounds: &Bounds<'_>) -> Option<f64> {
-    if bounds.contains(low)? && bounds.contains(high)? {
-        return Some(1.0);
-    }
+fn bucket_fraction(
+    low: &ScalarValue,
+    high: &ScalarValue,
+    bounds: &Bounds<'_>,
+    excluded: &[i128],
+) -> Option<f64> {
+    let covers_bucket = bounds.contains(low)? && bounds.contains(high)?;
     let lower = bounds.lower.filter(|(literal, op)| {
         compare(literal, low).is_some_and(|order| order.is_gt() || (order.is_eq() && strict(*op)))
     });
@@ -206,11 +246,16 @@ fn bucket_fraction(low: &ScalarValue, high: &ScalarValue, bounds: &Bounds<'_>) -
         coordinate(start),
         coordinate(end),
     ) {
-        let width = high.checked_sub(low)?.checked_add(1)?;
+        let width = high.checked_sub(low)?.checked_add(1)?
+            - excluded_count(excluded, low, false, high, false);
         let covered = end.checked_sub(start)?.checked_add(1)?
             - i128::from(exclude_start)
-            - i128::from(exclude_end);
-        return Some(covered.max(0) as f64 / width as f64);
+            - i128::from(exclude_end)
+            - excluded_count(excluded, start, exclude_start, end, exclude_end);
+        return (width > 0).then(|| covered.max(0) as f64 / width as f64);
+    }
+    if covers_bucket {
+        return Some(1.0);
     }
     if let (
         ScalarValue::Float64(low),
@@ -225,6 +270,12 @@ fn bucket_fraction(low: &ScalarValue, high: &ScalarValue, bounds: &Bounds<'_>) -
         }
     }
     None
+}
+
+fn excluded_count(values: &[i128], lo: i128, open_lo: bool, hi: i128, open_hi: bool) -> i128 {
+    let first = values.partition_point(|&x| x < lo || (open_lo && x == lo));
+    let after = values.partition_point(|&x| x < hi || (!open_hi && x == hi));
+    (after - first) as i128
 }
 
 #[cfg(test)]

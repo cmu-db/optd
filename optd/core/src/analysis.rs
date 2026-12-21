@@ -1800,12 +1800,13 @@ fn column_profile_from_stats(
             let Some(non_null) = row_count.checked_sub(nulls.count) else {
                 return false;
             };
-            if nulls.completeness == crate::StatisticsCompleteness::Complete {
-                if frequency.is_some_and(|frequency| frequency != non_null) {
-                    return false;
-                }
-                frequency = Some(non_null);
+            let complete = nulls.completeness == crate::StatisticsCompleteness::Complete;
+            if frequency.is_some_and(|frequency| {
+                frequency > non_null || (complete && frequency != non_null)
+            }) {
+                return false;
             }
+            frequency.get_or_insert(non_null);
         }
         true
     });
@@ -2064,12 +2065,12 @@ fn apply_selection_profile(
     config: &CardinalityEstimationConfig,
 ) -> CardinalityProfile {
     let conjuncts = conjuncts(predicate, ctx);
-    if let Some((column, selectivity)) =
-        distribution::bounded_conjunction(&profile, &conjuncts, ctx, config)
-    {
+    let base_ranges = distribution::base_range_conjunctions(&profile, &conjuncts, ctx, config);
+    let mut charged = HashSet::new();
+    for (column, selectivity, bounds) in base_ranges {
         let before = facts.constraints.clone();
-        for conjunct in &conjuncts {
-            facts.apply_predicate(*conjunct, ctx);
+        for &bound in &bounds {
+            facts.apply_predicate(bound, ctx);
         }
         let selectivity = if facts.constraints == before {
             1.0
@@ -2078,15 +2079,18 @@ fn apply_selection_profile(
         } else {
             selectivity
         };
-        let mut output = scale_profile(profile, selectivity, Some((column, BinaryOp::LtEq)));
-        for conjunct in conjuncts {
-            tighten_filter_columns(&mut output, conjunct, ctx);
+        profile = scale_profile(profile, selectivity, Some((column, BinaryOp::LtEq)));
+        for bound in bounds {
+            tighten_filter_columns(&mut profile, bound, ctx);
+            charged.insert(bound);
         }
-        return output;
     }
     // Charge only information newly introduced by each conjunct. This handles both predicates
     // repeated across stacked selections and redundant equalities inside one conjunction.
     for conjunct in conjuncts {
+        if charged.contains(&conjunct) {
+            continue;
+        }
         let before = facts.constraints.clone();
         facts.apply_predicate(conjunct, ctx);
         let selectivity = if facts.constraints == before {
