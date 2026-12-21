@@ -16,6 +16,108 @@ async fn fixture() -> OptdRunner {
     runner
 }
 
+async fn assert_empty_schema(sql: &str) {
+    let runner = physical_runner();
+    for ddl in [
+        "CREATE TABLE t (k BIGINT NOT NULL)",
+        "CREATE TABLE u (k BIGINT)",
+        "INSERT INTO t VALUES (1),(2)",
+        "INSERT INTO u VALUES (NULL),(2)",
+    ] {
+        runner.execute_sql(ddl).await.unwrap();
+    }
+    let logical = runner.parse_logical_plan(sql).await.unwrap();
+    let expected = logical.schema();
+    let plan = runner
+        .optimized_ir_from_logical_plan(&logical)
+        .await
+        .unwrap();
+    let q = &plan.query;
+    let mut input = q.root().unwrap();
+    loop {
+        match input.get(q) {
+            OperatorData::Output(o) => input = o.input,
+            OperatorData::Map(m) => input = m.input,
+            OperatorData::Projection(p) => input = p.input,
+            OperatorData::ConstScan(s) if s.rows.is_empty() => break,
+            _ => panic!("expected a folded input: {}", q.pretty()),
+        }
+    }
+    let exported = crate::to_df_logical::to_logical_plan(&plan, &runner.session)
+        .await
+        .unwrap();
+    let (physical, batches) = runner.execute_physical_ir(&plan).await.unwrap();
+    assert!(batches.iter().all(|b| b.num_rows() == 0));
+    assert_eq!(physical.fields(), expected.fields(), "physical: {sql}");
+    assert_eq!(
+        exported.schema().fields(),
+        expected.fields(),
+        "logical: {sql}"
+    );
+    assert_eq!(
+        exported
+            .schema()
+            .iter()
+            .map(|(qualifier, _)| qualifier)
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|(qualifier, _)| qualifier)
+            .collect::<Vec<_>>(),
+        "qualifiers: {sql}"
+    );
+}
+
+#[tokio::test]
+async fn empty_schema_under_arithmetic_map() {
+    assert_empty_schema("SELECT k,k+1 AS n FROM t WHERE k>1 AND k<=1").await;
+}
+
+#[tokio::test]
+async fn empty_schema_drops_source_qualifier_for_alias() {
+    assert_empty_schema("SELECT k AS x FROM t WHERE k>1 AND k<=1").await;
+}
+
+#[tokio::test]
+async fn empty_schema_preserves_nullable_and_qualified_columns() {
+    assert_empty_schema("SELECT k,k+1 AS n FROM u WHERE k>1 AND k<=1").await;
+    assert_empty_schema("SELECT t.k,u.k FROM t JOIN u ON t.k=u.k WHERE t.k>1 AND t.k<=1").await;
+    assert_empty_schema("SELECT u.k,t.k FROM u LEFT JOIN t ON t.k=u.k WHERE u.k>1 AND u.k<=1")
+        .await;
+}
+
+#[tokio::test]
+async fn empty_schema_zero_columns_preserve_multiplicity() {
+    use optd_core::{ConstScan, Execution, MemoryCatalog, Output, PlannedQuery, QueryContext};
+    let runner = physical_runner();
+    for n in [0, 1] {
+        let mut q = QueryContext::new();
+        let input = OperatorData::ConstScan(ConstScan {
+            execution: Execution::Logical,
+            columns: vec![],
+            rows: vec![vec![]; n],
+        })
+        .add(&mut q);
+        let root = OperatorData::Output(Output {
+            execution: Execution::Logical,
+            input,
+        })
+        .add(&mut q);
+        q.set_root(root);
+        let plan = PlannedQuery::new(
+            q,
+            std::sync::Arc::new(MemoryCatalog::new("memory", "public")),
+        );
+        for (schema, batches) in [
+            runner.execute_physical_ir(&plan).await.unwrap(),
+            runner.execute_logical_ir(&plan).await.unwrap(),
+        ] {
+            assert!(schema.fields().is_empty());
+            assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), n);
+        }
+    }
+}
+
 #[tokio::test]
 async fn proven_empty_preserves_output_and_aggregate_semantics() {
     let runner = fixture().await;
