@@ -19,6 +19,11 @@ async fn nested_inner_joins_keep_independent_null_equality() {
         ("a.k = b.k", "b.id IS NOT DISTINCT FROM c.id", 0),
         ("a.k IS NOT DISTINCT FROM b.k", "b.id = c.id", 1),
         (
+            "a.k = b.k AND a.id IS NOT DISTINCT FROM b.id",
+            "b.id IS NOT DISTINCT FROM c.id",
+            0,
+        ),
+        (
             "a.k IS NOT DISTINCT FROM b.k",
             "b.k IS NOT DISTINCT FROM c.k",
             1,
