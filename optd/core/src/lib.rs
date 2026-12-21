@@ -43,7 +43,7 @@ pub use hypergraph::{
     QueryHypergraph, build_hypergraph, nodeset_iter, nodeset_min, nodeset_singleton,
 };
 pub use optimize::{
-    Direction, ExprSimplify, HolisticUnnesting, JoinOrdering, JoinTreeNormalize,
+    ColumnPruning, Direction, ExprSimplify, HolisticUnnesting, JoinOrdering, JoinTreeNormalize,
     MarkJoinToSemiJoin, OperatorRewrite, OperatorRewriteAdaptor, OptimizeError, OptimizeResult,
     Pass, PassManager, PassProfile, PassResult, PassTrace, PhysicalDecision, PhysicalPlanner,
     PhysicalPlanningResult, PhysicalSkip, PredicatePushdown, ProjectionElimination, QueryPass,

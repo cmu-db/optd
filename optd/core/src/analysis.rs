@@ -1256,7 +1256,7 @@ fn output_column_nullability(
     operator: Operator,
 ) -> AnalysisResult<Vec<(Column, bool)>> {
     match operator.get(ctx) {
-        OperatorData::Scan(data) => scan_column_nullability(data, analyses),
+        OperatorData::Scan(data) => scan_column_nullability(ctx, data, analyses),
         OperatorData::TableFunction(_) | OperatorData::ConstScan(_) => Ok(analyses
             .get::<CreatedColumns>(ctx, operator)?
             .into_iter()
@@ -1387,6 +1387,7 @@ fn output_column_nullability(
 }
 
 fn scan_column_nullability(
+    ctx: &QueryContext,
     scan: &Scan,
     analyses: &AnalysisContext,
 ) -> AnalysisResult<Vec<(Column, bool)>> {
@@ -1398,14 +1399,13 @@ fn scan_column_nullability(
     Ok(scan
         .columns
         .iter()
-        .enumerate()
-        .map(|(index, column)| {
-            let nullable = metadata
-                .schema
-                .fields()
-                .get(index)
-                .map(|field| field.is_nullable())
-                .unwrap_or(true);
+        .map(|column| {
+            let name = &ctx.column(*column).name;
+            let mut fields = metadata.schema.fields().iter().filter(|f| f.name() == name);
+            let nullable = match (fields.next(), fields.next()) {
+                (Some(field), None) => field.is_nullable(),
+                _ => true,
+            };
             (*column, nullable)
         })
         .collect())
@@ -5066,9 +5066,16 @@ mod tests {
         let OperatorData::Scan(scan_data) = scan.get(&ctx) else {
             panic!("catalog scan should create a scan operator");
         };
+        let id = scan_data.columns[0];
+        let age = scan_data.columns[1];
         assert_eq!(
             analyses.get::<ColumnNullability>(&ctx, scan).unwrap(),
-            vec![(scan_data.columns[0], false), (scan_data.columns[1], true)]
+            vec![(id, false), (age, true)]
+        );
+        let reordered = ctx.add_scan(TableRef::bare("users"), vec![age, id]);
+        assert_eq!(
+            analyses.get::<ColumnNullability>(&ctx, reordered).unwrap(),
+            vec![(age, true), (id, false)]
         );
     }
 
