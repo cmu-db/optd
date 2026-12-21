@@ -73,6 +73,26 @@ Sketches are propagated only while their population remains unchanged:
 - filtering, limiting, joins, cross products, aggregation, and opaque computations invalidate them;
 - a future statistics-transform interface may produce a sound replacement sketch.
 
+## Catalog distributions
+
+`ColumnStatistics::distribution` is separate from HLL and SpaceSaving sketches. A scan with a
+catalog row count can retain the distribution in its column profile. Aliases, projections, and
+sorts can carry it through if the population stays the same. Filters, limits, joins, and aggregation
+invalidate it. Opaque computations do not inherit the input column's distribution.
+
+Equality estimates use the most-common-value (MCV) frequencies and spread the remaining non-null
+rows across the estimated number of untracked values. Range estimates combine matching MCV rows
+with matching fractions of residual histogram buckets. The histogram excludes MCV rows and nulls.
+Unrepresented non-null rows use the range fallback rather than being assigned to a bucket. When
+non-null frequency is missing, a complete null count and the table row count supply it.
+
+A conjunction of ranges on one column intersects the tightest bounds against one distribution
+before the filter invalidates it. Int32 and Int64 compare without rounding. Other scalar types must
+match the catalog's comparison rules. Unusable distributions fall back to the existing estimator.
+Histogram endpoints never become logical bounds, and distribution frequencies are estimates in
+full-table row units, not measured query results. The DataFusion runtime collector does not acquire
+catalog distributions.
+
 ## Join and outer-join facts
 
 Inner joins combine input facts and add equality facts from the join condition. Semi, anti, and mark
@@ -131,7 +151,7 @@ correlated filters.
 Planned extensions should preserve these boundaries:
 
 - persist base sketches through the catalog statistics contract;
-- add histogram and sampling consumers to cardinality estimation;
+- extend histogram/sampling consumers to additional types and join estimation;
 - add multi-column sketches with explicit population and encoding compatibility;
 - recognize derived expressions through an estimator/planner transformation interface rather than
   adding variants to `ValueId`;
