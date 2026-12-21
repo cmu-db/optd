@@ -1309,6 +1309,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn correlated_aggregate_after_in_marks_preserves_unreachable_errors() {
+        let config = SessionConfig::new().with_target_partitions(1);
+        let runner = OptdRunner::new(SessionContext::new_with_config(config));
+        for sql in [
+            "CREATE TABLE l (k BIGINT)",
+            "INSERT INTO l VALUES (1), (2)",
+            "CREATE TABLE p (id BIGINT)",
+            "INSERT INTO p VALUES (1)",
+            "CREATE TABLE r (a BIGINT, v BIGINT)",
+            "INSERT INTO r VALUES (1, 1), (2, 0)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        let check = |batches: &[RecordBatch]| {
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].column(0).as_ref(), &Int64Array::from(vec![1]));
+        };
+        for (value, limit) in [
+            ("MAX(10/v)", " LIMIT 1"),
+            ("MAX(10/v)", ""),
+            ("10/MAX(v)", ""),
+        ] {
+            let sql = format!(
+                "SELECT k FROM l WHERE k=1 AND k IN (SELECT id FROM p) \
+                 AND (SELECT {value} FROM r WHERE a=k)>0{limit}"
+            );
+            check(
+                &runner
+                    .session
+                    .sql(&sql)
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await
+                    .unwrap(),
+            );
+            let plan = runner.parse_logical_plan(&sql).await.unwrap();
+            let ir = runner.optimized_ir_from_logical_plan(&plan).await.unwrap();
+            for physical in [true, false] {
+                let (_, batches, path) = runner
+                    .execute_optimized_ir_with_mode(&ir, physical)
+                    .await
+                    .unwrap();
+                if physical {
+                    assert!(
+                        matches!(path, IrExecutionPath::PhysicalUnsupported(_)),
+                        "{path:?}"
+                    );
+                } else {
+                    assert_eq!(path, IrExecutionPath::Logical);
+                }
+                check(&batches);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn correlated_aggregate_after_in_marks_is_physical() {
         let runner = physical_runner();
         for sql in [
