@@ -144,6 +144,46 @@ At the time of writing, `default_pass_manager` registers:
 Do not duplicate this list in operational instructions; it changes as the optimizer evolves. Update
 this section when the architecture changes, while treating `default_pass_manager` as canonical.
 
+### Predicate placement and outer joins
+
+`PredicatePushdown` runs to a fixpoint before join normalization. It combines adjacent safe
+selections and moves filters through projections and renames by column handle. DataFusion import
+binds aliases by projection position or qualified input field. Pushdown checks that each renamed
+reference maps to a column available below the rename. It stops at maps and aggregations.
+
+Before any rewrite, `Evaluation::Skip` checks the entire candidate subtree, including both
+join inputs, the ON condition, and any filter. This also applies to adjacent selections,
+projections, and renames. The proof requires repeatable scans and excludes arithmetic, casts,
+unknown functions, aggregates, and limits. A filter can change which batches execution reads
+even when every row passes. For example, a filter below a join can request another batch from
+a throwing projection before `LIMIT 1` stops execution. Changing ON can also expose a hash key
+and skip a throwing input. When only WHERE moves, the pass retains the original ON expression.
+
+Only a post-join filter can remove unmatched rows. For each null-supplying side, the pass asks
+whether the filter can be true when every column on that side is NULL. Ordinary comparisons with
+a direct operand from that side yield UNKNOWN. A direct `IS NOT NULL` yields FALSE. One rejecting
+arm suffices for `AND`, but every arm must reject for `OR`. References inside `COALESCE`,
+`IS NULL`, or null-safe equality do not prove rejection.
+
+Rejecting right-side NULLs turns LEFT into INNER and FULL into RIGHT. Rejecting left-side NULLs
+turns RIGHT into INNER and FULL into LEFT. Rejecting both turns FULL into INNER. The pass routes
+predicates against the resulting join type without swapping inputs or replacing column handles.
+
+| Join | Single-input WHERE moves to | Single-input ON moves to |
+| --- | --- | --- |
+| INNER | Either input | Either input |
+| LEFT | Left | Right |
+| RIGHT | Right | Left |
+| FULL | Neither | Neither |
+
+A two-input WHERE condition can join the ON conditions only for INNER. A preserved-side ON
+condition must not filter out preserved rows. The pass does not reduce semi, anti, single, or
+mark joins. It does not infer new predicates across equality keys.
+
+DataFusion import records the original output nullability in result order. If a rewrite proves
+an output field non-null, both bridges restore the promised nullable field with a same-type
+`TRY_CAST` at export. This output contract does not supply facts to the optimizer.
+
 ## Adding or Changing a Pass
 
 1. Implement the pass under `optd/core/src/optimize/` and add its module/re-export.

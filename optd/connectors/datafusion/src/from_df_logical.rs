@@ -144,6 +144,13 @@ impl BindingContext {
 pub fn from_logical_plan(plan: &LogicalPlan, ctx: &mut QueryContext) -> FromDFResult<Operator> {
     let mut bindings = BindingContext::new();
     let root = convert_plan(plan, ctx, &mut bindings)?;
+    ctx.set_output_nullability(
+        plan.schema()
+            .fields()
+            .iter()
+            .map(|f| f.is_nullable())
+            .collect(),
+    );
     Ok(OperatorData::Output(Output {
         execution: optd_core::Execution::Logical,
         input: root,
@@ -171,26 +178,24 @@ fn convert_plan(
         LogicalPlan::Limit(limit) => convert_limit(limit, ctx, bindings),
         LogicalPlan::Join(join) => convert_join(join, ctx, bindings),
         LogicalPlan::SubqueryAlias(alias) => {
-            let depth = bindings.scopes.len();
             let input = convert_plan(&alias.input, ctx, bindings)?;
             let alias_name = alias.alias.table().to_string();
-            // Build defs: for each column in the alias schema, create a renamed handle.
-            let schema = alias.schema.as_ref();
-            let mut defs = Vec::new();
-            for i in 0..schema.fields().len() {
-                let (_, field) = schema.qualified_field(i);
-                let original = bindings.resolve(None, field.name()).unwrap_or_else(|_| {
-                    // Fall back: find by name in scopes added since depth.
-                    bindings.scopes[depth..]
-                        .iter()
-                        .flat_map(|s| s.bindings.iter())
-                        .find(|((_, n), _)| n == field.name())
-                        .map(|(_, c)| *c)
-                        .unwrap_or_else(|| {
-                            ColumnData::new(field.name().clone(), field.data_type().clone())
-                                .add(ctx)
-                        })
-                });
+            // Resolve the input before introducing the alias. Its schema still distinguishes
+            // join inputs such as a.k and b.k, even if the alias exposes only x.k.
+            let originals = match input.get(ctx) {
+                OperatorData::Projection(projection) => projection.columns.clone(),
+                _ => alias
+                    .input
+                    .schema()
+                    .iter()
+                    .map(|(qualifier, field)| {
+                        let qualifier = qualifier.map(ToString::to_string);
+                        bindings.resolve(qualifier.as_deref(), field.name())
+                    })
+                    .collect::<FromDFResult<Vec<_>>>()?,
+            };
+            let mut defs = Vec::with_capacity(originals.len());
+            for (field, original) in alias.schema.fields().iter().zip(originals) {
                 let renamed = ColumnData::with_qualifier(
                     field.name().clone(),
                     field.data_type().clone(),

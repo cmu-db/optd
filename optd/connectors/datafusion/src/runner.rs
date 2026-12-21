@@ -736,6 +736,39 @@ mod tests {
         }))
     }
 
+    #[tokio::test]
+    async fn where_pushdown_must_not_read_a_throwing_batch_beyond_limit() {
+        let config = SessionConfig::new()
+            .with_target_partitions(1)
+            .with_option_extension(OptdExtensionConfig {
+                optd_enabled: true,
+                log_explain_steps: false,
+                physical_planning: true,
+            });
+        let runner = OptdRunner::new(SessionContext::new_with_config(config));
+        // Four matches per probe row fill the first output batch. The next
+        // probe batch must not be read to satisfy LIMIT 1.
+        for sql in [
+            "CREATE TABLE a (ak BIGINT)",
+            "INSERT INTO a VALUES (1),(1),(1),(1)",
+            "CREATE TABLE b (k BIGINT,v BIGINT)",
+            "INSERT INTO b SELECT 1 AS k,1 AS v FROM generate_series(1,2048)",
+            "INSERT INTO b VALUES (1,0)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        let sql = "SELECT x.bar FROM (SELECT r.k AS foo,r.z AS bar FROM a RIGHT JOIN \
+                   (SELECT k,10/v AS z FROM b) r ON a.ak=r.k) x WHERE x.foo=1 LIMIT 1";
+        let logical = runner.parse_logical_plan(sql).await.unwrap();
+        let optimized = runner
+            .optimized_ir_from_logical_plan(&logical)
+            .await
+            .unwrap();
+        let (_, batches) = runner.execute_physical_ir(&optimized).await.unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].column(0).as_ref(), &Int64Array::from(vec![10]));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn persistent_runner_uses_catalog_statistics_without_runtime_collection() {
         let (_temp_dir, db) = test_sqlite_connection().await;
@@ -1106,6 +1139,32 @@ mod tests {
             &runner,
             "SELECT k, v, x, y FROM l CROSS JOIN r JOIN pairs ON k = x AND v = y AND k < v",
             &[&[Some(1), Some(2), Some(1), Some(2)][..]; 2],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn outer_join_alias_uses_projected_side_on_direct_path() {
+        let runner = physical_runner();
+        for sql in [
+            "CREATE TABLE a (k BIGINT NOT NULL)",
+            "CREATE TABLE b (k BIGINT NOT NULL)",
+            "INSERT INTO a VALUES (1),(2)",
+            "INSERT INTO b VALUES (1)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        assert_physical_int_rows(
+            &runner,
+            "SELECT x.k FROM (SELECT b.k FROM a LEFT JOIN b ON a.k=b.k) x WHERE x.k IS NOT NULL",
+            &[&[Some(1)]],
+        )
+        .await;
+        assert_physical_int_rows(
+            &runner,
+            "SELECT x.right_key, x.left_key FROM (SELECT b.k AS right_key, a.k AS left_key \
+             FROM a LEFT JOIN b ON a.k=b.k) x WHERE x.left_key=2",
+            &[&[None, Some(2)]],
         )
         .await;
     }
