@@ -3,6 +3,7 @@ pub mod holistic_unnesting;
 pub mod join_ordering;
 pub mod join_tree_normalize;
 pub mod mark_join_to_semi_join;
+mod physical;
 pub mod predicate_pushdown;
 pub mod projection_elimination;
 pub mod subquery_to_join;
@@ -12,6 +13,7 @@ pub use holistic_unnesting::HolisticUnnesting;
 pub use join_ordering::JoinOrdering;
 pub use join_tree_normalize::JoinTreeNormalize;
 pub use mark_join_to_semi_join::MarkJoinToSemiJoin;
+pub use physical::{PhysicalDecision, PhysicalPlanner, PhysicalPlanningResult, PhysicalSkip};
 pub use predicate_pushdown::PredicatePushdown;
 pub use projection_elimination::ProjectionElimination;
 pub use subquery_to_join::SubqueryToJoin;
@@ -356,9 +358,23 @@ fn check_logical_root(ctx: &OptimizerContext, root: Operator) -> OptimizeResult<
     Ok(())
 }
 
-/// Runs query passes in registration order until no pass reports changes.
+enum RegisteredPass {
+    Logical(Box<dyn QueryPass>),
+    Physical(Box<dyn PhysicalPlanner>),
+}
+
+impl Pass for RegisteredPass {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Logical(pass) => pass.name(),
+            Self::Physical(planner) => planner.name(),
+        }
+    }
+}
+
+/// Runs each pass to fixpoint in registration order.
 pub struct PassManager {
-    passes: Vec<Box<dyn QueryPass>>,
+    passes: Vec<RegisteredPass>,
     max_iterations: Option<usize>,
     next_run_id: u64,
     profiles: Vec<PassProfile>,
@@ -387,7 +403,14 @@ impl PassManager {
 
     /// Registers a pass to run in order.
     pub fn add_pass(&mut self, pass: impl QueryPass + 'static) {
-        self.passes.push(Box::new(pass));
+        self.passes.push(RegisteredPass::Logical(Box::new(pass)));
+    }
+
+    /// Registers an optional terminal conversion after all logical passes.
+    /// A run rejects any registration after this one before invoking any pass.
+    pub fn add_physical_planner(&mut self, planner: impl PhysicalPlanner + 'static) {
+        self.passes
+            .push(RegisteredPass::Physical(Box::new(planner)));
     }
 
     /// Returns profiling records from the most recent [`PassManager::run`].
@@ -412,11 +435,26 @@ impl PassManager {
         ctx: &mut OptimizerContext,
         mut trace: Option<&mut Vec<PassTrace>>,
     ) -> OptimizeResult<()> {
+        ctx.physical_planning = None;
         self.profiles.clear();
-        if let Some(root) = ctx.query.root()
-            && ctx.query.operators.iter().any(|data| !data.is_logical())
+        if let Some((_, preceding)) = self.passes.split_last()
+            && preceding
+                .iter()
+                .any(|p| matches!(p, RegisteredPass::Physical(_)))
         {
-            check_logical_root(ctx, root)?;
+            return Err(OptimizeError::PassError {
+                pass: "PassManager",
+                message: "the physical planner must be the last pass".into(),
+            });
+        }
+        let initial_root = ctx.query.root();
+        if let Some(root) = initial_root {
+            if matches!(self.passes.last(), Some(RegisteredPass::Physical(_))) {
+                physical::check_input(&ctx.query, root)?;
+            }
+            if ctx.query.operators.iter().any(|data| !data.is_logical()) {
+                check_logical_root(ctx, root)?;
+            }
         }
         ctx.optimizer_run_id = self.next_run_id;
         self.next_run_id += 1;
@@ -433,7 +471,12 @@ impl PassManager {
                 }
                 let pass_name = pass.name();
                 let started = Instant::now();
-                let result = pass.run(ctx);
+                let result = match pass {
+                    RegisteredPass::Logical(pass) => pass.run(ctx),
+                    RegisteredPass::Physical(planner) => {
+                        physical::run(planner.as_mut(), ctx, initial_root)
+                    }
+                };
                 let duration_ms = started.elapsed().as_secs_f64() * 1_000.0;
                 let result_value = match result {
                     Ok(result) => Some(result),
@@ -465,7 +508,7 @@ impl PassManager {
                 };
                 self.profiles.push(profile.clone());
 
-                if changed {
+                if changed && matches!(pass, RegisteredPass::Logical(_)) {
                     // Resolve the query root through the pass's rewrite map.
                     if let Some(root) = ctx.query.root() {
                         let resolved = ctx.rewrites.resolve(root);
@@ -489,6 +532,9 @@ impl PassManager {
             }
 
             if !converged {
+                if let Some(result) = ctx.take_physical_planning() {
+                    ctx.query.set_root(result.logical_root);
+                }
                 return Err(OptimizeError::MaxIterationsReached { pass: pass.name() });
             }
         }
