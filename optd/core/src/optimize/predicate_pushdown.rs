@@ -169,7 +169,15 @@ fn push_through_columns(
             let rewrite = ColumnRewrite {
                 repr: r.defs.iter().copied().collect(),
             };
-            if !used.iter().all(|c| rewrite.repr.contains_key(c)) {
+            let Ok(available) = ctx.analyses.get::<AvailableColumns>(&ctx.query, r.input) else {
+                return Rewrite::Keep;
+            };
+            if !used.iter().all(|c| {
+                rewrite
+                    .repr
+                    .get(c)
+                    .is_some_and(|source| available.contains(source))
+            }) {
                 return Rewrite::Keep;
             }
             rewrite.rewrite_expr(predicate, &mut ctx.query)

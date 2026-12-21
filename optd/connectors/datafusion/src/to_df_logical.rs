@@ -511,9 +511,12 @@ fn convert_operator_inner(
                 .iter()
                 .map(|(renamed, original)| {
                     let renamed_name = ctx.column(*renamed).name.clone();
-                    let original_name = ctx.column(*original).name.clone();
+                    let source = ctx.column(*original);
+                    let qualifier = column_qualifiers
+                        .get(original)
+                        .or(source.qualifier.as_ref());
                     let expr = normalize_col_ref(
-                        DFExpr::Column(DFColumn::new_unqualified(original_name)),
+                        DFExpr::Column(DFColumn::new(qualifier.map(String::as_str), &source.name)),
                         &input_schema,
                     );
                     expr.alias(renamed_name)

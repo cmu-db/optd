@@ -1,0 +1,28 @@
+statement ok
+CREATE TABLE a (k BIGINT NOT NULL);
+
+statement ok
+CREATE TABLE b (k BIGINT NOT NULL);
+
+statement ok
+INSERT INTO a VALUES (1),(2);
+
+statement ok
+INSERT INTO b VALUES (1);
+
+query I
+SELECT x.k FROM (SELECT b.k FROM a LEFT JOIN b ON a.k=b.k) x WHERE x.k IS NOT NULL;
+----
+1
+
+query I
+SELECT x.k FROM (SELECT b.k FROM a LEFT JOIN b ON a.k=b.k) x WHERE x.k+1 IS NOT NULL;
+----
+1
+
+query II
+SELECT x.right_key, x.left_key FROM
+  (SELECT b.k AS right_key, a.k AS left_key FROM a LEFT JOIN b ON a.k=b.k) x
+WHERE x.left_key=2;
+----
+NULL	2

@@ -173,6 +173,24 @@ fn strict_disjunction_rejects_nulls_but_does_not_reduce_special_joins() {
 }
 
 #[test]
+fn rename_cannot_push_a_reference_missing_from_its_input() {
+    let mut q = QueryContext::new();
+    let (a, _) = scan(&mut q, "a");
+    let (_, hidden) = scan(&mut q, "b");
+    let alias = ColumnData::new("k", DataType::Int64).add(&mut q);
+    let rename = OperatorData::Rename(crate::Rename {
+        execution: Execution::Logical,
+        alias: "x".into(),
+        defs: vec![(alias, hidden)],
+        input: a,
+    })
+    .add(&mut q);
+    let filter = binary(&mut q, BinaryOp::Gt, alias, None);
+    let root = wrap_selection(vec![filter], rename, &mut q);
+    assert_eq!(optimize(q, root).root(), Some(root));
+}
+
+#[test]
 fn adjacent_filters_cross_alias_and_projection_and_reduce_nested_joins() {
     let mut q = QueryContext::new();
     let (a, l) = scan(&mut q, "a");

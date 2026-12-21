@@ -147,8 +147,9 @@ this section when the architecture changes, while treating `default_pass_manager
 ### Predicate placement and outer joins
 
 `PredicatePushdown` runs to a fixpoint before join normalization. It combines adjacent safe
-selections and moves filters through projections and renames by column handle. It stops at maps
-and aggregations. The pass uses `Evaluation::Skip` for filters and join conditions because changing
+selections and moves filters through projections and renames by column handle. DataFusion import
+binds aliases by projection position or qualified input field. Pushdown checks that each renamed
+reference maps to a column available below the rename. It stops at maps and aggregations. The pass uses `Evaluation::Skip` for filters and join conditions because changing
 where a predicate runs can change which rows evaluate it. Casts, arithmetic, subqueries, and
 unknown functions block these rewrites.
 

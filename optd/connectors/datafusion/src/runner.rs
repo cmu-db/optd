@@ -1091,6 +1091,32 @@ mod tests {
         assert_eq!(rows, expected, "{sql}");
     }
 
+    #[tokio::test]
+    async fn outer_join_alias_uses_projected_side_on_direct_path() {
+        let runner = physical_runner();
+        for sql in [
+            "CREATE TABLE a (k BIGINT NOT NULL)",
+            "CREATE TABLE b (k BIGINT NOT NULL)",
+            "INSERT INTO a VALUES (1),(2)",
+            "INSERT INTO b VALUES (1)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        assert_physical_int_rows(
+            &runner,
+            "SELECT x.k FROM (SELECT b.k FROM a LEFT JOIN b ON a.k=b.k) x WHERE x.k IS NOT NULL",
+            &[&[Some(1)]],
+        )
+        .await;
+        assert_physical_int_rows(
+            &runner,
+            "SELECT x.right_key, x.left_key FROM (SELECT b.k AS right_key, a.k AS left_key \
+             FROM a LEFT JOIN b ON a.k=b.k) x WHERE x.left_key=2",
+            &[&[None, Some(2)]],
+        )
+        .await;
+    }
+
     const CORRELATED_EXISTS: &str = "SELECT k FROM l WHERE EXISTS \
         (SELECT COUNT(*) FROM r WHERE v = k) ORDER BY k NULLS LAST";
 
