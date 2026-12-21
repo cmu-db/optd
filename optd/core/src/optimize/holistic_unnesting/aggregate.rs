@@ -1,5 +1,6 @@
 //! Aggregate unnesting over distinct domains of outer bindings.
 
+mod mark_domain;
 #[cfg(test)]
 mod tests;
 
@@ -108,12 +109,37 @@ pub(super) fn rewrite(
     };
 
     let free = free_columns_for(ctx, site.inner)?;
-    let outer_columns = available_columns_for(ctx, site.outer)?;
+    // A mark adds one column without filtering or multiplying its left rows.
+    // Keep the marks on the original rows, but don't replay them for the domain.
+    let mut source = site.outer;
+    while let OperatorData::Join(join) = source.get(&ctx.query)
+        && matches!(join.join_type, JoinType::LeftMark { .. })
+    {
+        if !Evaluation::Skip.expr(join.on, &ctx.query)
+            || !safe.input(join.inner, &ctx.query)
+            || !mark_domain::total(join.inner, ctx)
+        {
+            return Ok(None);
+        }
+        source = join.outer;
+    }
+    // Building all bindings can evaluate a scalar before a sibling filter
+    // rejects its key. Repeatability alone does not rule out a new error.
+    if source != site.outer
+        && (site.join_type != JoinType::Single
+            || !Evaluation::Skip.input(source, &ctx.query)
+            || !Evaluation::Skip.expr(site.on, &ctx.query)
+            || !mark_domain::total(site.inner, ctx)
+            || !mark_domain::safe_consumers(site, ctx)?)
+    {
+        return Ok(None);
+    }
+    let outer_columns = available_columns_for(ctx, source)?;
     if free.is_empty()
         || !free
             .iter()
             .all(|key| outer_columns.contains(key) && identity_type(&key.get(&ctx.query).ty))
-        || !safe.input(site.outer, &ctx.query)
+        || !safe.input(source, &ctx.query)
         || !closed_tree(site.outer, ctx)?
         || !safe.expr(site.on, &ctx.query)
     {
@@ -124,7 +150,7 @@ pub(super) fn rewrite(
         .filter(|key| free.contains(key))
         .collect();
     super::dedup_columns(&mut outer_keys);
-    let domain = BindingDomain::new(site.outer, outer_keys.clone(), outer_keys, &mut ctx.query);
+    let domain = BindingDomain::new(source, outer_keys.clone(), outer_keys, &mut ctx.query);
     let mode = if site.join_type == JoinType::Single {
         Partition::Scalar
     } else {

@@ -3415,6 +3415,7 @@ version = "0.1.0"
 dependencies = [
  "anstyle",
  "arrow-schema 60.2.0",
+ "chrono",
  "fixedbitset",
  "optd-sketches",
  "serde",

@@ -98,7 +98,8 @@ fn optimizer_context_from_prepared_plan(
         from_logical_plan(plan, &mut ctx).map_err(|e| TryViaIrError::Failed(e.to_string()))?;
     ctx.set_root(root);
 
-    Ok(OptimizerContext::new(ctx, catalog))
+    // DataFusion's grouped and scalar SUM accumulators use add_wrapping.
+    Ok(OptimizerContext::new(ctx, catalog).with_wrapping_sum())
 }
 
 /// Returns the canonical optimizer pass pipeline used across all execution paths.
@@ -1306,6 +1307,150 @@ mod tests {
                 &[Some(3), None, Some(3)],
                 &[Some(3), Some(1), Some(1)],
             ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn correlated_aggregate_after_in_marks_preserves_unreachable_errors() {
+        let config = SessionConfig::new().with_target_partitions(1);
+        let runner = OptdRunner::new(SessionContext::new_with_config(config));
+        for sql in [
+            "CREATE TABLE l (k BIGINT)",
+            "INSERT INTO l VALUES (1), (2)",
+            "CREATE TABLE p (id BIGINT)",
+            "INSERT INTO p VALUES (1)",
+            "CREATE TABLE r (a BIGINT, v BIGINT)",
+            "INSERT INTO r VALUES (1, 1), (2, 0)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        let check = |batches: &[RecordBatch]| {
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].column(0).as_ref(), &Int64Array::from(vec![1]));
+        };
+        for (consumer, value, limit) in [
+            ("10/", "MAX(v)", " LIMIT 1"),
+            ("10/", "MAX(v)", ""),
+            ("", "MAX(10/v)", " LIMIT 1"),
+            ("", "MAX(10/v)", ""),
+            ("", "10/MAX(v)", ""),
+            ("", "SUM(10/v)", ""),
+            ("", "AVG(v)", ""),
+        ] {
+            let sql = format!(
+                "SELECT k FROM l WHERE k=1 AND k IN (SELECT id FROM p) \
+                 AND {consumer}(SELECT {value} FROM r WHERE a=k)>0{limit}"
+            );
+            check(
+                &runner
+                    .session
+                    .sql(&sql)
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await
+                    .unwrap(),
+            );
+            let plan = runner.parse_logical_plan(&sql).await.unwrap();
+            let ir = runner.optimized_ir_from_logical_plan(&plan).await.unwrap();
+            for physical in [true, false] {
+                let (_, batches, path) = runner
+                    .execute_optimized_ir_with_mode(&ir, physical)
+                    .await
+                    .unwrap();
+                if physical {
+                    assert_eq!(
+                        path,
+                        IrExecutionPath::PhysicalUnsupported("correlated join input".into())
+                    );
+                } else {
+                    assert_eq!(path, IrExecutionPath::Logical);
+                }
+                check(&batches);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn correlated_aggregate_preserves_mark_sibling_demand() {
+        let config = SessionConfig::new().with_target_partitions(1);
+        let runner = OptdRunner::new(SessionContext::new_with_config(config));
+        for sql in [
+            "CREATE TABLE t (x BIGINT)",
+            "INSERT INTO t VALUES (1), (0)",
+            "CREATE TABLE l (k BIGINT)",
+            "INSERT INTO l VALUES (1)",
+            "CREATE TABLE p (id BIGINT)",
+            "INSERT INTO p VALUES (1)",
+            "CREATE TABLE r (a BIGINT, v BIGINT)",
+            "INSERT INTO r VALUES (1, 0)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        let sql = "SELECT x FROM (SELECT x, 1/x AS y FROM t) AS tt WHERE x=1 AND y IN \
+                   (SELECT k FROM l WHERE k IN (SELECT id FROM p) AND k>(SELECT MAX(v) FROM r WHERE a=k))";
+        let check = |batches: &[RecordBatch]| {
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].column(0).as_ref(), &Int64Array::from(vec![1]));
+        };
+        let raw = runner
+            .session
+            .sql(sql)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        check(&raw);
+        let plan = runner.parse_logical_plan(sql).await.unwrap();
+        let ir = runner.optimized_ir_from_logical_plan(&plan).await.unwrap();
+        let (_, logical, path) = runner
+            .execute_optimized_ir_with_mode(&ir, false)
+            .await
+            .unwrap();
+        assert_eq!(path, IrExecutionPath::Logical);
+        check(&logical);
+        let (_, physical, path) = runner
+            .execute_optimized_ir_with_mode(&ir, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            path,
+            IrExecutionPath::PhysicalUnsupported("correlated join input".into())
+        );
+        check(&physical);
+
+        let safe = "SELECT x FROM t WHERE x=1 AND x IN \
+                    (SELECT k FROM l WHERE k IN (SELECT id FROM p) AND k>(SELECT MAX(v) FROM r WHERE a=k))";
+        let plan = runner.parse_logical_plan(safe).await.unwrap();
+        let ir = runner.optimized_ir_from_logical_plan(&plan).await.unwrap();
+        let (_, physical, path) = runner
+            .execute_optimized_ir_with_mode(&ir, true)
+            .await
+            .unwrap();
+        assert_eq!(path, IrExecutionPath::Physical);
+        check(&physical);
+    }
+
+    #[tokio::test]
+    async fn correlated_aggregate_after_in_marks_is_physical() {
+        let runner = physical_runner();
+        for sql in [
+            "CREATE TABLE stock (part BIGINT, supplier BIGINT, qty BIGINT)",
+            "INSERT INTO stock VALUES (1, 2, 5), (1, 2, 5), (1, 3, 5), (1, 4, 5), (2, 2, 5)",
+            "CREATE TABLE parts (id BIGINT)",
+            "INSERT INTO parts VALUES (1), (1), (NULL)",
+            "CREATE TABLE shipped (p BIGINT, s BIGINT, amount BIGINT)",
+            "INSERT INTO shipped VALUES (1, 2, 3), (1, 2, 4), (1, 3, 10), (2, 2, 1)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        assert_physical_int_rows(
+            &runner,
+            "SELECT supplier FROM stock WHERE part IN (SELECT id FROM parts) \
+             AND qty > (SELECT 0.5 * SUM(amount) FROM shipped WHERE p = part AND s = supplier)",
+            &[&[Some(2)], &[Some(2)]],
         )
         .await;
     }

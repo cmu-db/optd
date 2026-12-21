@@ -67,6 +67,40 @@ same-type equality between that key and a binding column in the input filters.
 The pass leaves grouped scalar queries with unproved multiplicity as `Single`.
 A free-column check alone does not prove scalar cardinality.
 
+When `IN` adds mark joins directly above the outer input, the domain can use
+just their left input. Each mark preserves every left row and adds only a
+marker. The original rows retain the marks for the `IN` test. This requires
+that no binding uses a marker and the entire outer tree is closed and
+repeatable. This shortcut applies only to scalar aggregates.
+
+A sibling filter can reject a key before the original scalar runs. Building
+all bindings can therefore expose an error even in a deterministic expression.
+The mark-domain check requires safe evaluation of the source, mark inputs,
+scalar filters, arguments and wrappers. It allows the usual skip-safe forms
+plus checked constant date bounds, literal prefix matches, non-distinct
+`SUM` of an `Int64` or `Decimal128` column when the backend guarantees wrapping
+addition, and floating-point scaling of these columns. DataFusion opts into
+wrapping `SUM` when it creates the optimizer context. Other backends default
+to rejecting this extra evaluation.
+
+The consumer can raise errors too. Unless the join is itself the root, the
+shortcut requires one selection that compares an outer column to the scalar
+once, then one projection that drops the scalar. Q20 compares available
+quantity converted to `Float64` with the scaled sum. Its two outer `IN` marks
+share the projection, not the scalar result. The pass installs a replacement
+on all paths to the same join in one step, so neither mark sees a partially
+rewritten input.
+
+Checking only the operators above the projection misses work on their other
+inputs. A change in demand can expose an error there even if the scalar is
+safe. The pass walks from the root to the scalar, checking every branch and
+visiting each shared operator once. Outside the separately checked scalar and
+its consumer filter, it requires repeatable scans, transparent projections,
+cross products, and marks, selections or sorts with safe expressions. It
+declines `LIMIT` and unfamiliar operators. A division in the scalar, its
+consumer or another input of an enclosing mark keeps the correlated join
+for logical execution.
+
 The domain can rescan the outer input and use a filtered nested loop for
 inequalities. The rewrite targets correctness, not a guaranteed speedup.
 

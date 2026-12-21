@@ -255,6 +255,196 @@ fn upper_equality_stays_above_the_fallible_scalar_filter() {
     );
 }
 
+fn marked_scalar(shape: Shape, stable: bool, division: bool) -> OptimizerContext {
+    let mut ctx = mixed_scope(shape);
+    let q = &mut ctx.query;
+    let OperatorData::Join(mut scalar) = q.root().unwrap().get(q).clone() else {
+        unreachable!()
+    };
+    let marker = ColumnData::new("matched", DataType::Boolean).add(q);
+    let key = ColumnData::new("key", DataType::Int64).add(q);
+    let inner = if stable {
+        q.add_repeatable_scan(TableRef::bare("parts"), vec![key])
+    } else {
+        q.add_scan(TableRef::bare("parts"), vec![key])
+    };
+    let one = ExprData::Literal(ScalarValue::Int64(1)).add(q);
+    let mut operand = ExprData::ColumnRef(key).add(q);
+    if division {
+        operand = ExprData::Binary {
+            op: BinaryOp::Divide,
+            left: one,
+            right: operand,
+        }
+        .add(q);
+    }
+    scalar.outer = OperatorData::Join(Join {
+        execution: Logical,
+        join_type: JoinType::LeftMark {
+            marker,
+            nullable: false,
+        },
+        outer: scalar.outer,
+        inner,
+        on: ExprData::Binary {
+            op: BinaryOp::Eq,
+            left: one,
+            right: operand,
+        }
+        .add(q),
+    })
+    .add(q);
+    let root = OperatorData::Join(scalar).add(q);
+    q.set_root(root);
+    ctx
+}
+
+#[test]
+fn binding_domain_requires_stable_mark_inputs_and_infallible_operands() {
+    for (shape, stable, division, expected) in [
+        (Shape::Equality, true, false, PassResult::Changed),
+        (Shape::Equality, false, false, PassResult::Unchanged),
+        (Shape::Equality, true, true, PassResult::Unchanged),
+        (Shape::AncestorOnly, true, false, PassResult::Unchanged),
+    ] {
+        let mut ctx = marked_scalar(shape, stable, division);
+        assert_eq!(
+            super::super::HolisticUnnesting.run(&mut ctx).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn marked_sum_requires_backend_overflow_guarantee() {
+    let mut ctx = marked_scalar(Shape::Equality, true, false);
+    let q = &mut ctx.query;
+    let OperatorData::Join(mut scalar) = q.root().unwrap().get(q).clone() else {
+        unreachable!()
+    };
+    let OperatorData::Aggregation(mut agg) = scalar.inner.get(q).clone() else {
+        unreachable!()
+    };
+    let key = available_columns_for(&mut ctx, agg.input).unwrap()[0];
+    let q = &mut ctx.query;
+    agg.aggregates[0].1 = AggregateExpr::Func {
+        func: crate::AggregateFunction::Sum,
+        arg: ExprData::ColumnRef(key).add(q),
+        distinct: false,
+    };
+    scalar.inner = OperatorData::Aggregation(agg).add(q);
+    let root = OperatorData::Join(scalar).add(q);
+    q.set_root(root);
+    let mut pass = super::super::HolisticUnnesting;
+    assert_eq!(pass.run(&mut ctx).unwrap(), PassResult::Unchanged);
+    assert_eq!(
+        pass.run(&mut ctx.with_wrapping_sum()).unwrap(),
+        PassResult::Changed
+    );
+}
+
+#[test]
+fn marked_scalar_must_not_escape_its_single_comparison() {
+    let mut ctx = marked_scalar(Shape::Equality, true, false);
+    let scalar = ctx.query.root().unwrap();
+    let columns = available_columns_for(&mut ctx, scalar).unwrap();
+    let [key, _, value] = columns[..] else {
+        panic!("unexpected scalar output")
+    };
+    let q = &mut ctx.query;
+    let key_ref = ExprData::ColumnRef(key).add(q);
+    let value_ref = ExprData::ColumnRef(value).add(q);
+    let compare = ExprData::Binary {
+        op: BinaryOp::Gt,
+        left: key_ref,
+        right: value_ref,
+    }
+    .add(q);
+    let filter = |input, predicate, q: &mut QueryContext| {
+        OperatorData::Selection(Selection {
+            execution: Logical,
+            input,
+            predicate,
+        })
+        .add(q)
+    };
+    let project = |input, q: &mut QueryContext| {
+        OperatorData::Projection(Projection {
+            execution: Logical,
+            input,
+            columns: vec![key],
+        })
+        .add(q)
+    };
+    let selected = filter(scalar, compare, q);
+    let safe = project(selected, q);
+    let duplicate = ExprData::Nary {
+        op: NaryOp::And,
+        exprs: vec![compare, compare],
+    }
+    .add(q);
+    let repeated = project(filter(scalar, duplicate, q), q);
+    let divide = ExprData::Binary {
+        op: BinaryOp::Divide,
+        left: key_ref,
+        right: value_ref,
+    }
+    .add(q);
+    let fallible = ExprData::Binary {
+        op: BinaryOp::Gt,
+        left: divide,
+        right: key_ref,
+    }
+    .add(q);
+    let upper = project(filter(selected, fallible, q), q);
+    let alternate = filter(scalar, fallible, q);
+    let limited = OperatorData::Limit(crate::Limit {
+        execution: Logical,
+        input: safe,
+        offset: 0,
+        fetch: Some(1),
+    })
+    .add(q);
+    let sibling_key = ColumnData::new("sibling", DataType::Int64).add(q);
+    let unstable = q.add_scan(TableRef::bare("volatile"), vec![sibling_key]);
+    let mark = |outer, inner, q: &mut QueryContext| {
+        OperatorData::Join(Join {
+            execution: Logical,
+            join_type: JoinType::LeftMark {
+                marker: ColumnData::new("matched", DataType::Boolean).add(q),
+                nullable: false,
+            },
+            outer,
+            inner,
+            on: ExprData::Literal(ScalarValue::Boolean(true)).add(q),
+        })
+        .add(q)
+    };
+    let shared = mark(safe, alternate, q);
+    let unstable_left = mark(mark(unstable, safe, q), safe, q);
+    let unstable_right = mark(safe, unstable, q);
+    for root in [
+        repeated,
+        upper,
+        shared,
+        limited,
+        unstable_left,
+        unstable_right,
+    ] {
+        ctx.query.set_root(root);
+        assert_eq!(
+            super::super::HolisticUnnesting.run(&mut ctx).unwrap(),
+            PassResult::Unchanged,
+            "{root:?}"
+        );
+    }
+    ctx.query.set_root(safe);
+    assert_eq!(
+        super::super::HolisticUnnesting.run(&mut ctx).unwrap(),
+        PassResult::Changed
+    );
+}
+
 #[test]
 fn does_not_publish_a_partial_rewrite_for_a_grouped_nested_scalar() {
     let mut ctx = mixed_scope(Shape::Grouped);
