@@ -9,6 +9,7 @@ pub use aggregate::{AggregateState, AggregateStateError};
 
 pub mod cost;
 pub mod plan_cost;
+pub mod postgres;
 pub use cost::{
     Cost, CostContext, CostError, CostModel, CostResult, ExecutionCost, InputEstimate, NodeEstimate,
 };
