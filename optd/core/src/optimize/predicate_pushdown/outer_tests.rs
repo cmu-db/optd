@@ -5,6 +5,9 @@ use crate::{
 };
 use arrow_schema::DataType;
 
+#[path = "inference_tests.rs"]
+mod inference_tests;
+
 fn scan(q: &mut QueryContext, name: &str) -> (Operator, Column) {
     let k = ColumnData::new("k", DataType::Int64).add(q);
     (q.add_repeatable_scan(TableRef::bare(name), vec![k]), k)
@@ -443,7 +446,7 @@ fn outer_reduction_routes_where_after_choosing_preserved_sides() {
         let on = binary(&mut q, BinaryOp::Eq, l, Some(r));
         let input = join(&mut q, before.clone(), a, b, on);
         let lp = binary(&mut q, BinaryOp::Gt, l, None);
-        let rp = binary(&mut q, BinaryOp::Eq, r, None);
+        let rp = binary(&mut q, BinaryOp::Gt, r, None);
         let root = wrap_selection(
             [left.then_some(lp), right.then_some(rp)]
                 .into_iter()
@@ -460,12 +463,12 @@ fn outer_reduction_routes_where_after_choosing_preserved_sides() {
         if left {
             expect_filter(&q, j.outer, a, lp)
         } else {
-            assert_eq!(j.outer, a)
+            inference_tests::expect_bound(&q, j.outer, a, l, BinaryOp::Gt)
         }
         if right {
             expect_filter(&q, j.inner, b, rp)
         } else {
-            assert_eq!(j.inner, b)
+            inference_tests::expect_bound(&q, j.inner, b, r, BinaryOp::Gt)
         }
     }
 }

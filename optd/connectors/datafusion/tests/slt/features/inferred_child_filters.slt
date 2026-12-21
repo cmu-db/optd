@@ -1,0 +1,37 @@
+statement ok
+CREATE TABLE ia (k BIGINT);
+
+statement ok
+CREATE TABLE ib (k BIGINT);
+
+statement ok
+CREATE TABLE ic (k BIGINT);
+
+statement ok
+INSERT INTO ia VALUES (1),(2),(3),(NULL);
+
+statement ok
+INSERT INTO ib VALUES (1),(1),(2),(NULL);
+
+statement ok
+INSERT INTO ic VALUES (1);
+
+query II
+SELECT ia.k,ib.k FROM ia LEFT JOIN ib ON ia.k=ib.k WHERE ia.k>=3;
+----
+3	NULL
+
+query I
+SELECT ia.k FROM ia LEFT JOIN ib ON ia.k=ib.k LEFT JOIN ic ON ib.k=ic.k WHERE ic.k=1;
+----
+1
+1
+
+query II rowsort
+SELECT ia.k,ib.k FROM ia LEFT JOIN ib ON ia.k=ib.k AND ib.k=1;
+----
+1	1
+1	1
+2	NULL
+3	NULL
+NULL	NULL

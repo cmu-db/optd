@@ -178,7 +178,15 @@ predicates against the resulting join type without swapping inputs or replacing 
 
 A two-input WHERE condition can join the ON conditions only for INNER. A preserved-side ON
 condition must not filter out preserved rows. The pass does not reduce semi, anti, single, or
-mark joins. It does not infer new predicates across equality keys.
+mark joins.
+
+For ordinary `=` between same-type Int32, Int64 or Date32 columns on opposite inputs, the
+pass copies direct `=`, `<`, `<=`, `>` and `>=` literal filters to the other key. The literal
+must have the column's exact type. INNER copies in both directions. LEFT copies only left to
+right and RIGHT only right to left. FULL, special joins and null-safe keys do not infer filters.
+Original filters and key equalities remain. The pass recognizes reversed comparisons and follows
+column handles through projections, renames and preserved join inputs. A copied filter can reject
+NULLs on a lower outer join, so inference and reduction share the same fixpoint.
 
 DataFusion import records the original output nullability in result order. If a rewrite proves
 an output field non-null, both bridges restore the promised nullable field with a same-type

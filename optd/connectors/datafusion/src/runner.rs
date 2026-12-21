@@ -1124,6 +1124,8 @@ mod tests {
         assert_eq!(rows, expected, "{sql}");
     }
 
+    mod predicate_inference_tests;
+
     #[tokio::test]
     async fn join_residual_is_physical() {
         let runner = correlated_aggregate_runner().await;

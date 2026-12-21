@@ -7,6 +7,8 @@ use crate::{
     optimize::{OperatorRewrite, OptimizeResult, Pass, Rewrite},
 };
 
+mod bounds;
+
 pub struct PredicatePushdown;
 
 impl Pass for PredicatePushdown {
@@ -112,7 +114,13 @@ impl OperatorRewrite for PredicatePushdown {
         }
 
         if original == join_type && !on_changed && push_outer.is_empty() && push_inner.is_empty() {
-            return Ok(Rewrite::Keep);
+            let OperatorData::Join(join) = op.get(&ctx.query).clone() else {
+                return Ok(Rewrite::Keep);
+            };
+            (push_outer, push_inner) = bounds::infer(&join, &outer_cols, &inner_cols, ctx);
+            if push_outer.is_empty() && push_inner.is_empty() {
+                return Ok(Rewrite::Keep);
+            }
         }
 
         let new_outer = wrap_selection(push_outer, outer, &mut ctx.query);
@@ -167,10 +175,10 @@ fn push_through_columns(
                 return Rewrite::Keep;
             };
             if !used.iter().all(|c| {
-                rewrite
-                    .repr
-                    .get(c)
-                    .is_some_and(|source| available.contains(source))
+                rewrite.repr.get(c).is_some_and(|source| {
+                    available.contains(source)
+                        && ctx.query.column(*source).ty == ctx.query.column(*c).ty
+                })
             }) {
                 return Rewrite::Keep;
             }
