@@ -118,8 +118,9 @@ selections, projections, column-reference maps, renames, output markers, and sin
 `COUNT(*)`, `SUM`, and `MIN` calls supported by the cost model. A filter directly on a scan can
 use a serial, non-covering unique B-tree probe for an exact Boolean, Int32, Int64, or Date32
 literal equality conjunct. Search keeps the filter and ignores probes under `OR`, probes without
-a measured tree height, and repeated probes without sufficient total heap pages. It does not
-parameterize probes, swap join sides, or run joins in workers.
+a measured tree height, and repeated probes without sufficient total heap pages. If the heap page,
+index page, or index row estimate is below one, search skips that probe and keeps sequential
+scans available. Search does not parameterize probes, swap join sides, or run joins in workers.
 
 One comparison is one node estimate, including child alternatives and repeated inner searches.
 `comparison_budget` defaults to 2,000,000 and cannot raise that cap. Search stops before the next

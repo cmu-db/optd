@@ -20,10 +20,9 @@ impl Search<'_> {
         let Some(indexes) = pg.unique_btrees.get(&scan.table) else {
             return Ok(());
         };
-        if loops > 1.0
-            && pg
-                .total_table_pages
-                .is_none_or(|pages| pages < pg.relations[&scan.table].pages)
+        let heap_pages = pg.relations[&scan.table].pages;
+        if heap_pages < 1.0
+            || (loops > 1.0 && pg.total_table_pages.is_none_or(|pages| pages < heap_pages))
         {
             return Ok(());
         }
@@ -52,7 +51,11 @@ impl Search<'_> {
             .collect();
         for (clause, key, column) in bounds {
             for (name, index) in indexes {
-                if index.tree_height.is_none() || index.column != column.get(self.query).name {
+                if index.tree_height.is_none()
+                    || index.pages < 1.0
+                    || index.rows < 1.0
+                    || index.column != column.get(self.query).name
+                {
                     continue;
                 }
                 let path = BTreeScan {
