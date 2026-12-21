@@ -205,8 +205,13 @@ left SEMI. Left ANTI with an empty right input returns its left input. LEFT and 
 an empty preserved side; FULL requires both sides empty. Otherwise the join still produces
 unmatched rows. Mark and single joins stay in place.
 
-DataFusion import records the output names and nullability in result order. Both bridges apply
-them directly when `Output` wraps a zero-row `ConstScan`. Column handles alone can lose SQL aliases. If a rewrite proves
+A folded scan records the non-null fields of the replaced schema on its own operator handle.
+For a filter, this is the input schema, before the filter rejects NULLs. This lets a retained map
+infer the nullability of its expressions. An outer join can still null-extend the same column.
+
+DataFusion import records names, qualifiers and nullability in result order. Both bridges apply
+them directly when `Output` wraps a zero-row `ConstScan`. A projected alias can remove the
+source qualifier, while two fields with the same name can have different qualifiers. If a rewrite proves
 an output field non-null, both bridges restore the promised nullable field with a same-type
 `TRY_CAST` at export. This output contract does not supply facts to the optimizer.
 

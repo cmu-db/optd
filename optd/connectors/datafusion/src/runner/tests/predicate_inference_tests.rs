@@ -16,7 +16,7 @@ async fn fixture() -> OptdRunner {
     runner
 }
 
-async fn assert_empty_schema(sql: &str) {
+async fn schema_fixture() -> OptdRunner {
     let runner = physical_runner();
     for ddl in [
         "CREATE TABLE t (k BIGINT NOT NULL)",
@@ -26,6 +26,11 @@ async fn assert_empty_schema(sql: &str) {
     ] {
         runner.execute_sql(ddl).await.unwrap();
     }
+    runner
+}
+
+async fn assert_empty_schema(sql: &str) {
+    let runner = schema_fixture().await;
     let logical = runner.parse_logical_plan(sql).await.unwrap();
     let expected = logical.schema();
     let plan = runner
@@ -84,6 +89,43 @@ async fn empty_schema_preserves_nullable_and_qualified_columns() {
     assert_empty_schema("SELECT t.k,u.k FROM t JOIN u ON t.k=u.k WHERE t.k>1 AND t.k<=1").await;
     assert_empty_schema("SELECT u.k,t.k FROM u LEFT JOIN t ON t.k=u.k WHERE u.k>1 AND u.k<=1")
         .await;
+}
+
+#[tokio::test]
+async fn empty_schema_non_null_match_key_is_still_null_extended() {
+    let runner = schema_fixture().await;
+    let sql = "SELECT t.k FROM u LEFT JOIN t ON u.k=t.k AND t.k>1 AND t.k<=1";
+    let logical = runner.parse_logical_plan(sql).await.unwrap();
+    let plan = runner
+        .optimized_ir_from_logical_plan(&logical)
+        .await
+        .unwrap();
+    let q = &plan.query;
+    let mut op = q.root().unwrap();
+    loop {
+        match op.get(q) {
+            OperatorData::Output(o) => op = o.input,
+            OperatorData::Projection(p) => op = p.input,
+            OperatorData::Join(j) if j.join_type == JoinType::LeftOuter => {
+                assert!(matches!(j.inner.get(q), OperatorData::ConstScan(s) if s.rows.is_empty()));
+                break;
+            }
+            _ => panic!("{}", q.pretty()),
+        }
+    }
+    for (schema, batches) in [
+        runner.execute_physical_ir(&plan).await.unwrap(),
+        runner.execute_logical_ir(&plan).await.unwrap(),
+    ] {
+        assert_eq!(schema.fields(), logical.schema().fields());
+        assert!(schema.field(0).is_nullable());
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+        assert!(
+            batches
+                .iter()
+                .all(|b| b.column(0).null_count() == b.num_rows())
+        );
+    }
 }
 
 #[tokio::test]

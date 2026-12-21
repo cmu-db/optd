@@ -581,6 +581,8 @@ pub(crate) fn const_scan_schema(
             |root| matches!(root.get(ctx), OperatorData::Output(out) if out.input == op),
         );
     let names = ctx.output_names();
+    let qualifiers = ctx.output_qualifiers();
+    let non_null = ctx.empty_non_null_columns(op);
     let nullable = ctx.output_nullability();
     let width = const_scan.columns.len();
     let qualified_fields = const_scan
@@ -588,11 +590,17 @@ pub(crate) fn const_scan_schema(
         .iter()
         .enumerate()
         .map(|(i, column)| {
+            let field_nullable = if output && nullable.len() == width {
+                nullable[i]
+            } else {
+                !non_null.contains(column)
+            };
             let column = ctx.column(*column);
-            let qualifier = column
-                .qualifier
-                .as_ref()
-                .map(|q| TableReference::bare(q.as_str()));
+            let qualifier = if output && qualifiers.len() == width {
+                qualifiers[i].as_ref().map(optd_table_ref_to_df)
+            } else {
+                column.qualifier.as_deref().map(TableReference::bare)
+            };
             (
                 qualifier,
                 Arc::new(Field::new(
@@ -602,7 +610,7 @@ pub(crate) fn const_scan_schema(
                         &column.name
                     },
                     column.ty.clone(),
-                    !output || nullable.len() != width || nullable[i],
+                    field_nullable,
                 )),
             )
         })

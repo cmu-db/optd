@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ConstScan, Execution};
+use crate::ColumnNullability;
 
 pub(super) fn fold(op: Operator, ctx: &mut OptimizerContext) -> Option<Rewrite> {
     use JoinType::*;
@@ -50,11 +50,19 @@ pub(super) fn fold(op: Operator, ctx: &mut OptimizerContext) -> Option<Rewrite> 
         return None;
     }
     let columns = ctx.analyses.get::<AvailableColumns>(q, op).ok()?;
-    let replacement = OperatorData::ConstScan(ConstScan {
-        execution: Execution::Logical,
-        columns,
-        rows: vec![],
-    })
-    .add(&mut ctx.query);
-    Some(Rewrite::Replace(replacement))
+    // A filter preserves its input schema even if it rejects every NULL.
+    let schema_source = match op.get(q) {
+        OperatorData::Selection(s) => s.input,
+        _ => op,
+    };
+    let non_null = ctx
+        .analyses
+        .get::<ColumnNullability>(q, schema_source)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(c, nullable)| (!nullable).then_some(c))
+        .collect();
+    Some(Rewrite::Replace(
+        ctx.query.add_empty_scan(columns, non_null),
+    ))
 }

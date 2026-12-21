@@ -1257,7 +1257,15 @@ fn output_column_nullability(
 ) -> AnalysisResult<Vec<(Column, bool)>> {
     match operator.get(ctx) {
         OperatorData::Scan(data) => scan_column_nullability(data, analyses),
-        OperatorData::TableFunction(_) | OperatorData::ConstScan(_) => Ok(analyses
+        OperatorData::ConstScan(scan) => {
+            let non_null = ctx.empty_non_null_columns(operator);
+            Ok(scan
+                .columns
+                .iter()
+                .map(|&c| (c, !non_null.contains(&c)))
+                .collect())
+        }
+        OperatorData::TableFunction(_) => Ok(analyses
             .get::<CreatedColumns>(ctx, operator)?
             .into_iter()
             .map(|column| (column, true))

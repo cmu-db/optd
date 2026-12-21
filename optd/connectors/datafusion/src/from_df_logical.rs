@@ -150,6 +150,12 @@ pub fn from_logical_plan(plan: &LogicalPlan, ctx: &mut QueryContext) -> FromDFRe
         .iter()
         .map(|field| (field.name().clone(), field.is_nullable()))
         .unzip();
+    ctx.set_output_qualifiers(
+        plan.schema()
+            .iter()
+            .map(|(q, _)| q.map(df_table_ref_to_optd))
+            .collect(),
+    );
     ctx.set_output_names(names);
     ctx.set_output_nullability(nullable);
     Ok(OperatorData::Output(Output {

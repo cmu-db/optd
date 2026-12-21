@@ -19,6 +19,53 @@ fn expect_empty(q: &QueryContext, op: Operator, columns: &[Column]) {
 }
 
 #[test]
+fn empty_schema_survives_reordering_and_does_not_strengthen_nullable_fields() {
+    use crate::{Catalog, ColumnNullability, MemoryCatalog, Projection};
+    use arrow_schema::{Field, Schema};
+    use std::sync::Arc;
+    let catalog = Arc::new(MemoryCatalog::new("memory", "public"));
+    let table = TableRef::bare("t");
+    catalog
+        .create_table(
+            table.clone(),
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("k", DataType::Int64, true),
+            ])),
+            None,
+        )
+        .unwrap();
+    let mut q = QueryContext::new();
+    let id = ColumnData::new("id", DataType::Int64).add(&mut q);
+    let k = ColumnData::new("k", DataType::Int64).add(&mut q);
+    let scan = q.add_repeatable_scan(table, vec![id, k]);
+    let low = binary(&mut q, BinaryOp::Gt, k, None);
+    let high = binary(&mut q, BinaryOp::LtEq, k, None);
+    let input = wrap_selection(vec![low, high], scan, &mut q);
+    let root = OperatorData::Projection(Projection {
+        execution: Execution::Logical,
+        input,
+        columns: vec![k, id],
+    })
+    .add(&mut q);
+    q.set_root(root);
+    let mut ctx = OptimizerContext::new(q, catalog.clone());
+    let mut pm = PassManager::with_max_iterations(6);
+    pm.add_pass(OperatorRewriteAdaptor::new(PredicatePushdown));
+    pm.run(&mut ctx).unwrap();
+    let q = ctx.query;
+    #[cfg(feature = "serde")]
+    let q: QueryContext = serde_json::from_str(&serde_json::to_string(&q).unwrap()).unwrap();
+    let result = q.root().unwrap();
+    expect_empty(&q, result, &[k, id]);
+    let mut analyses = crate::AnalysisContext::new(catalog);
+    assert_eq!(
+        analyses.get::<ColumnNullability>(&q, result).unwrap(),
+        vec![(k, true), (id, false)]
+    );
+}
+
+#[test]
 fn keyed_count_is_empty_but_scalar_count_survives() {
     let mut q = QueryContext::new();
     let (a, l) = scan(&mut q, "a");

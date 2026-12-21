@@ -816,6 +816,16 @@ pub struct QueryContext {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     output_names: Vec<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    output_qualifiers: Vec<Option<TableRef>>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")
+    )]
+    empty_non_null: std::collections::HashMap<Operator, Vec<Column>>,
     #[cfg_attr(feature = "serde", serde(skip))]
     repeatable_scans: std::collections::HashSet<Operator>,
 }
@@ -942,6 +952,8 @@ impl QueryContext {
             columns: Vec::new(),
             output_nullability: Vec::new(),
             output_names: Vec::new(),
+            output_qualifiers: Vec::new(),
+            empty_non_null: Default::default(),
             repeatable_scans: Default::default(),
         }
     }
@@ -951,6 +963,33 @@ impl QueryContext {
         let id = Operator(self.operators.len());
         self.operators.push(operator);
         id
+    }
+
+    pub(crate) fn add_empty_scan(
+        &mut self,
+        columns: Vec<Column>,
+        non_null: Vec<Column>,
+    ) -> Operator {
+        let op = self.add_operator(OperatorData::ConstScan(ConstScan {
+            execution: Execution::Logical,
+            columns,
+            rows: Vec::new(),
+        }));
+        if !non_null.is_empty() {
+            self.empty_non_null.insert(op, non_null);
+        }
+        op
+    }
+
+    /// Fields known non-null in the schema replaced by this zero-row scan.
+    /// The same column handle may be nullable above an outer join.
+    pub fn empty_non_null_columns(&self, op: Operator) -> &[Column] {
+        match op.get(self) {
+            OperatorData::ConstScan(s) if s.rows.is_empty() => {
+                self.empty_non_null.get(&op).map_or(&[], Vec::as_slice)
+            }
+            _ => &[],
+        }
     }
 
     /// Appends an expression and returns its handle.
@@ -1021,6 +1060,16 @@ impl QueryContext {
     /// Returns imported field names in result order, or an empty slice if absent.
     pub fn output_names(&self) -> &[String] {
         &self.output_names
+    }
+
+    /// Records imported result qualifiers in order. An alias can remove a source qualifier.
+    pub fn set_output_qualifiers(&mut self, qualifiers: Vec<Option<TableRef>>) {
+        self.output_qualifiers = qualifiers;
+    }
+
+    /// Returns imported result qualifiers, or an empty slice if absent.
+    pub fn output_qualifiers(&self) -> &[Option<TableRef>] {
+        &self.output_qualifiers
     }
 
     /// Records the imported output fields' nullability in result order. Logical rewrites
