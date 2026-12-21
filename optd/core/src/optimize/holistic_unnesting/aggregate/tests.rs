@@ -4,23 +4,52 @@ use crate::{
     TableRef, optimize::QueryPass,
 };
 
-fn mixed_scope(grouped: bool) -> OptimizerContext {
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    Equality,
+    Grouped,
+    NullSafe,
+    Disjunction,
+    NullSupplying,
+}
+
+fn mixed_scope(shape: Shape) -> OptimizerContext {
     let mut q = QueryContext::new();
     let [l, t, b, u, v, count, total] = ["l", "t", "b", "u", "v", "count", "total"]
         .map(|name| ColumnData::new(name, DataType::Int64).add(&mut q));
     let outer = q.add_repeatable_scan(TableRef::bare("l"), vec![l]);
     let middle = q.add_repeatable_scan(TableRef::bare("t"), vec![t, b]);
     let inner = q.add_repeatable_scan(TableRef::bare("u"), vec![u, v]);
-    let mut eq = |left, right| {
+    let on = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut q);
+    let inner = if matches!(shape, Shape::NullSupplying) {
+        let key = ColumnData::new("other", DataType::Int64).add(&mut q);
+        let other = q.add_repeatable_scan(TableRef::bare("other"), vec![key]);
+        OperatorData::Join(Join {
+            execution: Logical,
+            join_type: JoinType::LeftOuter,
+            outer: other,
+            inner,
+            on,
+        })
+        .add(&mut q)
+    } else {
+        inner
+    };
+    let mut compare = |left, op, right| {
         ExprData::Binary {
-            op: BinaryOp::Eq,
+            op,
             left: ExprData::ColumnRef(left).add(&mut q),
             right: ExprData::ColumnRef(right).add(&mut q),
         }
         .add(&mut q)
     };
-    let left_filter = eq(t, l);
-    let exprs = vec![eq(u, l), eq(v, b)];
+    let left_filter = compare(t, BinaryOp::Eq, l);
+    let op = if matches!(shape, Shape::NullSafe) {
+        BinaryOp::IsNotDistinctFrom
+    } else {
+        BinaryOp::Eq
+    };
+    let exprs = vec![compare(u, op, l), compare(b, BinaryOp::Eq, v)];
     let middle = OperatorData::Selection(Selection {
         execution: Logical,
         input: middle,
@@ -31,7 +60,11 @@ fn mixed_scope(grouped: bool) -> OptimizerContext {
         execution: Logical,
         input: inner,
         predicate: ExprData::Nary {
-            op: NaryOp::And,
+            op: if matches!(shape, Shape::Disjunction) {
+                NaryOp::Or
+            } else {
+                NaryOp::And
+            },
             exprs,
         }
         .add(&mut q),
@@ -40,7 +73,7 @@ fn mixed_scope(grouped: bool) -> OptimizerContext {
     let inner = OperatorData::Aggregation(Aggregation {
         execution: Logical,
         input: inner,
-        keys: if grouped {
+        keys: if matches!(shape, Shape::Grouped) {
             key_exprs(&[u], &mut q)
         } else {
             vec![]
@@ -54,7 +87,6 @@ fn mixed_scope(grouped: bool) -> OptimizerContext {
         columns: vec![count],
     })
     .add(&mut q);
-    let on = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut q);
     let joined = OperatorData::Join(Join {
         execution: Logical,
         join_type: JoinType::Single,
@@ -95,7 +127,7 @@ fn mixed_scope(grouped: bool) -> OptimizerContext {
 
 #[test]
 fn rebases_nested_left_before_partitioning_and_closes_every_input() {
-    let mut ctx = mixed_scope(false);
+    let mut ctx = mixed_scope(Shape::Equality);
     let original = ctx.query.root().unwrap();
     let visible = ctx
         .analyses
@@ -126,11 +158,50 @@ fn rebases_nested_left_before_partitioning_and_closes_every_input() {
 
 #[test]
 fn does_not_publish_a_partial_rewrite_for_a_grouped_nested_scalar() {
-    let mut ctx = mixed_scope(true);
+    let mut ctx = mixed_scope(Shape::Grouped);
     let original = ctx.query.root();
     assert_eq!(
         super::super::HolisticUnnesting.run(&mut ctx).unwrap(),
         PassResult::Unchanged
     );
     assert_eq!(ctx.query.root(), original);
+}
+
+#[test]
+fn only_local_equalities_avoid_the_nested_match_domain() {
+    for (shape, substituted) in [
+        (Shape::Equality, true),
+        (Shape::NullSafe, false),
+        (Shape::Disjunction, false),
+        (Shape::NullSupplying, false),
+    ] {
+        let mut ctx = mixed_scope(shape);
+        assert_eq!(
+            super::super::HolisticUnnesting.run(&mut ctx).unwrap(),
+            PassResult::Changed
+        );
+        let mut inputs = vec![ctx.query.root().unwrap()];
+        let mut nested = Vec::new();
+        while let Some(input) = inputs.pop() {
+            let op = input.get(&ctx.query);
+            if let OperatorData::Aggregation(agg) = op
+                && agg.keys.len() == 2
+                && !agg.aggregates.is_empty()
+            {
+                nested.push(agg.input.get(&ctx.query));
+            }
+            inputs.extend(op.inputs());
+        }
+        assert_eq!(nested.len(), 1, "{shape:?}");
+        if substituted {
+            assert!(
+                matches!(nested[0], OperatorData::Selection(sel) if matches!(sel.input.get(&ctx.query), OperatorData::Scan(_)))
+            );
+        } else {
+            assert!(
+                matches!(nested[0], OperatorData::Join(join) if join.join_type == JoinType::Inner),
+                "{shape:?}"
+            );
+        }
+    }
 }

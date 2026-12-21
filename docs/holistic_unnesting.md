@@ -84,6 +84,15 @@ aggregate per pair and joins it back to the **ungrouped** intermediate rows
 by null-safe identity. Two identical `t` rows share one nested result but
 still contribute twice to the parent count.
 
+For a nested scan with a direct, same-type `=` conjunct for every binding,
+the pass can group by distinct local representatives instead of attaching
+the domain before grouping. For example, `u.b = t.b AND u.k = l.k` gives
+`(u.b, u.k)`. The rewritten comparisons `u.b = u.b AND u.k = u.k` still
+reject nulls. The seed still uses the actual domain. This can evaluate extra
+local groups, so the pass restricts substitution to safe expressions and
+aggregates. It does not infer representatives from `OR`, null-safe equality,
+or a join input.
+
 ## Limits and verification
 
 The pass does not push a correlation through a null-supplying join or across a

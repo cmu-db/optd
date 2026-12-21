@@ -238,7 +238,8 @@ fn partition(
         };
         inner_columns.contains(column)
             && (matches!(mode, Partition::Relation)
-                || fixed_by_binding(*column, &domain.keys, &predicates, &ctx.query))
+                || direct_equalities(*column, &predicates, &ctx.query)
+                    .any(|(_, other)| domain.keys.contains(&other)))
     }) || !aggregate.aggregates.iter().all(|(column, expr)| {
         safe.aggregate(expr, &ctx.query)
             && (!scalar || !is_count_aggregate(expr) || zero(*column, &ctx.query).is_some())
@@ -252,6 +253,28 @@ fn partition(
             return Ok(None);
         };
         result
+    } else if matches!(mode, Partition::Nested)
+        && matches!(inner.get(&ctx.query), OperatorData::Scan(_))
+        && predicates
+            .iter()
+            .all(|expr| Evaluation::Skip.expr(*expr, &ctx.query))
+        && aggregate
+            .aggregates
+            .iter()
+            .all(|(_, expr)| Evaluation::Skip.aggregate(expr, &ctx.query))
+        && let Some(keys) = local_representatives(domain, &inner_columns, &predicates, &ctx.query)
+    {
+        // Keep the rewritten equality: x = x still rejects NULL. The seed
+        // restricts these local groups to the actual bindings afterwards.
+        let query = &mut ctx.query;
+        let predicate = make_and(predicates, query);
+        let rows = OperatorData::Selection(crate::Selection {
+            execution: crate::Execution::Logical,
+            predicate: column_rewrite(&domain.keys, &keys).rewrite_expr(predicate, query),
+            input: inner,
+        })
+        .add(query);
+        (rows, keys)
     } else {
         let (bindings, keys) = domain.representatives(&mut ctx.query);
         let rows = join_matches(
@@ -491,33 +514,57 @@ fn identity_type(ty: &DataType) -> bool {
     )
 }
 
-fn fixed_by_binding(
+fn direct_equalities<'a>(
     key: Column,
-    bindings: &[Column],
-    predicates: &[Expr],
-    query: &QueryContext,
-) -> bool {
+    predicates: &'a [Expr],
+    query: &'a QueryContext,
+) -> impl Iterator<Item = (BinaryOp, Column)> + 'a {
     predicates
         .iter()
         .flat_map(|predicate| split_conjuncts(*predicate, query))
-        .any(|expr| {
+        .filter_map(move |expr| {
             let ExprData::Binary {
-                op: BinaryOp::Eq | BinaryOp::IsNotDistinctFrom,
+                op: op @ (BinaryOp::Eq | BinaryOp::IsNotDistinctFrom),
                 left,
                 right,
             } = expr.get(query)
             else {
-                return false;
+                return None;
             };
             let (ExprData::ColumnRef(left), ExprData::ColumnRef(right)) =
                 (left.get(query), right.get(query))
             else {
-                return false;
+                return None;
             };
-            ((*left == key && bindings.contains(right))
-                || (*right == key && bindings.contains(left)))
-                && left.get(query).ty == right.get(query).ty
+            if left.get(query).ty != right.get(query).ty {
+                return None;
+            }
+            if *left == key {
+                Some((*op, *right))
+            } else if *right == key {
+                Some((*op, *left))
+            } else {
+                None
+            }
         })
+}
+
+fn local_representatives(
+    domain: &BindingDomain,
+    columns: &[Column],
+    predicates: &[Expr],
+    query: &QueryContext,
+) -> Option<Vec<Column>> {
+    let mut reps = Vec::new();
+    for key in &domain.keys {
+        let (_, rep) = direct_equalities(*key, predicates, query)
+            .find(|(op, column)| *op == BinaryOp::Eq && columns.contains(column))?;
+        if reps.contains(&rep) {
+            return None;
+        }
+        reps.push(rep);
+    }
+    Some(reps)
 }
 
 fn zero(column: Column, query: &QueryContext) -> Option<ScalarValue> {
