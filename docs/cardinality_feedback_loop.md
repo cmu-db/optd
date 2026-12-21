@@ -1,9 +1,11 @@
 # Cardinality Feedback Loop
 
-This documents the first `EXPLAIN ANALYZE` comparison run after
-`EXPLAIN`/`ANALYZE` wrappers started routing their child plans through optd.
+This records the first comparison after `EXPLAIN` and `ANALYZE` wrappers routed child plans
+through optd. In the [current runner](optimizer.md#datafusion-pipeline), `explain_optimizer_json`
+traces optd, but SQL `EXPLAIN ANALYZE` executes through DataFusion. For estimates and actuals on
+optd subtrees, see the [cardinality regression guide](cardinality_regression.md).
 
-## Current Result
+## Original Results
 
 Command shape:
 
@@ -40,10 +42,8 @@ Slow completed JOB queries:
 - `29b`: 9.2s
 - `16b`: 4.5s
 
-The join and scan counts matched for every completed query. That means the
-`EXPLAIN ANALYZE` path is now using the optd-produced plan shape closely enough
-for CE feedback. Remaining error is mainly cardinality-estimation quality, not
-fallback to native DataFusion planning.
+The join and scan counts matched for every completed query in that run. Matching counts alone
+cannot establish that two plans used the same join order or execution path.
 
 ## Comparison Method
 
@@ -62,7 +62,7 @@ projection, aggregate, repartition, and coalesce nodes, and DataFusion may add
 runtime filters. The useful signal is whether CE is off by stable orders of
 magnitude on the same logical shape.
 
-## Reusable Procedure
+## Reproducing the Comparison
 
 Inputs for a dataset:
 
@@ -71,17 +71,8 @@ Inputs for a dataset:
 - a per-query timeout;
 - a dataset label.
 
-Procedure:
-
-```sh
-cargo build --release -p optd-datafusion --bin optd-cli
-
-# For each SQL query:
-# 1. SELECT explain_optimizer_json('<sql>');
-# 2. EXPLAIN ANALYZE <sql>;
-# 3. write one TSV row with estimates, metrics, plan-shape counts, duration,
-#    and timeout/error status.
-```
+Build `optd-cli` as [shown above](#original-results). For each query, follow the
+[comparison method](#comparison-method) and record one TSV row, including timeouts and errors.
 
 Suggested output columns:
 
@@ -150,7 +141,7 @@ Special handling:
 
 ## Feedback Loop
 
-Use this as the CardinalityEstimationV1 regression loop:
+The original CardinalityEstimationV1 checklist was:
 
 - [x] Support `EXPLAIN`/`EXPLAIN ANALYZE` wrappers without native fallback.
 - [x] Run TPC-H and JOB once and record current baseline.

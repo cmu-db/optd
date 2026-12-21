@@ -9,9 +9,6 @@ equality-filter, and skewed equijoin estimates. See
 [`statistics_architecture.md`](statistics_architecture.md) for the separation between logical facts
 and estimator policy.
 
-It should use `HypergraphOf` for join groups so cardinality estimation, join-tree normalization, and
-join ordering share predicate splitting and relation classification.
-
 The analysis should return both a point estimate and conservative bounds. The
 point estimate feeds costing; bounds preserve derivation facts such as
 `distinct <= frequency <= rows`.
@@ -86,12 +83,9 @@ values by the resulting row estimate.
 
 ## Join Estimation
 
-Join estimation should be shared between `CardinalityEstimationV1` and
-`JoinOrdering`.
-
-`HypergraphOf` provides the join group. The estimator can infer connecting edges
-from `left_nodes`, `right_nodes`, and the hypergraph; `edge_indices` should not
-be part of the public statistics API.
+[Join ordering](join_ordering_design.md#cost-model) builds candidate operators from connecting
+hyperedges. The estimator reads each candidate's inputs, join type, and predicate directly from the
+IR. It does not look up a join group through `HypergraphOf`.
 
 Equivalent-column information is important. Equality predicates create equivalence classes, and
 under a join-containment assumption the estimator can use one NDV for the whole class instead of
@@ -125,9 +119,8 @@ at most one equality selectivity per new equivalence-class connection.
 ## JoinOrdering Integration
 
 `JoinOrdering` asks its `CostModel` to cost each DP candidate. The default model obtains an owned
-`CardinalityProfile` through the same cached analysis used by the rest of the optimizer. Join
-predicates already split into hypergraph edges can call the pre-flattened conjunct entry point,
-avoiding repeated expression-tree traversal.
+`CardinalityProfile` through the same cached analysis used by the rest of the optimizer. The
+estimator flattens the candidate's join predicate into conjuncts before estimating selectivity.
 
 Outer joins deliberately do not carry equality knowledge across their null-supplying boundary:
 left outer joins retain only left-input classes, right outer joins retain only right-input classes,

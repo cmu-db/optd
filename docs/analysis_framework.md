@@ -2,124 +2,49 @@
 
 ## Goal
 
-Provide a uniform interface for demand-driven query analyses over the `optd` IR.
-Analyses are invoked through a single `AnalysisContext::get` entry point and may use any
-internal computation strategy — recursive bottom-up, top-down via `ParentOf`, whole-plan
-traversal, or catalog lookups.
+Use `analyses.get::<A>(ctx, op)` to request an analysis of one operator. The analysis decides
+whether to inspect inputs, walk parents, traverse the whole plan, or consult the catalog.
+The [traits, registry, and tests](../optd/core/src/analysis.rs) live in `optd-core`.
 
 ## Core Traits
 
-### `Analyzable`
-
-The umbrella trait. Every analysis implements this.
-
-```rust
-pub trait Analyzable: 'static {
-    type Value: Clone;
-
-    fn get(
-        ctx: &QueryContext,
-        analyses: &mut AnalysisContext,
-        op: Operator,
-    ) -> AnalysisResult<Self::Value>;
-}
-```
-
-`get` is the only method callers ever invoke. The analysis decides internally how to compute
-and whether to cache.
-
-### `OperatorAnalysis`
-
-A subtrait for analyses that compute a value per operator. Provides `compute` as the
-computation entry point. `get` is typically implemented by calling `compute` and optionally
-memoizing the result.
-
-```rust
-pub trait OperatorAnalysis: Analyzable {
-    fn compute(
-        op: Operator,
-        ctx: &QueryContext,
-        analyses: &mut AnalysisContext,
-    ) -> AnalysisResult<Self::Value>;
-}
-```
-
-### `AnalysisContext`
-
-The single entry point for all analyses.
-
-```rust
-impl AnalysisContext {
-    pub fn get<A: Analyzable>(
-        &mut self,
-        ctx: &QueryContext,
-        op: Operator,
-    ) -> AnalysisResult<A::Value>;
-}
-```
+- `Analyzable` defines the result type `Value` and the `get` method that `AnalysisContext::get`
+  calls. An analysis need not store state.
+- `AnalysisContext` owns the catalog, cardinality settings, query-local column sketches, and a
+  registry of analysis instances. `registry_entry` creates an instance on first use, keyed by type.
+- `Analysis` lets the registry downcast an instance and clear its cache. The internal
+  `CachedAnalysis` trait provides `get_cached` for analyses that compute one value per handle.
+  `OperatorAnalysisState` tracks both cached values and computations in progress. If `get_cached`
+  encounters the same analysis and operator recursively, it returns `AnalysisError::CyclicDependency`.
 
 ## Computation Strategies
 
 ### Bottom-up (synthesized)
 
-The analysis calls `analyses.get` on its operator's inputs recursively. Results flow from
-leaves to root. Memoization per operator handle is safe under the append-only invariant —
-an operator's payload never changes, so its bottom-up value is stable forever.
-
-Examples: `AvailableColumns`, `CreatedColumns`, `ColumnNullability`, `FreeColumns`,
-`LogicalFactsAnalysis`, and `CardinalityEstimationV1`.
+A bottom-up analysis can request results for its inputs. For example, `AvailableColumns` combines
+input columns for an inner join. The [append-only invariant](optimizer.md#append-only-invariant)
+keeps the subtree under an existing handle stable, even when a rewrite replaces it in the active
+plan. Results that also depend on statistics require the same analysis inputs.
 
 ### Top-down (inherited)
 
-The analysis uses `analyses.get::<ParentOf>` to walk from the operator up to the root,
-collecting the ancestor chain, then folds the inherited context downward along that path.
+An operator can have several parents when the plan shares a subtree. Use
+`analyses.get::<ParentsOf>(ctx, op)` to get a `Vec<Operator>` of immediate parents. The vector
+is empty for the root, an unreachable operator, or a query without a root.
 
-```rust
-fn compute(op, ctx, analyses) -> AnalysisResult<Self::Value> {
-    let mut path = vec![op];
-    let mut cursor = op;
-    while let Some(parent) = analyses.get::<ParentOf>(ctx, cursor)? {
-        path.push(parent);
-        cursor = parent;
-    }
-    path.reverse(); // root first
-    let mut value = Self::root_value(path[0], ctx);
-    for ancestor in &path[1..] {
-        value = Self::transfer(*ancestor, &value, ctx, analyses);
-    }
-    Ok(value)
-}
-```
-
-Cost is O(depth) per call. If many operators need the value, the analysis can cache the
-full map on first call.
-
-Example: `DemandedColumns` (future).
-
-### `ParentOf` analysis
-
-`ParentOf` is a first-class analysis that returns the immediate parent of an operator in
-the current reachable plan. It builds and caches a full parent map on first call.
-
-```rust
-analyses.get::<ParentOf>(ctx, op) -> AnalysisResult<Option<Operator>>
-```
-
-Returns `None` for the root. Returns `Some(parent)` for all other reachable operators.
-
-The parent map is keyed on the root operator at time of computation. If the root changes
-(due to a rewrite), the cache is stale and must be cleared via `analyses.clear()`.
+`ParentsOf` builds a `ParentIndex` for the reachable plan on demand. It checks the root on each
+lookup and rebuilds the index when the root changes. No manual `clear()` is needed for that change.
+For an example that walks multiple parent paths, see [`JoinGroupOf`](query_hypergraph.md#hypergraph-construction).
 
 ## Caching Policy
 
-Each analysis owns its caching. The framework does not mandate or provide a cache.
-
-- Bottom-up analyses typically memoize per operator handle using `OperatorAnalysisState`.
-- Top-down analyses may cache a full `HashMap<Operator, Value>` keyed on the root.
-- Analyses that are cheap to recompute may skip caching entirely.
-
-Under the append-only invariant, bottom-up cache entries for existing handles are always
-valid. Top-down cache entries are valid until the reachable root changes.
+- `AnalysisContext::clear` clears registered caches but keeps the instances, catalog, cardinality
+  settings, and base sketches. Installing column sketches or changing the validated cardinality
+  settings clears derived results.
+- `fork()` creates a fresh registry with the same analysis inputs. Likewise, `PlannedQuery::analyze`
+  starts with fresh caches and the inputs retained by `OptimizerContext::into_planned_query`.
+- `CardinalityEstimationV1` shares cached profiles internally through `Arc`. Its public `get`
+  returns an owned `CardinalityProfile`.
 
 `LogicalFactsAnalysis` keeps estimator-independent value lineage and predicate constraints separate
 from cardinality policy. `CardinalityEstimationV1` consumes those facts, catalog key relationships,
@@ -130,8 +55,5 @@ contracts.
 
 ## Future: Indexed Representation
 
-For large plans with many incremental rewrites (e.g. Cascades exploration), a link-cut
-tree over the reachable operator tree would support O(log n) parent, ancestor, and path
-queries with O(log n) edge updates as rewrites redirect inputs. This is out of scope for
-the current heuristic-rewrite optimizer but is the right data structure for a full
-cost-based planner.
+The original design considered a link-cut tree for incremental updates to a tree-shaped plan.
+The current `ParentIndex` instead supports shared inputs and rebuilds from the root.
