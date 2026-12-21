@@ -65,8 +65,10 @@ pub(super) fn safe_consumers(
     let mut parents = HashMap::<Operator, Vec<Operator>>::new();
     let mut seen = HashSet::new();
     let mut stack = vec![root];
+    // Cut only at the scalar itself: its inputs have separate domain checks.
+    // Every other edge, including both sides of every enclosing mark, matters.
     while let Some(op) = stack.pop() {
-        if seen.insert(op) {
+        if op != site.join && seen.insert(op) {
             for input in op.get(q).inputs() {
                 parents.entry(input).or_default().push(op);
                 stack.push(input);
@@ -121,27 +123,20 @@ pub(super) fn safe_consumers(
         compared = true;
     }
 
-    // Check demand boundaries on every path above the projection, including
-    // both uses of a shared IN input. Do not cross LIMIT or unknown operators.
-    seen.clear();
-    stack.push(*project);
-    while let Some(op) = stack.pop() {
-        if !seen.insert(op) {
-            continue;
-        }
-        if !safe_ancestor(op, q) {
-            return Ok(false);
-        }
-        if let Some(uses) = parents.get(&op) {
-            stack.extend(uses);
-        }
-    }
-    Ok(compared)
+    // The filter was proved above. All other reachable work must be safe
+    // even when a different join order changes which batches get pulled.
+    Ok(compared
+        && seen
+            .into_iter()
+            .all(|op| op == *filter || safe_context_node(op, q)))
 }
 
-fn safe_ancestor(op: Operator, q: &QueryContext) -> bool {
+fn safe_context_node(op: Operator, q: &QueryContext) -> bool {
     match op.get(q) {
-        OperatorData::Projection(_) | OperatorData::Output(_) => true,
+        OperatorData::Scan(_) => q.is_repeatable_scan(op),
+        OperatorData::CrossProduct(_) | OperatorData::Projection(_) | OperatorData::Output(_) => {
+            true
+        }
         OperatorData::Sort(sort) => sort.keys.iter().all(|k| Evaluation::Skip.expr(k.expr, q)),
         OperatorData::Join(j) => {
             matches!(j.join_type, JoinType::LeftMark { .. }) && Evaluation::Skip.expr(j.on, q)

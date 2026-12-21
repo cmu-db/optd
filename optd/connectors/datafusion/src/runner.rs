@@ -1418,6 +1418,17 @@ mod tests {
             IrExecutionPath::PhysicalUnsupported("correlated join input".into())
         );
         check(&physical);
+
+        let safe = "SELECT x FROM t WHERE x=1 AND x IN \
+                    (SELECT k FROM l WHERE k IN (SELECT id FROM p) AND k>(SELECT MAX(v) FROM r WHERE a=k))";
+        let plan = runner.parse_logical_plan(safe).await.unwrap();
+        let ir = runner.optimized_ir_from_logical_plan(&plan).await.unwrap();
+        let (_, physical, path) = runner
+            .execute_optimized_ir_with_mode(&ir, true)
+            .await
+            .unwrap();
+        assert_eq!(path, IrExecutionPath::Physical);
+        check(&physical);
     }
 
     #[tokio::test]

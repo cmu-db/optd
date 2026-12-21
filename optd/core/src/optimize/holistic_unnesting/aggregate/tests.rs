@@ -398,17 +398,6 @@ fn marked_scalar_must_not_escape_its_single_comparison() {
     .add(q);
     let upper = project(filter(selected, fallible, q), q);
     let alternate = filter(scalar, fallible, q);
-    let shared = OperatorData::Join(Join {
-        execution: Logical,
-        join_type: JoinType::LeftMark {
-            marker: ColumnData::new("other", DataType::Boolean).add(q),
-            nullable: false,
-        },
-        outer: safe,
-        inner: alternate,
-        on: ExprData::Literal(ScalarValue::Boolean(true)).add(q),
-    })
-    .add(q);
     let limited = OperatorData::Limit(crate::Limit {
         execution: Logical,
         input: safe,
@@ -416,7 +405,32 @@ fn marked_scalar_must_not_escape_its_single_comparison() {
         fetch: Some(1),
     })
     .add(q);
-    for root in [repeated, upper, shared, limited] {
+    let sibling_key = ColumnData::new("sibling", DataType::Int64).add(q);
+    let unstable = q.add_scan(TableRef::bare("volatile"), vec![sibling_key]);
+    let mark = |outer, inner, q: &mut QueryContext| {
+        OperatorData::Join(Join {
+            execution: Logical,
+            join_type: JoinType::LeftMark {
+                marker: ColumnData::new("matched", DataType::Boolean).add(q),
+                nullable: false,
+            },
+            outer,
+            inner,
+            on: ExprData::Literal(ScalarValue::Boolean(true)).add(q),
+        })
+        .add(q)
+    };
+    let shared = mark(safe, alternate, q);
+    let unstable_left = mark(mark(unstable, safe, q), safe, q);
+    let unstable_right = mark(safe, unstable, q);
+    for root in [
+        repeated,
+        upper,
+        shared,
+        limited,
+        unstable_left,
+        unstable_right,
+    ] {
         ctx.query.set_root(root);
         assert_eq!(
             super::super::HolisticUnnesting.run(&mut ctx).unwrap(),

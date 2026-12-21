@@ -87,10 +87,19 @@ The consumer can raise errors too. Unless the join is itself the root, the
 shortcut requires one selection that compares an outer column to the scalar
 once, then one projection that drops the scalar. Q20 compares available
 quantity converted to `Float64` with the scaled sum. Its two outer `IN` marks
-share the projection, not the scalar result. The pass checks every reachable
-parent path above that projection and declines unknown operators, `LIMIT`,
-and unproved expressions. Both `MAX(10 / v)` and `10 / (SELECT MAX(v) ...)`
-therefore retain the correlated join for logical execution.
+share the projection, not the scalar result. The pass installs a replacement
+on all paths to the same join in one step, so neither mark sees a partially
+rewritten input.
+
+Checking only the operators above the projection misses work on their other
+inputs. A change in demand can expose an error there even if the scalar is
+safe. The pass walks from the root to the scalar, checking every branch and
+visiting each shared operator once. Outside the separately checked scalar and
+its consumer filter, it requires repeatable scans, transparent projections,
+cross products, and marks, selections or sorts with safe expressions. It
+declines `LIMIT` and unfamiliar operators. A division in the scalar, its
+consumer or another input of an enclosing mark keeps the correlated join
+for logical execution.
 
 The domain can rescan the outer input and use a filtered nested loop for
 inequalities. The rewrite targets correctness, not a guaranteed speedup.

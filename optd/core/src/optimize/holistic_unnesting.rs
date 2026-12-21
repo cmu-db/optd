@@ -47,8 +47,12 @@ fn run_holistic_unnesting(ctx: &mut OptimizerContext) -> OptimizeResult<PassResu
 
         for site in &sites {
             let accessing = access_index.accessing(site.join);
-            if let Some(rewrite) = rewrite_target_join(root, site, accessing, ctx)? {
-                ctx.query.set_root(rewrite);
+            if let Some(rewrite) = rewrite_target_join(site, accessing, ctx)? {
+                // Both IN marks can share the same scalar consumer. Publish the
+                // validated replacement on every path before rediscovering sites.
+                ctx.rewrites.replace(site.join, rewrite);
+                let rebuilt = super::materialize_reachable_rewrites(root, ctx);
+                ctx.query.set_root(rebuilt);
                 ctx.analyses.clear();
                 changed = true;
                 progressed = true;
@@ -344,38 +348,24 @@ fn dedup_columns(columns: &mut Vec<Column>) {
 }
 
 fn rewrite_target_join(
-    op: Operator,
     site: &DependentJoinSite,
     accessing: &[Operator],
     ctx: &mut OptimizerContext,
 ) -> OptimizeResult<Option<Operator>> {
-    if op == site.join {
-        if let Some(rewritten) = aggregate::rewrite(site, ctx)? {
-            return Ok(Some(rewritten));
-        }
-        let OperatorData::Join(join) = site.join.get(&ctx.query).clone() else {
-            return Ok(None);
-        };
-        if matches!(join.join_type, JoinType::Single) {
-            return Ok(None);
-        }
-        let mut state = UnnestingState::for_site(site);
-        if let Some(op) = try_simple_elimination(site, join, &mut state, ctx)? {
-            return Ok(Some(op));
-        }
-        return finish_when_accessing_empty(site, accessing, &mut state, ctx);
+    if let Some(rewritten) = aggregate::rewrite(site, ctx)? {
+        return Ok(Some(rewritten));
     }
-
-    let mut changed = false;
-    let rebuilt = op.get(&ctx.query).clone().try_map_inputs(|input| {
-        if changed {
-            return Ok(input);
-        }
-        let rewritten = rewrite_target_join(input, site, accessing, ctx)?;
-        changed = rewritten.is_some();
-        Ok(rewritten.unwrap_or(input))
-    })?;
-    Ok(changed.then(|| rebuilt.add(&mut ctx.query)))
+    let OperatorData::Join(join) = site.join.get(&ctx.query).clone() else {
+        return Ok(None);
+    };
+    if matches!(join.join_type, JoinType::Single) {
+        return Ok(None);
+    }
+    let mut state = UnnestingState::for_site(site);
+    if let Some(op) = try_simple_elimination(site, join, &mut state, ctx)? {
+        return Ok(Some(op));
+    }
+    finish_when_accessing_empty(site, accessing, &mut state, ctx)
 }
 
 fn try_simple_elimination(
