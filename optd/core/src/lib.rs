@@ -103,8 +103,7 @@ pub enum OperatorData {
     Projection(Projection),
     /// Marks the final query output.
     Output(Output),
-    /// Renames the output of its input under a new qualifier.
-    /// Corresponds to SQL `(subquery) AS alias` or `table AS alias`.
+    /// Renames output fields, optionally introducing a table qualifier.
     Rename(Rename),
     /// Produces constant rows from literal expressions.
     ConstScan(ConstScan),
@@ -360,10 +359,10 @@ pub struct Output {
     pub input: Operator,
 }
 
-/// Renames the output of its input under a new qualifier.
+/// Renames output fields, optionally introducing a table qualifier.
 ///
 /// `defs` maps each renamed column handle to the original column it replaces:
-/// `(renamed, original)`. The `alias` is the new table qualifier.
+/// `(renamed, original)`. An empty `alias` leaves the renamed fields unqualified.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Rename {
@@ -2573,7 +2572,11 @@ impl OperatorDisplayFormat for Rename {
     fn format(&self, formatter: &QueryFormatter<'_>) -> OperatorDisplay {
         OperatorDisplay {
             kind: "rename".to_string(),
-            title: format!("ρ Rename({})", self.alias),
+            title: if self.alias.is_empty() {
+                "ρ Rename".into()
+            } else {
+                format!("ρ Rename({})", self.alias)
+            },
             fields: vec![display_list_field(
                 "defs",
                 self.defs.iter().map(|(renamed, original)| {

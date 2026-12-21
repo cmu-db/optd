@@ -522,10 +522,12 @@ fn convert_operator_inner(
                     expr.alias(renamed_name)
                 })
                 .collect::<Vec<_>>();
-            Ok(LogicalPlanBuilder::from(input)
-                .project(exprs)?
-                .alias(r.alias.as_str())?
-                .build()?)
+            let projected = LogicalPlanBuilder::from(input).project(exprs)?;
+            if r.alias.is_empty() {
+                Ok(projected.build()?)
+            } else {
+                Ok(projected.alias(r.alias.as_str())?.build()?)
+            }
         }
 
         OperatorData::TableFunction(_) => Err(ToDFError::Unsupported("TableFunction".into())),

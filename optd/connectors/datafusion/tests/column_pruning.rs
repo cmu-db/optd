@@ -26,8 +26,6 @@ async fn optimize(session: &SessionContext, sql: &str) -> PlannedQuery {
     let mut q = QueryContext::new();
     let root = from_logical_plan(&original, &mut q).unwrap();
     q.set_root(root);
-    // Import normalizes COUNT(*) to count(Int64(1)). Compare the same
-    // bridge before and after optimization, including its field names.
     let before = PlannedQuery::new(q.clone(), catalog.clone());
     let expected = to_logical_plan(&before, session).await.unwrap();
     let mut ctx = OptimizerContext::new(q, catalog);
@@ -204,6 +202,12 @@ async fn check_root_names(select: &str, names: &[&str], expected_sql: &str) {
         direct.as_ref().err()
     );
     let logical = logical.unwrap();
+    assert!(
+        logical
+            .schema()
+            .iter()
+            .all(|(qualifier, _)| qualifier.is_none())
+    );
     let direct = direct.unwrap();
     let expected = session
         .sql(expected_sql)

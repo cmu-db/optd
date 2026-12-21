@@ -204,7 +204,10 @@ impl<'a> Exporter<'a> {
             _ if !data.is_logical() => Err(SubstraitError::UnsupportedRel("physical operator")),
             OperatorData::Output(output) => self.export_operator(output.input),
             OperatorData::Scan(scan) => self.export_scan(scan),
-            OperatorData::Projection(projection) => self.export_projection(projection),
+            OperatorData::Projection(projection) => {
+                let input = self.export_operator(projection.input)?;
+                Self::export_projection(input, projection.columns.clone())
+            }
             OperatorData::Selection(selection) => self.export_selection(selection),
             OperatorData::Map(map) => self.export_map(map),
             OperatorData::TableFunction(table_function) => {
@@ -215,7 +218,15 @@ impl<'a> Exporter<'a> {
             OperatorData::Sort(sort) => self.export_sort(sort),
             OperatorData::Limit(limit) => self.export_limit(limit),
             OperatorData::Aggregation(aggregation) => self.export_aggregation(aggregation),
-            OperatorData::Rename(r) => self.export_operator(r.input),
+            OperatorData::Rename(rename) => {
+                let mut input = self.export_operator(rename.input)?;
+                let (outputs, sources): (Vec<_>, Vec<_>) = rename.defs.iter().copied().unzip();
+                if input.columns != sources {
+                    input = Self::export_projection(input, sources)?;
+                }
+                input.columns = outputs;
+                Ok(input)
+            }
             OperatorData::ConstScan(_) => Err(SubstraitError::UnsupportedRel("ConstScan")),
         }
     }
@@ -240,12 +251,10 @@ impl<'a> Exporter<'a> {
     }
 
     fn export_projection(
-        &mut self,
-        projection: &Projection,
+        input: ExportedRelation,
+        columns: Vec<Column>,
     ) -> Result<ExportedRelation, SubstraitError> {
-        let input = self.export_operator(projection.input)?;
-        let output_mapping = projection
-            .columns
+        let output_mapping = columns
             .iter()
             .map(|column| {
                 input
@@ -267,10 +276,7 @@ impl<'a> Exporter<'a> {
                 advanced_extension: None,
             }))),
         };
-        Ok(ExportedRelation {
-            rel,
-            columns: projection.columns.clone(),
-        })
+        Ok(ExportedRelation { rel, columns })
     }
 
     fn export_selection(
@@ -2078,36 +2084,31 @@ impl Converter {
     }
 
     fn apply_root_names(&mut self, relation: &mut Relation, names: &[String]) {
-        let mut computations = Vec::new();
-        for (column, name) in relation.columns.iter_mut().zip(names) {
+        if relation
+            .columns
+            .iter()
+            .zip(names)
+            .all(|(column, name)| self.ctx.column(*column).name == *name)
+        {
+            return;
+        }
+        // Bind all names simultaneously: a swap must never expose both the
+        // original and the renamed fields in the same intermediate schema.
+        let mut defs = Vec::with_capacity(relation.columns.len());
+        for (i, column) in relation.columns.iter_mut().enumerate() {
             let source = self.ctx.column(*column);
-            if source.name == *name {
-                continue;
-            }
-            // A root alias must not change which provider field a scan reads.
-            if self.ctx.scans().any(|scan| scan.columns.contains(column)) {
-                let alias = ColumnData::new(name, source.ty.clone()).add(&mut self.ctx);
-                let value = ExprData::ColumnRef(*column).add(&mut self.ctx);
-                computations.push((alias, value));
-                *column = alias;
-            } else {
-                self.ctx.columns[column.0].name = name.clone();
-            }
+            let name = names.get(i).unwrap_or(&source.name);
+            let output = ColumnData::new(name, source.ty.clone()).add(&mut self.ctx);
+            defs.push((output, *column));
+            *column = output;
         }
-        if !computations.is_empty() {
-            let input = OperatorData::Map(Map {
-                execution: crate::Execution::Logical,
-                computations,
-                input: relation.operator,
-            })
-            .add(&mut self.ctx);
-            relation.operator = OperatorData::Projection(Projection {
-                execution: crate::Execution::Logical,
-                columns: relation.columns.clone(),
-                input,
-            })
-            .add(&mut self.ctx);
-        }
+        relation.operator = OperatorData::Rename(crate::Rename {
+            execution: crate::Execution::Logical,
+            alias: String::new(),
+            defs,
+            input: relation.operator,
+        })
+        .add(&mut self.ctx);
     }
 
     fn expr_output_type(&self, expr: &Expression) -> Result<Option<DataType>, SubstraitError> {
@@ -2922,6 +2923,34 @@ mod tests {
             }
             plan = to_plan(&q).unwrap();
         }
+    }
+
+    #[test]
+    fn narrowed_rename_exports_the_original_field_ordinal() {
+        let catalog = two_column_catalog();
+        let mut q = QueryContext::new();
+        let input = q
+            .add_scan_from_catalog(catalog.as_ref(), TableRef::bare("t"))
+            .unwrap();
+        let b = q.scans().next().unwrap().columns[1];
+        let alias = ColumnData::new("a", DataType::Int64).add(&mut q);
+        let root = OperatorData::Rename(crate::Rename {
+            execution: crate::Execution::Logical,
+            alias: "r".into(),
+            defs: vec![(alias, b)],
+            input,
+        })
+        .add(&mut q);
+        q.set_root(root);
+        let imported = from_plan_with_catalog(&to_plan(&q).unwrap(), catalog.clone()).unwrap();
+        let mut analyses = imported.analyze(catalog);
+        let root = imported.root().unwrap();
+        let out = analyses
+            .get::<crate::AvailableColumns>(&imported, root)
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(imported.column(out[0]).name, "a");
+        assert_eq!(imported.column(out[0]).ty, DataType::Int64);
     }
 
     #[test]
@@ -3820,14 +3849,16 @@ mod tests {
         let OperatorData::Output(output) = ctx.operator(root) else {
             panic!("root should be output")
         };
-        let OperatorData::Projection(proj) = ctx.operator(output.input) else {
-            panic!("output should project the alias")
+        let OperatorData::Rename(rename) = ctx.operator(output.input) else {
+            panic!("expected a root rename")
         };
         let scan = ctx.scans().next().unwrap();
         assert_eq!(scan.table, TableRef::bare("users"));
-        assert_eq!(ctx.column(scan.columns[0]).name, "id");
-        assert_eq!(ctx.column(proj.columns[0]).name, "user_id");
-        assert_eq!(ctx.column(proj.columns[0]).ty, DataType::Int64);
+        let (alias, source) = rename.defs[0];
+        assert_eq!(source, scan.columns[0]);
+        assert_eq!(ctx.column(source).name, "id");
+        assert_eq!(ctx.column(alias).name, "user_id");
+        assert_eq!(ctx.column(alias).ty, DataType::Int64);
     }
 
     #[test]
