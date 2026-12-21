@@ -70,8 +70,17 @@ A free-column check alone does not prove scalar cardinality.
 When `IN` adds mark joins directly above the outer input, the domain can use
 just their left input. Each mark preserves every left row and adds only a
 marker. The original rows retain the marks for the `IN` test. This requires
-that no binding uses a marker, the mark predicates are safe to skip, and the
-right inputs are repeatable. The entire outer tree must still be closed.
+that no binding uses a marker and the entire outer tree is closed and
+repeatable. This shortcut applies only to scalar aggregates.
+
+A sibling filter can reject a key before the original scalar runs. Building
+all bindings can therefore expose an error even in a deterministic expression.
+The mark-domain check requires safe evaluation of the source, mark inputs,
+scalar filters, arguments and wrappers. It allows the usual skip-safe forms
+plus checked constant date bounds, literal prefix matches, non-distinct
+`SUM` of an `Int64` or `Decimal128` column (DataFusion uses wrapping addition),
+and floating-point scaling of these columns. An unproved expression such as
+`MAX(10 / v)` leaves the correlated join for logical execution.
 
 The domain can rescan the outer input and use a filtered nested loop for
 inequalities. The rewrite targets correctness, not a guaranteed speedup.

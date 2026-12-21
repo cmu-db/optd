@@ -257,12 +257,13 @@ fn upper_equality_stays_above_the_fallible_scalar_filter() {
 
 #[test]
 fn binding_domain_requires_stable_mark_inputs_and_infallible_operands() {
-    for (stable, division, expected) in [
-        (true, false, PassResult::Changed),
-        (false, false, PassResult::Unchanged),
-        (true, true, PassResult::Unchanged),
+    for (shape, stable, division, expected) in [
+        (Shape::Equality, true, false, PassResult::Changed),
+        (Shape::Equality, false, false, PassResult::Unchanged),
+        (Shape::Equality, true, true, PassResult::Unchanged),
+        (Shape::AncestorOnly, true, false, PassResult::Unchanged),
     ] {
-        let mut ctx = mixed_scope(Shape::Equality);
+        let mut ctx = mixed_scope(shape);
         let q = &mut ctx.query;
         let OperatorData::Join(mut scalar) = q.root().unwrap().get(q).clone() else {
             unreachable!()

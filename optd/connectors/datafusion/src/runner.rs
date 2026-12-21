@@ -1330,6 +1330,8 @@ mod tests {
             ("MAX(10/v)", " LIMIT 1"),
             ("MAX(10/v)", ""),
             ("10/MAX(v)", ""),
+            ("SUM(10/v)", ""),
+            ("AVG(v)", ""),
         ] {
             let sql = format!(
                 "SELECT k FROM l WHERE k=1 AND k IN (SELECT id FROM p) \
@@ -1353,9 +1355,9 @@ mod tests {
                     .await
                     .unwrap();
                 if physical {
-                    assert!(
-                        matches!(path, IrExecutionPath::PhysicalUnsupported(_)),
-                        "{path:?}"
+                    assert_eq!(
+                        path,
+                        IrExecutionPath::PhysicalUnsupported("correlated join input".into())
                     );
                 } else {
                     assert_eq!(path, IrExecutionPath::Logical);

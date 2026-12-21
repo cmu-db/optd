@@ -1,0 +1,125 @@
+//! Extra evaluation allowed when deriving bindings below a mark join.
+
+use arrow_schema::DataType;
+use chrono::{Months, NaiveDate};
+
+use crate::{
+    AggregateExpr, AggregateFunction, BinaryOp, Expr, ExprData, JoinType, Operator, OperatorData,
+    QueryContext, ScalarValue, optimize::subquery_safety::Evaluation,
+};
+
+use super::split_conjuncts;
+
+/// The ordinary partition checks still prove scalar cardinality and closure.
+/// Here every expression must also be safe on keys the original filter can reject.
+pub(super) fn total(input: Operator, q: &QueryContext) -> bool {
+    match input.get(q) {
+        OperatorData::Projection(p) => total(p.input, q),
+        OperatorData::Rename(r) => total(r.input, q),
+        OperatorData::Map(m) => {
+            m.computations
+                .iter()
+                .all(|(_, e)| Evaluation::Skip.expr(*e, q) || float_scale(*e, q))
+                && total(m.input, q)
+        }
+        OperatorData::Selection(s) => {
+            split_conjuncts(s.predicate, q).into_iter().all(|e| {
+                Evaluation::Skip.expr(e, q) || date_comparison(e, q) || literal_prefix(e, q)
+            }) && total(s.input, q)
+        }
+        OperatorData::Aggregation(a) => {
+            a.keys.is_empty() && a.aggregates.iter().all(|(_, agg)| {
+                Evaluation::Skip.aggregate(agg, q)
+                    // DataFusion uses wrapping addition for these SUM accumulators.
+                    || matches!(agg, AggregateExpr::Func { func: AggregateFunction::Sum, arg, distinct: false }
+                        if numeric_column(*arg, q))
+            }) && total(a.input, q)
+        }
+        OperatorData::Join(j) if j.join_type == JoinType::Single => {
+            Evaluation::Skip.expr(j.on, q) && total(j.outer, q) && total(j.inner, q)
+        }
+        _ => Evaluation::Skip.input(input, q),
+    }
+}
+
+fn numeric_column(expr: Expr, q: &QueryContext) -> bool {
+    matches!(expr.get(q), ExprData::ColumnRef(c) if matches!(c.get(q).ty, DataType::Int64 | DataType::Decimal128(..)))
+}
+
+fn float_scale(expr: Expr, q: &QueryContext) -> bool {
+    matches!(expr.get(q), ExprData::Binary { op: BinaryOp::Multiply, left, right }
+        if matches!(left.get(q), ExprData::Literal(ScalarValue::Float64(_)))
+        && matches!(right.get(q), ExprData::Cast { expr, ty: DataType::Float64 } if numeric_column(*expr, q)))
+}
+
+fn date_comparison(expr: Expr, q: &QueryContext) -> bool {
+    let ExprData::Binary {
+        op: BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq,
+        left,
+        right,
+    } = expr.get(q)
+    else {
+        return false;
+    };
+    if !matches!(left.get(q), ExprData::ColumnRef(c) if c.get(q).ty == DataType::Date32) {
+        return false;
+    }
+    let (date, months) = match right.get(q) {
+        ExprData::Binary {
+            op: BinaryOp::Add,
+            left,
+            right,
+        } => {
+            let ExprData::Literal(ScalarValue::IntervalMonthDayNano {
+                months,
+                days: 0,
+                nanoseconds: 0,
+            }) = right.get(q)
+            else {
+                return false;
+            };
+            (*left, *months)
+        }
+        _ => (*right, 0),
+    };
+    let ExprData::Cast {
+        expr,
+        ty: DataType::Date32,
+    } = date.get(q)
+    else {
+        return false;
+    };
+    let ExprData::Literal(ScalarValue::Utf8(text)) = expr.get(q) else {
+        return false;
+    };
+    text.len() == 10
+        && months >= 0
+        && text.parse::<NaiveDate>().is_ok_and(|date| {
+            date.to_string() == *text
+                && date
+                    .checked_add_months(Months::new(months as u32))
+                    .is_some()
+        })
+}
+
+fn literal_prefix(expr: Expr, q: &QueryContext) -> bool {
+    let ExprData::Like {
+        expr,
+        pattern,
+        case_insensitive: false,
+        ..
+    } = expr.get(q)
+    else {
+        return false;
+    };
+    let ExprData::Cast {
+        expr: pattern,
+        ty: DataType::Utf8View,
+    } = pattern.get(q)
+    else {
+        return false;
+    };
+    matches!(expr.get(q), ExprData::ColumnRef(c) if c.get(q).ty == DataType::Utf8View)
+        && matches!(pattern.get(q), ExprData::Literal(ScalarValue::Utf8(text))
+            if text.strip_suffix('%').is_some_and(|prefix| !prefix.contains(['%', '_', '\\'])))
+}
