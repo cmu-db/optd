@@ -21,9 +21,9 @@ use datafusion_sqllogictest::{
 };
 use optd_catalog::query_history::QueryStatus;
 use optd_core::{
-    Catalog, ExprSimplify, HolisticUnnesting, JoinOrdering, JoinTreeNormalize, MarkJoinToSemiJoin,
-    OperatorRewriteAdaptor, OptimizerContext, PassManager, PlannedQuery, PredicatePushdown,
-    ProjectionElimination, QueryContext, QueryFormatConfig, SubqueryToJoin,
+    Catalog, ColumnPruning, ExprSimplify, HolisticUnnesting, JoinOrdering, JoinTreeNormalize,
+    MarkJoinToSemiJoin, OperatorRewriteAdaptor, OptimizerContext, PassManager, PlannedQuery,
+    PredicatePushdown, ProjectionElimination, QueryContext, QueryFormatConfig, SubqueryToJoin,
 };
 use sea_orm::DatabaseConnection;
 use sqllogictest::{AsyncDB, DBOutput};
@@ -112,6 +112,7 @@ pub fn default_pass_manager() -> PassManager {
     pm.add_pass(JoinTreeNormalize::new());
     pm.add_pass(OperatorRewriteAdaptor::new(ProjectionElimination));
     pm.add_pass(JoinOrdering::new());
+    pm.add_pass(ColumnPruning);
     pm
 }
 

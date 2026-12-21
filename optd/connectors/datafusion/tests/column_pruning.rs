@@ -1,0 +1,196 @@
+use std::sync::Arc;
+
+use datafusion::{
+    arrow::{array::Int64Array, datatypes::DataType, record_batch::RecordBatch},
+    physical_plan::collect,
+    prelude::SessionContext,
+};
+use optd_core::{
+    Catalog, ColumnData, MemoryCatalog, OptimizerContext, PassResult, PlannedQuery, QueryContext,
+    TableRef,
+};
+use optd_datafusion::{
+    from_df_logical::from_logical_plan, runner::default_pass_manager,
+    to_df_logical::to_logical_plan, to_df_physical::to_physical_plan,
+};
+
+async fn optimize(session: &SessionContext, sql: &str) -> PlannedQuery {
+    let original = session.sql(sql).await.unwrap().into_unoptimized_plan();
+    let catalog = Arc::new(MemoryCatalog::new("memory", "public"));
+    for name in ["l", "r"] {
+        let schema = session.table_provider(name).await.unwrap().schema();
+        catalog
+            .create_table(TableRef::bare(name), schema, None)
+            .unwrap();
+    }
+    let mut q = QueryContext::new();
+    let root = from_logical_plan(&original, &mut q).unwrap();
+    q.set_root(root);
+    // Import normalizes COUNT(*) to count(Int64(1)). Compare the same
+    // bridge before and after optimization, including its field names.
+    let before = PlannedQuery::new(q.clone(), catalog.clone());
+    let expected = to_logical_plan(&before, session).await.unwrap();
+    let mut ctx = OptimizerContext::new(q, catalog);
+    let mut pm = default_pass_manager();
+    pm.run(&mut ctx).unwrap();
+    let profiles = pm.profiles();
+    let i = profiles
+        .iter()
+        .position(|p| p.pass == "ColumnPruning")
+        .unwrap();
+    assert_eq!(profiles[i - 1].pass, "JoinOrdering");
+    assert_eq!(profiles[i].result, Some(PassResult::Changed), "{sql}");
+    let planned = ctx.into_planned_query();
+    let logical = to_logical_plan(&planned, session).await.unwrap();
+    assert_eq!(
+        logical.schema().fields(),
+        expected.schema().fields(),
+        "{sql}"
+    );
+    planned
+}
+
+#[tokio::test]
+async fn both_bridges_preserve_groups_multiplicity_and_scalar_cardinality() {
+    let session = session().await;
+    for (sql, expected) in [
+        (
+            "SELECT SUM(g.n) FROM (SELECT k,COUNT(*) AS n,MAX(v) AS dead FROM r GROUP BY k) g",
+            5,
+        ),
+        (
+            "SELECT COUNT(*) FROM (SELECT k,MAX(v) AS dead FROM r GROUP BY k) g",
+            4,
+        ),
+        ("SELECT COUNT(*) FROM l LEFT JOIN r ON l.k=r.k", 5),
+        (
+            "SELECT COUNT(*) FROM (SELECT MAX(v) AS m FROM r WHERE k<0) g",
+            1,
+        ),
+        ("SELECT COUNT(*) FROM r", 5),
+    ] {
+        let planned = optimize(&session, sql).await;
+        let plan = to_logical_plan(&planned, &session)
+            .await
+            .unwrap()
+            .display_indent()
+            .to_string();
+        if sql.contains("dead") {
+            assert!(!plan.to_lowercase().contains("max("), "{plan}");
+        }
+        for batches in execute(&planned, &session).await {
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                1,
+                "{sql}"
+            );
+            let row = batches.iter().find(|b| b.num_rows() > 0).unwrap();
+            assert_eq!(
+                row.column(0).as_ref(),
+                &Int64Array::from(vec![expected]),
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordered_join_keeps_aliases_on_filter_sort_and_output_order() {
+    let session = session().await;
+    let planned = optimize(
+        &session,
+        "SELECT b.k,a.x FROM l a JOIN r b ON a.k=b.k WHERE b.v IS NOT NULL ORDER BY b.payload DESC",
+    )
+    .await;
+    for batches in execute(&planned, &session).await {
+        let rows = batches
+            .iter()
+            .flat_map(|b| {
+                let values = |i| b.column(i).as_any().downcast_ref::<Int64Array>().unwrap();
+                (0..b.num_rows()).map(move |i| (values(0).value(i), values(1).value(i)))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [(2, 20), (1, 10)]);
+    }
+}
+
+#[tokio::test]
+async fn unused_fallible_aggregate_stays_in_export_and_fails_directly() {
+    let session = session().await;
+    let planned = optimize(
+        &session,
+        "SELECT g.k FROM (SELECT k,MAX(payload/(k-k)) AS bad FROM r GROUP BY k) g",
+    )
+    .await;
+    let logical = to_logical_plan(&planned, &session)
+        .await
+        .unwrap()
+        .display_indent()
+        .to_string();
+    assert!(logical.contains("/"), "{logical}");
+    let direct = to_physical_plan(&planned, &session).await.unwrap();
+    let err = collect(direct, session.task_ctx()).await.unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("divide by zero"),
+        "{err}"
+    );
+}
+
+async fn session() -> SessionContext {
+    let session = SessionContext::new();
+    for sql in [
+        "CREATE TABLE r (k BIGINT NOT NULL, v BIGINT, payload BIGINT NOT NULL)",
+        "INSERT INTO r VALUES (1,10,100),(1,NULL,101),(2,20,102),(3,30,103),(4,40,104)",
+        "CREATE TABLE l (k BIGINT NOT NULL, x BIGINT NOT NULL, spare BIGINT)",
+        "INSERT INTO l VALUES (1,10,9),(2,20,8),(5,50,7),(6,60,6)",
+    ] {
+        session.sql(sql).await.unwrap().collect().await.unwrap();
+    }
+    session
+}
+
+async fn execute(planned: &PlannedQuery, session: &SessionContext) -> [Vec<RecordBatch>; 2] {
+    let logical = to_logical_plan(planned, session).await.unwrap();
+    let direct = to_physical_plan(planned, session).await.unwrap();
+    assert_eq!(logical.schema().fields(), direct.schema().fields());
+    let logical = session
+        .execute_logical_plan(logical)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    [logical, collect(direct, session.task_ctx()).await.unwrap()]
+}
+
+#[tokio::test]
+async fn projected_scan_exports_exact_fields_and_zero_width_row_count() {
+    let session = session().await;
+    for names in [vec!["payload", "v"], vec![]] {
+        let mut q = QueryContext::new();
+        let columns = names
+            .iter()
+            .map(|name| ColumnData::new(*name, DataType::Int64).add(&mut q))
+            .collect();
+        let root = q.add_scan(TableRef::bare("r"), columns);
+        q.set_root(root);
+        let planned = PlannedQuery::new(q, Arc::new(MemoryCatalog::new("memory", "public")));
+        let logical = to_logical_plan(&planned, &session).await.unwrap();
+        let fields = logical.schema().fields();
+        assert_eq!(fields.len(), names.len());
+        for (field, name) in fields.iter().zip(&names) {
+            assert_eq!(field.name(), name);
+            assert_eq!(field.is_nullable(), *name == "v");
+        }
+        for batches in execute(&planned, &session).await {
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+            assert!(batches.iter().all(|b| b.num_columns() == names.len()));
+            if !names.is_empty() {
+                assert_eq!(
+                    batches[0].column(0).as_ref(),
+                    &Int64Array::from(vec![100, 101, 102, 103, 104])
+                );
+            }
+        }
+    }
+}

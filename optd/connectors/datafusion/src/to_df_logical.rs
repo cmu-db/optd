@@ -209,8 +209,28 @@ fn convert_operator_inner(
                 .get(&scan.table)
                 .ok_or_else(|| ToDFError::TableNotFound(scan.table.clone()))?
                 .clone();
-            let plan = LogicalPlanBuilder::scan(optd_table_ref_to_df(&scan.table), source, None)?
-                .build()?;
+            let schema = source.schema();
+            let mut projection = Vec::with_capacity(scan.columns.len());
+            for column in &scan.columns {
+                let name = &ctx.column(*column).name;
+                let mut indices = schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, f)| (f.name() == name).then_some(i));
+                let (Some(index), None) = (indices.next(), indices.next()) else {
+                    return Err(ToDFError::Unsupported(format!(
+                        "expected one field named {name} in {}",
+                        scan.table
+                    )));
+                };
+                projection.push(index);
+            }
+            let projection =
+                (!projection.iter().copied().eq(0..schema.fields().len())).then_some(projection);
+            let plan =
+                LogicalPlanBuilder::scan(optd_table_ref_to_df(&scan.table), source, projection)?
+                    .build()?;
             if let Some(alias) = scan
                 .columns
                 .iter()
