@@ -1286,6 +1286,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn correlated_aggregate_nested_ancestor_only_evaluates_reachable_keys() {
+        let runner = physical_runner();
+        for sql in [
+            "CREATE TABLE l (k BIGINT)",
+            "INSERT INTO l VALUES (1),(0)",
+            "CREATE TABLE t (k BIGINT)",
+            "CREATE TABLE u (k BIGINT)",
+            "INSERT INTO u VALUES (1),(0)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        let sql = "SELECT l.k, (SELECT COUNT(*) FROM t WHERE t.k=l.k AND \
+            (SELECT MAX(10/u.k) FROM u WHERE u.k=l.k)>0) AS n FROM l ORDER BY l.k";
+        for count in 0..=2 {
+            if count > 0 {
+                runner
+                    .execute_sql("INSERT INTO t VALUES (1)")
+                    .await
+                    .unwrap();
+            }
+            assert_physical_int_rows(
+                &runner,
+                sql,
+                &[&[Some(0), Some(0)], &[Some(1), Some(count)]],
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn correlated_aggregate_nested_ancestor_is_physical() {
         let runner = correlated_aggregate_runner().await;
         for sql in [

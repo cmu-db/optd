@@ -11,6 +11,7 @@ enum Shape {
     NullSafe,
     Disjunction,
     NullSupplying,
+    AncestorOnly,
 }
 
 fn mixed_scope(shape: Shape) -> OptimizerContext {
@@ -49,7 +50,10 @@ fn mixed_scope(shape: Shape) -> OptimizerContext {
     } else {
         BinaryOp::Eq
     };
-    let exprs = vec![compare(u, op, l), compare(b, BinaryOp::Eq, v)];
+    let mut exprs = vec![compare(u, op, l)];
+    if !matches!(shape, Shape::AncestorOnly) {
+        exprs.push(compare(b, BinaryOp::Eq, v));
+    }
     let middle = OperatorData::Selection(Selection {
         execution: Logical,
         input: middle,
@@ -70,6 +74,20 @@ fn mixed_scope(shape: Shape) -> OptimizerContext {
         .add(&mut q),
     })
     .add(&mut q);
+    let nested = if matches!(shape, Shape::AncestorOnly) {
+        AggregateExpr::Func {
+            func: crate::AggregateFunction::Max,
+            arg: ExprData::Binary {
+                op: BinaryOp::Divide,
+                left: ExprData::Literal(ScalarValue::Int64(10)).add(&mut q),
+                right: ExprData::ColumnRef(u).add(&mut q),
+            }
+            .add(&mut q),
+            distinct: false,
+        }
+    } else {
+        AggregateExpr::CountStar
+    };
     let inner = OperatorData::Aggregation(Aggregation {
         execution: Logical,
         input: inner,
@@ -78,7 +96,7 @@ fn mixed_scope(shape: Shape) -> OptimizerContext {
         } else {
             vec![]
         },
-        aggregates: vec![(count, AggregateExpr::CountStar)],
+        aggregates: vec![(count, nested)],
     })
     .add(&mut q);
     let inner = OperatorData::Projection(Projection {
@@ -154,6 +172,46 @@ fn rebases_nested_left_before_partitioning_and_closes_every_input() {
     }
     assert_eq!(pass.run(&mut ctx).unwrap(), PassResult::Unchanged);
     assert_eq!(ctx.query.root(), Some(root));
+}
+
+#[test]
+fn ancestor_max_uses_the_filtered_left_even_without_local_references() {
+    let mut ctx = mixed_scope(Shape::AncestorOnly);
+    assert_eq!(
+        super::super::HolisticUnnesting.run(&mut ctx).unwrap(),
+        PassResult::Changed
+    );
+    let q = &ctx.query;
+    let subtree = |root| crate::optimize::collect_post_order(root, q, &ctx.rewrites);
+    let max_input = subtree(q.root().unwrap())
+        .into_iter()
+        .find_map(|op| {
+            let OperatorData::Aggregation(agg) = op.get(q) else {
+                return None;
+            };
+            let [(_, AggregateExpr::Func { func, .. })] = agg.aggregates.as_slice() else {
+                return None;
+            };
+            (*func == crate::AggregateFunction::Max).then_some(agg.input)
+        })
+        .expect("missing nested MAX");
+    // Single's left is already filtered by t.k = l.k. A parent key
+    // with no t row must not reach MAX(10/u.k).
+    assert!(
+        subtree(max_input).into_iter().any(|op| {
+            let OperatorData::Join(join) = op.get(q) else {
+                return false;
+            };
+            let OperatorData::Scan(scan) = join.inner.get(q) else {
+                return false;
+            };
+            let ExprData::Binary { op, .. } = join.on.get(q) else {
+                return false;
+            };
+            scan.table == TableRef::bare("t") && *op == BinaryOp::Eq
+        }),
+        "MAX reads the full ancestor domain without the filtered t input"
+    );
 }
 
 #[test]
