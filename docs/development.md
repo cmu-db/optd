@@ -1,26 +1,20 @@
 # Development Guide
 
-This document contains contributor details that are useful for implementation work but too specific
-to load as repository-wide agent instructions.
-
 For a new checkout, follow the [local test setup](../README.md#run-local-tests). Run `just setup`
 before `just smoke-test`. To run only core tests, skip the benchmark data download.
 
 ## Workspace
 
-The workspace uses Rust 2024 with the pinned toolchain in `rust-toolchain.toml`.
+The [workspace](../Cargo.toml) uses Rust 2024 with the [pinned toolchain](../rust-toolchain.toml).
 
 - `optd/core/` is package `optd-core` (crate name `optd_core`). Its `src/lib.rs` defines and re-exports the core IR, analyses, catalog, display support, Substrait conversion, and optimizer APIs.
-- `optd/core/src/optimize/` contains optimizer passes.
+- `optd/core/src/optimize/` contains [optimizer passes](optimizer.md). See the [DataFusion pipeline](optimizer.md#datafusion-pipeline) for registration and execution paths.
 - `optd/core/examples/basic.rs` builds and displays sample plans.
 - `optd/core/examples/rename.rs` demonstrates the rename operator.
 - `optd/connectors/datafusion/` is package `optd-datafusion`. It contains the DataFusion bridge, direct physical planner, runtime statistics, profiling tools, and SQLLogicTest harness.
-- `optd/crates/` is reserved for future authored support crates.
+- `optd/catalog/` is `optd-catalog`, the [persistent metadata catalog](../optd/catalog/README.md).
+- `optd/sketches/` is `optd-sketches`, which implements HyperLogLog and SpaceSaving.
 - `docs/` holds durable architecture, development, debugging, and investigation material.
-- `.agents/skills/` is reserved for specialized agent workflows that justify a discoverable skill package; ordinary project documentation belongs in `docs/`.
-
-Inspect current source rather than copying volatile lists into new guidance. In particular,
-`optd/connectors/datafusion/src/runner.rs::default_pass_manager` is the canonical optimizer pipeline.
 
 ## DataFusion Compatibility
 
@@ -49,8 +43,7 @@ The DataFusion 56 SQLLogicTest formatter preserves decimal scale (for example,
 numeric results or weakening comparisons.
 
 Builds need `protoc` with proto3 optional-field support (3.15 or newer), including
-its standard protobuf includes. Benchmark tests need the pinned fixtures from
-`./scripts/setup_test_data.sh tpch` or, for full SLTs, `./scripts/setup_test_data.sh`.
+its standard protobuf includes. Benchmark tests need the [pinned fixtures](data_generation.md).
 PostgreSQL catalog tests require `OPTD_TEST_POSTGRES_URL` pointing to a disposable
 local instance; without it, report those tests as unverified, not PostgreSQL coverage.
 
@@ -64,23 +57,24 @@ cargo run -p optd-core --example basic
 cargo run -p optd-core --example rename
 ```
 
-Formatting and linting:
+For Rust edits, check formatting and run Clippy before handoff. Run `actionlint` only for
+GitHub Actions changes.
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-actionlint # only when GitHub Actions files change
 ```
 
-Core tests:
+For focused core tests, append a test name or module filter. Use the second command when the
+code must work without serialization.
 
 ```sh
 cargo test -p optd-core
 cargo test -p optd-core --no-default-features
 ```
 
-DataFusion and workspace tests. Prepare the [pinned fixtures](data_generation.md) before running
-full SLTs. Rerun setup to verify existing files before investigating snapshot differences.
+For full DataFusion SLTs or workspace tests, prepare both datasets first. Rerun setup to verify
+existing files before investigating snapshot differences.
 
 ```sh
 ./scripts/setup_test_data.sh
@@ -88,26 +82,21 @@ cargo nextest run --release -p optd-datafusion --test slt
 cargo nextest run --release --workspace
 ```
 
-Use release mode for SLT because debug runs are slow. Prefer a test filter or the narrowest affected
-SLT file while iterating, then widen coverage according to risk. See `docs/debugging-slt.md` for
-execution-path comparison, expected-output regeneration, and failure triage.
-
 For estimator evaluation, use the per-subtree q-error harness described in
 [`cardinality_regression.md`](cardinality_regression.md). It executes each optimized operator
 subtree independently and reports distributions grouped by the number of joins in the subtree.
 
 ## Selecting Verification
 
-Verification should be proportional to the changed surface:
+Choose among the [common commands](#common-commands) based on what changed:
 
-1. Run the narrow test that covers the behavior while iterating.
-2. Run formatting for Rust edits.
-3. Run Clippy for substantive Rust changes.
-4. Run the package or connector suite when shared behavior changed.
-5. Run the release workspace suite for optimizer or SQL-semantics changes with broad impact, or before a handoff that requires full regression evidence.
-
-Do not run `actionlint` for source-only changes. For SQL-visible regressions, follow
-`docs/debugging-slt.md` and verify that the test reaches the intended execution path.
+1. Start with the narrowest test that exercises the behavior. For DataFusion SQL, run a
+   [focused release-mode SLT](debugging-slt.md#reproduce-narrowly). For regressions, verify the
+   [execution path](debugging-slt.md#add-a-regression) before accepting a passing result. Review
+   any [regenerated expectations](debugging-slt.md#regenerate-expected-output).
+2. Run the package or connector suite when shared behavior changes.
+3. Run the release workspace suite for broad optimizer or SQL-semantics changes, or when
+   handoff requires full regression evidence.
 
 ## Pull Requests and Commits
 

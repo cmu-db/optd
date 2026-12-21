@@ -2,45 +2,26 @@
 
 ## Summary
 
-The DataFusion connector now uses direct optd-to-DataFusion physical planning
-by default. The old logical DataFusion conversion path remains available for
-debugging with the `--logical` CLI/SLT opt-out.
+By default, the DataFusion connector converts optimized logical IR directly to a DataFusion
+physical plan. Use `--logical` in the CLI or SLT tests to compare with logical conversion.
 
-The immediate Phase 1 goal is to decorrelate all TPC-H correlated subqueries in optd IR. The `FreeColumns` analysis is the main verification mechanism: after unnesting, subquery-derived join inputs should no longer contain outer references.
+The phase goals and test plan below describe the original unnesting proposal. For current
+coverage, see [supported unnesting shapes](holistic_unnesting.md#supported-v1-shapes).
 
 ## Current Execution Path
 
-The active optd-enabled runner path is:
+The [DataFusion pipeline](optimizer.md#datafusion-pipeline) runs `HolisticUnnesting` on logical
+IR. During direct conversion, `to_df_physical` checks `FreeColumns` on the inner input of a join.
+If that input still has free columns, the converter reports `Unsupported` and the runner tries
+`to_df_logical`. Build and execution errors do not trigger fallback.
 
-```text
-SQL
--> DataFusion logical plan
--> required DataFusion analysis/type coercion
--> from_df_logical
--> optd optimization
--> to_df_physical
--> DataFusion physical execution
-```
-
-`to_df_logical` is retained for tests, debugging, and compatibility. Physical
-conversion failures should be loud rather than silently falling back to the
-logical path.
+The [TPC-H unnesting test](../optd/connectors/datafusion/src/explain_udfs.rs) checks optimized
+IR for remaining correlated subquery joins. It does not test direct physical execution.
 
 ## Phase 1: TPC-H Unnesting
 
-The default pipeline now uses `HolisticUnnesting` in this pass order:
-
-```text
-SubqueryToJoin
-ExprSimplify
-HolisticUnnesting
-MarkJoinToSemiJoin
-PredicatePushdown
-ProjectionElimination
-JoinOrdering
-```
-
-Phase 1 mirrors DataFusion decorrelation behavior where practical, with the acceptance target that all correlated subqueries in TPC-H are decorrelated into optd IR that can later be converted directly to physical plans.
+The original target was to decorrelate all correlated TPC-H subqueries in optd IR before direct
+physical conversion, following DataFusion where practical.
 
 Support at minimum:
 
@@ -61,12 +42,9 @@ Use `FreeColumns` to verify the rewrite:
 - In the direct physical path, reject any join input whose `FreeColumns` are not
   satisfied by that input's own schema.
 
-Unsupported non-TPC-H correlated shapes may continue through the logical
-compatibility path when explicitly run with `--logical`.
-
 ## Direct Physical Execution Follow-Up
 
-After Phase 1 decorrelates all TPC-H correlated queries:
+The proposal called for stricter behavior than the [current fallback](#current-execution-path):
 
 - Require the optimized optd plan to have no correlated join inputs before physical conversion, checked with `FreeColumns`.
 - Keep `to_df_logical` available for tests, debugging, and compatibility.
@@ -74,15 +52,14 @@ After Phase 1 decorrelates all TPC-H correlated queries:
 
 ## Phase 2 Future Work
 
-Do not implement Phase 2 now.
-
-Later, revisit the design using the TUM/Hyper research line, especially:
+The proposal deferred the second phase of unnesting and cited the TUM/Hyper research line:
 
 - `Unnesting Arbitrary Queries`
 - `The Complete Story of Joins in Hyper`
 - newer work on complex and deeply nested query unnesting
 
-Future Phase 2 goals may include arbitrary correlated subquery support, principled `Single` and `Mark` join handling, deeper nesting, and a general optd-native unnesting framework.
+The deferred scope included arbitrary correlated subqueries, `Single` and `Mark` join
+handling, deeper nesting, and a general optd-native unnesting framework.
 
 ## Testing Strategy
 

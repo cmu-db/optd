@@ -1,56 +1,48 @@
 # Repository Guidance
 
-`optd` is a Rust 2024 workspace for relational query IR and query-optimizer experiments.
-Keep this file concise because it is loaded for every task. Read only the references
-that apply to the work at hand.
+Keep this file short. Read only the guides relevant to your change.
 
 ## Working Agreement
 
-- Inspect the relevant code and nearby tests before editing; do not require a full-repository tour for a local change.
-- Continue through implementation, focused verification, and fixes caused by the change. The local test suites use repository fixtures and have no production access, so routine build, lint, and test commands do not require separate approval.
-- Preserve unrelated work. Do not rewrite unrelated files or generated lockfile sections unless a dependency change requires it.
-- Prefer the smallest coherent change. Keep public APIs explicit and document public behavior.
-- If requirements are genuinely ambiguous or an action could affect external systems, credentials, or user data, stop and ask. Otherwise make the local, reversible choice and proceed.
-- In the handoff, summarize changed files, checks actually run, and any remaining limitations. Do not claim checks that were not run.
+- Inspect relevant code and nearby tests before editing. Make the smallest coherent change,
+  verify it, and fix regressions you cause.
+- Routine local builds, lint, and tests need no separate approval. Local tests use repository
+  fixtures without production access.
+- Preserve unrelated work. Change generated lockfile sections only as required by dependency changes.
+- Stop and ask if requirements are ambiguous or an action could affect external systems,
+  credentials, or user data. Otherwise proceed with the reversible local choice.
+- Report changed files, checks actually run, and remaining limitations.
 
 ## Where to Look
 
-- `optd/core/`: `optd-core`, including IR handles and payloads, analyses, catalog, display, Substrait conversion, and optimizer passes.
-- `optd/connectors/datafusion/`: DataFusion import/export, physical planning, runtime statistics, and SQLLogicTest coverage.
-- `docs/`: durable architecture, development, debugging, and investigation notes.
-- `.agents/skills/`: optional Codex skills. Add one only for a specialized recurring workflow that benefits from its own instructions, references, or scripts.
+- [Workspace and commands](docs/development.md)
+- [Optimizer framework and passes](docs/optimizer.md) and [analyses](docs/analysis_framework.md)
+- [Join ordering](docs/join_ordering_design.md) and [query hypergraphs](docs/query_hypergraph.md)
+- [Substrait conversion](docs/substrait_integration.md)
+- [Holistic unnesting](docs/holistic_unnesting.md) and [direct execution](docs/unnesting_before_direct_physical_execution.md)
+- [SQLLogicTest failures](docs/debugging-slt.md). Read linked investigations only for matching symptoms.
 
-Use these references contextually:
-
-- Workspace layout and command selection: `docs/development.md`
-- Optimizer framework or pass changes: `docs/optimizer.md`
-- Join ordering: `docs/join_ordering_design.md` and `docs/query_hypergraph.md`
-- Analysis changes: `docs/analysis_framework.md`
-- Substrait conversion: `docs/substrait_integration.md`
-- Unnesting: `docs/holistic_unnesting.md` and `docs/unnesting_before_direct_physical_execution.md`
-- SLT failures: `docs/debugging-slt.md`; consult its linked failure notes only when relevant
-
-Treat implementation as authoritative when a design note describes planned or historical work. Update the relevant document when behavior or architecture changes.
+Trust implementation over proposals and history. Update the relevant guide when behavior or
+architecture changes. Reserve `.agents/skills/` for specialized, recurring workflows that need
+their own instructions, references, or scripts.
 
 ## Code Conventions
 
-Use standard Rust formatting with four-space indentation and `snake_case` names. Handles such as
-`Operator`, `Expr`, and `Column` are opaque arena references; payloads live in `OperatorData`,
-`ExprData`, and `ColumnData`. Follow the append-only optimizer invariant in `docs/optimizer.md`.
-
-Put narrow unit tests beside implementation code under `#[cfg(test)]`. Put DataFusion bridge and
-SQL-visible behavior coverage under `optd/connectors/datafusion/tests/`.
+- Use standard Rust formatting, four-space indentation, and `snake_case` names.
+- Keep public APIs explicit and document public behavior.
+- Keep optimizer rewrites [append-only](docs/optimizer.md#append-only-invariant).
+  Never mutate existing IR payloads.
+- Put narrow unit tests beside the code under `#[cfg(test)]`. Put DataFusion bridge and
+  SQL behavior tests in `optd/connectors/datafusion/tests/`.
 
 ## Verification
 
-Choose checks based on the changed surface rather than running every command for every edit:
+Choose [checks and scope](docs/development.md#selecting-verification) by change:
 
-- Rust formatting changes: `cargo fmt --all --check`
-- Core code: focused `cargo test -p optd-core ...`; include `--no-default-features` when checking code that must not require serialization
-- DataFusion SQL behavior: focused release-mode SLT, then broader coverage when warranted
-- Rust changes before handoff: `cargo clippy --workspace --all-targets --locked -- -D warnings`
-- GitHub Actions changes: `actionlint`
+- Rust: check formatting and run Clippy before handoff.
+- Core: run focused tests, including `--no-default-features` for code that must work without serialization.
+- DataFusion SQL: start with a focused release-mode SLT.
+- Run `actionlint` only for GitHub Actions changes.
 
-For an optimizer or SQL-semantics regression, add the narrow failing test first when practical,
-confirm it exercises the affected execution path, implement the fix, and report the before/after
-result. See `docs/development.md` for exact commands and escalation to workspace-wide testing.
+For optimizer or SQL regressions, write a narrow failing test first when practical.
+Confirm the execution path, fix the bug, and report the before and after results.

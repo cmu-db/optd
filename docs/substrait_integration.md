@@ -38,15 +38,8 @@ The exporter now handles:
 
 ## Tested Interop
 
-Core-crate Substrait/DataFusion integration tests have been removed. Current automated coverage is
-through unit tests in `optd-core` and sqllogictest coverage in
-`optd/connectors/datafusion/tests/`.
-
-Run:
-
-```bash
-cargo test
-```
+Run `cargo test -p optd-core substrait` for importer and exporter unit tests. DataFusion SLTs
+exercise the connector, not a Substrait round trip.
 
 Important detail: DataFusion and this crate may use different `substrait` crate versions. Interop
 checks should cross that boundary through protobuf bytes, not direct Rust type sharing.
@@ -79,7 +72,8 @@ Importer limitations to watch:
 - aggregation grouping allows expression keys, but available-column analysis rejects expression aggregation keys for now
 - `ColumnData` no longer stores nullability; nullability is analysis/catalog-derived
 - Substrait type handling is still a conservative subset
-- local file import maps file formats to `TableFunctionDef`, but exporter does not emit local files
+- local file import maps file formats to `TableFunctionDef`. The exporter emits `LocalFiles` for
+  supported functions such as `ReadParquet` and `ReadCsv`.
 
 Note: the DataFusion bridge (`optd/connectors/datafusion`) now handles
 `EmptyRelation`/`Values` via `ConstScan`, but that is separate from Substrait conversion.
@@ -96,4 +90,6 @@ Note: the DataFusion bridge (`optd/connectors/datafusion`) now handles
 
 Keep the importer and exporter byte-compatible with DataFusion rather than type-compatible with DataFusion’s `substrait` crate version. Prefer adding narrow tests that roundtrip through DataFusion’s public Substrait APIs.
 
-The existing converter builds `QueryContext` append-only and wraps imported roots in an explicit `Output` operator. The exporter expects callers to have set a root; if the root is `Output`, it exports the input relation and uses the output columns as `RelRoot.names`.
+The converter builds `QueryContext` append-only and wraps imported roots in an explicit `Output`
+operator. Export requires a [logical root](optimizer.md#physical-alternatives). For an `Output`
+root, the exporter uses the input relation and its column names for `RelRoot.names`.

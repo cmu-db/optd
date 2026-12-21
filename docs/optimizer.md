@@ -2,25 +2,21 @@
 
 ## Scope and Sources of Truth
 
-The framework lives in `optd/core/src/optimize/`. The DataFusion connector assembles the production
-pipeline in `optd/connectors/datafusion/src/runner.rs::default_pass_manager`; use that function as
-the authoritative pass list and order.
+The [core framework](../optd/core/src/optimize/mod.rs) runs logical rewrites and an optional
+[terminal physical planner](#terminal-physical-planning). The [DataFusion pipeline](#datafusion-pipeline)
+uses only the logical passes.
 
-Related design documents:
-
-- `docs/analysis_framework.md` — demand-driven analyses
-- `docs/holistic_unnesting.md` — unnesting design
-- `docs/join_ordering_design.md` — join enumeration and costing
-- `docs/query_hypergraph.md` — join hypergraph representation
+See [demand-driven analyses](analysis_framework.md), [unnesting](holistic_unnesting.md),
+[join ordering](join_ordering_design.md), and the [query hypergraph](query_hypergraph.md).
 
 ## Append-Only Invariant
 
-Optimization treats existing `OperatorData`, `ExprData`, and `ColumnData` payloads as immutable.
-A pass appends replacement nodes to `OptimizerContext::query` and records old-to-new operator
-mappings in `OptimizerContext::rewrites`. Parents and the query root are then materialized with the
-resolved inputs.
+`Operator`, `Expr`, and `Column` are opaque arena handles. Optimization treats existing
+`OperatorData`, `ExprData`, and `ColumnData` payloads as immutable. Append replacement nodes to
+`OptimizerContext::query`. For map-based rewrites, record old-to-new operator mappings in
+`OptimizerContext::rewrites` and rebuild parents with the resolved inputs.
 
-This preserves analysis results associated with old handles: their payloads never change. Use
+Old handles still describe the same subtrees. Use
 `QueryContext::add_operator`, `add_expr`, and `add_column`, or the payload `.add(...)` helpers, rather
 than mutating an existing node during a normal rewrite.
 
@@ -61,7 +57,7 @@ when an iteration limit is configured, produces `OptimizeError::MaxIterationsRea
 
 `RewriteMap::replace(old, new)` records a replacement, and `RewriteMap::resolve(op)` follows a chain
 to its latest operator. The adaptor rebuilds reachable parents whose inputs resolve to replacements.
-After a changed pass invocation, `PassManager` resolves and updates the query root.
+After a logical pass reports `Changed`, `PassManager` resolves and updates the query root.
 
 Replacements may leave unreachable nodes in the arenas. This is intentional: deduplication and
 compaction are not responsibilities of `QueryContext`.
@@ -72,13 +68,13 @@ compaction are not responsibilities of `QueryContext`.
 next pass starts. `PassManager::new()` has no iteration limit;
 `PassManager::with_max_iterations(n)` applies a per-pass safeguard.
 
-Every invocation records a `PassProfile` with pass index, pass-local iteration, result, and duration.
-`run_with_trace` additionally snapshots the query after each invocation for optimizer explain
-output.
+Both `run` and `run_with_trace` record a `PassProfile` per invocation with pass index, pass-local
+iteration, result, and duration. Only `run_with_trace` also snapshots the query after each invocation.
 
 ## Terminal physical planning
 
-To opt in, call `PassManager::add_physical_planner` after registering all logical passes.
+To opt in to [terminal planning](../optd/core/src/optimize/physical.rs), call
+`PassManager::add_physical_planner` after registering all logical passes.
 Both `run` and `run_with_trace` reject a second planner or a later pass before any rewrite.
 The default pipeline stays logical.
 
@@ -88,7 +84,7 @@ The planner must preserve query semantics, price candidates before pruning, and 
 references, exact estimate coverage, and physical stream properties. These checks cannot prove
 logical equivalence. The manager installs `cost.root()` directly, without adding a logical rewrite
 or pricing the winner again. The next iteration reports `Unchanged` without repeating the search.
-Both iterations use the normal profiles and trace snapshots.
+Both iterations appear in profiles and, when tracing, in snapshots.
 
 `OptimizerContext::physical_planning()` borrows the logical root and decision.
 `take_physical_planning()` moves the result out before you consume the context. A skip records
@@ -100,17 +96,17 @@ rejects physical input. Neither query snapshots nor serialized plans contain the
 
 ### PostgreSQL fixed-tree search
 
-Register `physical::postgres::search::PostgresPhysicalPlanning { metadata, required }` with
-`add_physical_planner`. Supply a `PgPlanningMetadata` snapshot with storage estimates for each
+Register [`PostgresPhysicalPlanning { metadata, required }`](../optd/core/src/physical/postgres/search.rs)
+with `add_physical_planner`. Supply a `PgPlanningMetadata` snapshot with storage estimates for each
 scan. Core cardinality estimates still come from the planning catalog. Run
 `cargo run -p optd-core --example fixed_search` for an in-memory example that renders the
 retained `PlanCost` without pricing the plan again.
 
-`RequiredProperties::default()` compares serial methods only. Set `workers_planned` to `Some(n)`
-to also compare a parallel-aware sequential scan with `n` background workers, capped at
-`max_parallel_workers_per_gather`. Zero disables this alternative. Leader participation changes
-scan parallelism, not the worker request. A Gather collects filtered rows before a join, scalar
-aggregate, output marker, or the query root.
+`RequiredProperties::default()` compares serial methods only. Set `workers_planned` to
+`NonZeroUsize::new(n)` to also compare a parallel-aware sequential scan with `n` background workers,
+capped at `max_parallel_workers_per_gather`. A zero request or cap disables this alternative.
+Leader participation changes scan parallelism, not the worker request. A Gather collects filtered
+rows before a join, scalar aggregate, output marker, or the query root.
 
 Search preserves join order and input sides. It compares private hash joins on the first eligible
 column equality with nested loops. Both retain the full inner join predicate. Search also handles
@@ -130,28 +126,42 @@ winner. Invalid settings, missing required statistics, and malformed inputs fail
 
 ## DataFusion Pipeline
 
-At the time of writing, `default_pass_manager` registers:
+[`runner.rs`](../optd/connectors/datafusion/src/runner.rs) defines the pass list and order in
+`default_pass_manager`. Link to that function rather than copying the order into operational guides.
+These paths use the same logical pipeline:
 
-1. `SubqueryToJoin`
-2. `ExprSimplify`
-3. `HolisticUnnesting`
-4. `MarkJoinToSemiJoin`
-5. `PredicatePushdown`
-6. `JoinTreeNormalize`
-7. `ProjectionElimination`
-8. `JoinOrdering`
+- For supported queries, `optimize` calls `run` and returns a `PlannedQuery`. The final-plan
+  functions `explain_box`, `explain_json`, and `explain_flat` also use `optimize`.
+- In [`explain_udfs.rs`](../optd/connectors/datafusion/src/explain_udfs.rs), `explain_steps` and
+  `explain_optimizer_json` use `run_with_trace`. They show the initial plan and one entry per
+  pass index. Each entry keeps the last snapshot and iteration, sums durations, and reports
+  `changed` if any iteration changed the plan.
+- [`profile_passes_sql`](../optd/connectors/datafusion/src/profiling.rs) calls `run` and reads
+  `profiles()` without snapshots or aggregation. A change and the final stable iteration produce
+  two records.
 
-Do not duplicate this list in operational instructions; it changes as the optimizer evolves. Update
-this section when the architecture changes, while treating `default_pass_manager` as canonical.
+SQL `EXPLAIN` and `EXPLAIN ANALYZE` go to DataFusion, not through the optd IR pipeline.
+When step logging is enabled, the [CLI](../optd/connectors/datafusion/src/bin/optd-cli.rs)
+requests a separate trace before executing the statement. The explain functions unwrap
+`LogicalPlan::Explain` and `LogicalPlan::Analyze` to optimize the underlying query.
+
+After logical optimization, `execute_optimized_ir_with_mode` normally converts the logical IR
+[directly to a DataFusion physical plan](../optd/connectors/datafusion/src/to_df_physical.rs).
+Only `ToPhysicalError::Unsupported` triggers a fallback to
+[logical conversion](../optd/connectors/datafusion/src/to_df_logical.rs). Build and execution
+errors propagate. In the CLI and SLT tests, `--logical` sets `optd.physical_planning` to false
+and selects logical conversion up front. Neither path runs the PostgreSQL planner.
 
 ## Adding or Changing a Pass
+
+For a logical pass in the DataFusion pipeline:
 
 1. Implement the pass under `optd/core/src/optimize/` and add its module/re-export.
 2. Implement `OperatorRewrite` for a local rule or `QueryPass` for a whole-query rewrite.
 3. Re-export public APIs from `optd/core/src/lib.rs` when needed.
 4. Register the pass in `default_pass_manager` at the semantically correct point.
 5. Add narrow core tests; add SLT coverage when behavior is observable through DataFusion.
-6. Verify convergence and run checks appropriate to the changed surface in `docs/development.md`.
+6. Verify convergence and [select checks for the change](development.md#selecting-verification).
 7. Update this document when the pipeline or framework contract changes.
 
 Ordering is semantic. For example, expression cleanup and unnesting must occur before passes that
@@ -159,11 +169,11 @@ rely on explicit join shapes. Add or update a pipeline-order test when introduci
 
 ## Profiling
 
-Build and run the profiling binary with an optional run count (default `100`):
+Run the [profiling binary](../optd/connectors/datafusion/src/bin/profile_passes.rs) on synthetic
+queries. Omit `-- 10` to use the default of 100 runs per query.
 
 ```sh
-cargo build --release -p optd-datafusion --bin profile_passes
-./target/release/profile_passes [runs]
+cargo run --release -p optd-datafusion --bin profile_passes -- 10
 ```
 
 Output is TSV with query, run, iteration, pass index, pass name, result, and duration. Measure before
