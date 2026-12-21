@@ -109,9 +109,19 @@ impl CostModel for DefaultCostModel {
         ctx: &QueryContext,
         analyses: &mut AnalysisContext,
     ) -> OptimizeResult<Self::Cost> {
+        let data = op.get(ctx);
+        if !data.is_logical() {
+            return Err(OptimizeError::PassError {
+                pass: "DefaultCostModel",
+                message: format!("cannot apply logical costs to physical operator {op}"),
+            });
+        }
         let output = cardinality_profile(ctx, analyses, op)?;
 
-        Ok(match op.get(ctx) {
+        Ok(match data {
+            OperatorData::Gather(_) | OperatorData::GatherMerge(_) => {
+                unreachable!("gathers are physical")
+            }
             OperatorData::Scan(_) | OperatorData::ConstScan(_) | OperatorData::TableFunction(_) => {
                 row_materialization_cost(&output)
             }
@@ -321,6 +331,7 @@ mod tests {
     ) -> (Operator, Column) {
         let column = ColumnData::new(column, DataType::Int64).add(ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare(table),
             columns: vec![column],
         })
@@ -345,6 +356,7 @@ mod tests {
         let (sb, b) = add_single_i64_column_scan(&mut ctx, "B", "b");
         let on = predicate(&mut ctx, a, b);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on,
             outer: sa,
@@ -368,11 +380,16 @@ mod tests {
         let (scan, column) = add_single_i64_column_scan(&mut ctx, "A", "a");
         let predicate = ExprData::ColumnRef(column).add(&mut ctx);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: selection }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: selection,
+        })
+        .add(&mut ctx);
         let mut analyses = crate::test_analyses(&ctx);
         let model = DefaultCostModel;
 
@@ -385,7 +402,11 @@ mod tests {
     fn total_cost_from_children_rejects_wrong_input_count() {
         let mut ctx = QueryContext::new();
         let (scan, _) = add_single_i64_column_scan(&mut ctx, "A", "a");
-        let output = OperatorData::Output(Output { input: scan }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: scan,
+        })
+        .add(&mut ctx);
         let mut analyses = crate::test_analyses(&ctx);
         let model = DefaultCostModel;
 
@@ -404,6 +425,7 @@ mod tests {
         let mut ctx = QueryContext::new();
         let (scan, column) = add_single_i64_column_scan(&mut ctx, "A", "a");
         let sort = OperatorData::Sort(Sort {
+            execution: crate::Execution::Logical,
             keys: vec![SortKey {
                 expr: ExprData::ColumnRef(column).add(&mut ctx),
                 direction: SortDirection::Asc,
@@ -430,6 +452,7 @@ mod tests {
         let mut ctx = QueryContext::new();
         let (scan, column) = add_single_i64_column_scan(&mut ctx, "A", "a");
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: ExprData::ColumnRef(column).add(&mut ctx),
             input: scan,
         })
@@ -446,12 +469,14 @@ mod tests {
         let (left_scan, left_col) = add_single_i64_column_scan(&mut ctx, "A", "a");
         let (right_scan, right_col) = add_single_i64_column_scan(&mut ctx, "B", "b");
         let cross = OperatorData::CrossProduct(CrossProduct {
+            execution: crate::Execution::Logical,
             outer: left_scan,
             inner: right_scan,
         })
         .add(&mut ctx);
         let eq = binary_predicate(&mut ctx, BinaryOp::Eq, left_col, right_col);
         let hash_join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on: eq,
             outer: left_scan,
@@ -460,6 +485,7 @@ mod tests {
         .add(&mut ctx);
         let gt = binary_predicate(&mut ctx, BinaryOp::Gt, left_col, right_col);
         let nested_loop_join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on: gt,
             outer: left_scan,

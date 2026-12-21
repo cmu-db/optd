@@ -303,6 +303,7 @@ fn build_join_input(
     if predicates.is_empty() {
         return (
             OperatorData::CrossProduct(crate::CrossProduct {
+                execution: crate::Execution::Logical,
                 outer: outer.op,
                 inner: inner.op,
             })
@@ -314,6 +315,7 @@ fn build_join_input(
     let on = make_and(&mut predicates, ctx);
     (
         OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: crate::JoinType::Inner,
             on,
             outer: outer.op,
@@ -377,21 +379,25 @@ mod tests {
         let b = ColumnData::new("b", DataType::Int64).add(&mut query);
         let c = ColumnData::new("c", DataType::Int64).add(&mut query);
         let scan_a = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("A"),
             columns: vec![a],
         })
         .add(&mut query);
         let scan_b = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("B"),
             columns: vec![b],
         })
         .add(&mut query);
         let scan_c = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("C"),
             columns: vec![c],
         })
         .add(&mut query);
         let cross_ab = OperatorData::CrossProduct(CrossProduct {
+            execution: crate::Execution::Logical,
             outer: scan_a,
             inner: scan_b,
         })
@@ -403,6 +409,7 @@ mod tests {
         }
         .add(&mut query);
         let root = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on: on_ac,
             outer: cross_ab,
@@ -434,21 +441,25 @@ mod tests {
         let b = ColumnData::new("b", DataType::Int64).add(&mut query);
         let c = ColumnData::new("c", DataType::Int64).add(&mut query);
         let scan_a = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("A"),
             columns: vec![a],
         })
         .add(&mut query);
         let scan_b = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("B"),
             columns: vec![b],
         })
         .add(&mut query);
         let scan_c = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("C"),
             columns: vec![c],
         })
         .add(&mut query);
         let cross_ab = OperatorData::CrossProduct(CrossProduct {
+            execution: crate::Execution::Logical,
             outer: scan_a,
             inner: scan_b,
         })
@@ -462,6 +473,7 @@ mod tests {
         }
         .add(&mut query);
         let root = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on,
             outer: cross_ab,

@@ -3,6 +3,7 @@ pub mod holistic_unnesting;
 pub mod join_ordering;
 pub mod join_tree_normalize;
 pub mod mark_join_to_semi_join;
+mod physical;
 pub mod predicate_pushdown;
 pub mod projection_elimination;
 pub mod subquery_to_join;
@@ -12,6 +13,7 @@ pub use holistic_unnesting::HolisticUnnesting;
 pub use join_ordering::JoinOrdering;
 pub use join_tree_normalize::JoinTreeNormalize;
 pub use mark_join_to_semi_join::MarkJoinToSemiJoin;
+pub use physical::{PhysicalDecision, PhysicalPlanner, PhysicalPlanningResult, PhysicalSkip};
 pub use predicate_pushdown::PredicatePushdown;
 pub use projection_elimination::ProjectionElimination;
 pub use subquery_to_join::SubqueryToJoin;
@@ -334,9 +336,45 @@ fn pre_order(
     }
 }
 
-/// Runs query passes in registration order until no pass reports changes.
+fn check_logical_root(ctx: &OptimizerContext, root: Operator) -> OptimizeResult<()> {
+    let mut pending = vec![root];
+    let mut visited = HashSet::new();
+    while let Some(op) = pending.pop() {
+        let op = ctx.rewrites.resolve(op);
+        if !visited.insert(op) {
+            continue;
+        }
+        let data = op.get(&ctx.query);
+        if !data.is_logical() {
+            return Err(OptimizeError::PassError {
+                pass: "PassManager",
+                message: format!("cannot rewrite physical operator {op}"),
+            });
+        }
+        pending.extend(data.inputs());
+        // SubqueryToJoin can turn an expression's subquery into a direct input.
+        pending.extend(ctx.query.subqueries(op));
+    }
+    Ok(())
+}
+
+enum RegisteredPass {
+    Logical(Box<dyn QueryPass>),
+    Physical(Box<dyn PhysicalPlanner>),
+}
+
+impl Pass for RegisteredPass {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Logical(pass) => pass.name(),
+            Self::Physical(planner) => planner.name(),
+        }
+    }
+}
+
+/// Runs each pass to fixpoint in registration order.
 pub struct PassManager {
-    passes: Vec<Box<dyn QueryPass>>,
+    passes: Vec<RegisteredPass>,
     max_iterations: Option<usize>,
     next_run_id: u64,
     profiles: Vec<PassProfile>,
@@ -365,7 +403,14 @@ impl PassManager {
 
     /// Registers a pass to run in order.
     pub fn add_pass(&mut self, pass: impl QueryPass + 'static) {
-        self.passes.push(Box::new(pass));
+        self.passes.push(RegisteredPass::Logical(Box::new(pass)));
+    }
+
+    /// Registers an optional terminal conversion after all logical passes.
+    /// A run rejects any registration after this one before invoking any pass.
+    pub fn add_physical_planner(&mut self, planner: impl PhysicalPlanner + 'static) {
+        self.passes
+            .push(RegisteredPass::Physical(Box::new(planner)));
     }
 
     /// Returns profiling records from the most recent [`PassManager::run`].
@@ -390,7 +435,27 @@ impl PassManager {
         ctx: &mut OptimizerContext,
         mut trace: Option<&mut Vec<PassTrace>>,
     ) -> OptimizeResult<()> {
+        ctx.physical_planning = None;
         self.profiles.clear();
+        if let Some((_, preceding)) = self.passes.split_last()
+            && preceding
+                .iter()
+                .any(|p| matches!(p, RegisteredPass::Physical(_)))
+        {
+            return Err(OptimizeError::PassError {
+                pass: "PassManager",
+                message: "the physical planner must be the last pass".into(),
+            });
+        }
+        let initial_root = ctx.query.root();
+        if let Some(root) = initial_root {
+            if matches!(self.passes.last(), Some(RegisteredPass::Physical(_))) {
+                physical::check_input(&ctx.query, root)?;
+            }
+            if ctx.query.operators.iter().any(|data| !data.is_logical()) {
+                check_logical_root(ctx, root)?;
+            }
+        }
         ctx.optimizer_run_id = self.next_run_id;
         self.next_run_id += 1;
 
@@ -406,7 +471,12 @@ impl PassManager {
                 }
                 let pass_name = pass.name();
                 let started = Instant::now();
-                let result = pass.run(ctx);
+                let result = match pass {
+                    RegisteredPass::Logical(pass) => pass.run(ctx),
+                    RegisteredPass::Physical(planner) => {
+                        physical::run(planner.as_mut(), ctx, initial_root)
+                    }
+                };
                 let duration_ms = started.elapsed().as_secs_f64() * 1_000.0;
                 let result_value = match result {
                     Ok(result) => Some(result),
@@ -438,7 +508,7 @@ impl PassManager {
                 };
                 self.profiles.push(profile.clone());
 
-                if changed {
+                if changed && matches!(pass, RegisteredPass::Logical(_)) {
                     // Resolve the query root through the pass's rewrite map.
                     if let Some(root) = ctx.query.root() {
                         let resolved = ctx.rewrites.resolve(root);
@@ -462,6 +532,9 @@ impl PassManager {
             }
 
             if !converged {
+                if let Some(result) = ctx.take_physical_planning() {
+                    ctx.query.set_root(result.logical_root);
+                }
                 return Err(OptimizeError::MaxIterationsReached { pass: pass.name() });
             }
         }
@@ -491,7 +564,9 @@ mod tests {
         let map = RewriteMap::new();
         let mut ctx = QueryContext::new();
         let op = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
             input: OperatorData::Scan(Scan {
+                execution: crate::Execution::Logical,
                 table: TableRef::bare("t"),
                 columns: vec![],
             })
@@ -507,16 +582,19 @@ mod tests {
         let mut ctx = QueryContext::new();
         let col = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let a = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("a"),
             columns: vec![col],
         })
         .add(&mut ctx);
         let b = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("b"),
             columns: vec![col],
         })
         .add(&mut ctx);
         let c = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("c"),
             columns: vec![col],
         })
@@ -558,6 +636,7 @@ mod tests {
 
         let mut ctx = QueryContext::new();
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("t"),
             columns: vec![],
         })
@@ -601,16 +680,22 @@ mod tests {
         let mut ctx = QueryContext::new();
         let col = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("old"),
             columns: vec![col],
         })
         .add(&mut ctx);
         let replacement = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("new"),
             columns: vec![col],
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: scan }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: scan,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let mut opt_ctx = crate::test_optimizer_context(ctx);
@@ -658,16 +743,22 @@ mod tests {
         let mut ctx = QueryContext::new();
         let col = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("old"),
             columns: vec![col],
         })
         .add(&mut ctx);
         let replacement = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("new"),
             columns: vec![col],
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: scan }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: scan,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let mut opt_ctx = crate::test_optimizer_context(ctx);
@@ -708,11 +799,13 @@ mod tests {
                 Ok(match ctx.query.operator(op).clone() {
                     OperatorData::Selection(selection) => {
                         let inner = OperatorData::Selection(Selection {
+                            execution: crate::Execution::Logical,
                             predicate: selection.predicate,
                             input: selection.input,
                         })
                         .add(&mut ctx.query);
                         let outer = OperatorData::Selection(Selection {
+                            execution: crate::Execution::Logical,
                             predicate: selection.predicate,
                             input: inner,
                         })
@@ -728,22 +821,29 @@ mod tests {
         let mut ctx = QueryContext::new();
         let col = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("old"),
             columns: vec![col],
         })
         .add(&mut ctx);
         let replacement = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("new"),
             columns: vec![col],
         })
         .add(&mut ctx);
         let predicate = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut ctx);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: selection }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: selection,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let mut opt_ctx = crate::test_optimizer_context(ctx);
@@ -769,34 +869,43 @@ mod tests {
         let mut ctx = QueryContext::new();
         let col = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("t"),
             columns: vec![col],
         })
         .add(&mut ctx);
         let left_predicate = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut ctx);
         let left = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: left_predicate,
             input: scan,
         })
         .add(&mut ctx);
         let right_predicate = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut ctx);
         let right = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate: right_predicate,
             input: scan,
         })
         .add(&mut ctx);
         let on = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut ctx);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on,
             outer: left,
             inner: right,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: join }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: join,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let replacement = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("replacement"),
             columns: vec![col],
         })
@@ -850,6 +959,82 @@ mod tests {
             self.0 += 1;
             Ok(PassResult::Changed)
         }
+    }
+
+    #[test]
+    fn passes_only_rewrite_the_logical_root() {
+        let mut query = QueryContext::new();
+        let scan = query.add_scan(TableRef::bare("t"), vec![]);
+        let literal = ExprData::Literal(ScalarValue::Boolean(false)).add(&mut query);
+        let predicate = ExprData::Unary {
+            op: crate::UnaryOp::Not,
+            expr: literal,
+        }
+        .add(&mut query);
+        let logical = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            input: scan,
+            predicate,
+        })
+        .add(&mut query);
+        let alternative = OperatorData::Gather(crate::Gather {
+            input: logical,
+            workers_planned: std::num::NonZeroUsize::MIN,
+        })
+        .add(&mut query);
+        let mut ctx = crate::test_optimizer_context(query);
+        let mut pm = PassManager::new();
+        pm.add_pass(OperatorRewriteAdaptor::new(ExprSimplify));
+        ctx.query.set_root(alternative);
+        assert!(matches!(
+            pm.run(&mut ctx),
+            Err(OptimizeError::PassError { .. })
+        ));
+        assert_eq!(ctx.query.operator_count(), 3);
+        ctx.query.set_root(logical);
+        pm.run(&mut ctx).unwrap();
+        assert_eq!(ctx.query.root(), Some(scan));
+        assert_eq!(alternative.get(&ctx.query).inputs(), [logical]);
+    }
+
+    #[test]
+    fn rejects_physical_subquery_before_lifting_it_into_a_join() {
+        let mut query = QueryContext::new();
+        let input = query.add_scan(TableRef::bare("orders"), vec![]);
+        let subquery = OperatorData::ConstScan(crate::ConstScan {
+            execution: crate::Execution::Physical {
+                method: (),
+                parallelism: std::num::NonZeroUsize::MIN,
+            },
+            columns: vec![],
+            rows: vec![vec![]],
+        })
+        .add(&mut query);
+        let predicate = ExprData::Exists {
+            subquery,
+            negated: false,
+        }
+        .add(&mut query);
+        let root = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            input,
+            predicate,
+        })
+        .add(&mut query);
+        query.set_root(root);
+        let mut ctx = crate::test_optimizer_context(query);
+        let mut pm = PassManager::new();
+        pm.add_pass(SubqueryToJoin);
+        let error = pm.run(&mut ctx).unwrap_err();
+        assert!(matches!(
+            error,
+            OptimizeError::PassError {
+                pass: "PassManager",
+                ..
+            }
+        ));
+        assert_eq!(ctx.query.root(), Some(root));
+        assert_eq!(ctx.query.operator_count(), 3);
     }
 
     #[test]

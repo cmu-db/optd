@@ -143,7 +143,11 @@ impl BindingContext {
 pub fn from_logical_plan(plan: &LogicalPlan, ctx: &mut QueryContext) -> FromDFResult<Operator> {
     let mut bindings = BindingContext::new();
     let root = convert_plan(plan, ctx, &mut bindings)?;
-    Ok(OperatorData::Output(Output { input: root }).add(ctx))
+    Ok(OperatorData::Output(Output {
+        execution: optd_core::Execution::Logical,
+        input: root,
+    })
+    .add(ctx))
 }
 
 // ---------------------------------------------------------------------------
@@ -197,6 +201,7 @@ fn convert_plan(
             }
 
             Ok(OperatorData::Rename(optd_core::Rename {
+                execution: optd_core::Execution::Logical,
                 alias: alias_name,
                 defs,
                 input,
@@ -234,6 +239,7 @@ fn convert_empty_relation(
         columns.push(column);
     }
     Ok(OperatorData::ConstScan(ConstScan {
+        execution: optd_core::Execution::Logical,
         columns,
         rows: if empty.produce_one_row {
             vec![vec![]]
@@ -278,7 +284,12 @@ fn convert_values(
         })
         .collect::<FromDFResult<Vec<_>>>()?;
 
-    Ok(OperatorData::ConstScan(ConstScan { columns, rows }).add(ctx))
+    Ok(OperatorData::ConstScan(ConstScan {
+        execution: optd_core::Execution::Logical,
+        columns,
+        rows,
+    })
+    .add(ctx))
 }
 
 fn convert_scan(
@@ -309,13 +320,19 @@ fn convert_scan(
         })
         .collect();
 
-    let scan_op = OperatorData::Scan(Scan { table, columns }).add(ctx);
+    let scan_op = OperatorData::Scan(Scan {
+        execution: optd_core::Execution::Logical,
+        table,
+        columns,
+    })
+    .add(ctx);
 
     if scan.filters.is_empty() {
         Ok(scan_op)
     } else {
         let predicate = combine_predicates(&scan.filters, ctx, bindings)?;
         Ok(OperatorData::Selection(Selection {
+            execution: optd_core::Execution::Logical,
             predicate,
             input: scan_op,
         })
@@ -338,7 +355,12 @@ fn convert_filter(
 ) -> FromDFResult<Operator> {
     let input = convert_plan(&filter.input, ctx, bindings)?;
     let predicate = convert_expr(&filter.predicate, ctx, bindings)?;
-    Ok(OperatorData::Selection(Selection { predicate, input }).add(ctx))
+    Ok(OperatorData::Selection(Selection {
+        execution: optd_core::Execution::Logical,
+        predicate,
+        input,
+    })
+    .add(ctx))
 }
 
 fn convert_projection(
@@ -359,7 +381,12 @@ fn convert_projection(
             return materialize_projected_column_aliases(proj, ctx, bindings, input, &columns);
         }
         bind_projection_output_names(proj, &columns, bindings);
-        Ok(OperatorData::Projection(OptdProjection { columns, input }).add(ctx))
+        Ok(OperatorData::Projection(OptdProjection {
+            execution: optd_core::Execution::Logical,
+            columns,
+            input,
+        })
+        .add(ctx))
     } else {
         let mut computations = Vec::new();
         let mut output_cols = Vec::new();
@@ -386,6 +413,7 @@ fn convert_projection(
             input
         } else {
             OperatorData::Map(Map {
+                execution: optd_core::Execution::Logical,
                 computations,
                 input,
             })
@@ -393,6 +421,7 @@ fn convert_projection(
         };
 
         Ok(OperatorData::Projection(OptdProjection {
+            execution: optd_core::Execution::Logical,
             columns: output_cols,
             input: after_map,
         })
@@ -444,12 +473,14 @@ fn materialize_projected_column_aliases(
     }
 
     let after_map = OperatorData::Map(Map {
+        execution: optd_core::Execution::Logical,
         computations,
         input,
     })
     .add(ctx);
 
     Ok(OperatorData::Projection(OptdProjection {
+        execution: optd_core::Execution::Logical,
         columns: output_cols,
         input: after_map,
     })
@@ -511,6 +542,7 @@ fn convert_aggregate(
     }
 
     Ok(OperatorData::Aggregation(Aggregation {
+        execution: optd_core::Execution::Logical,
         keys,
         aggregates,
         input,
@@ -544,11 +576,17 @@ fn convert_sort(
         })
         .collect::<FromDFResult<_>>()?;
 
-    let sort_op = OperatorData::Sort(OptdSort { keys, input }).add(ctx);
+    let sort_op = OperatorData::Sort(OptdSort {
+        execution: optd_core::Execution::Logical,
+        keys,
+        input,
+    })
+    .add(ctx);
 
     // DataFusion may push a LIMIT into Sort.fetch.
     if let Some(fetch) = sort.fetch {
         return Ok(OperatorData::Limit(OptdLimit {
+            execution: optd_core::Execution::Logical,
             fetch: Some(fetch),
             offset: 0,
             input: sort_op,
@@ -571,6 +609,7 @@ fn convert_limit(
         .and_then(|e| eval_usize_expr(e))
         .unwrap_or(0);
     Ok(OperatorData::Limit(OptdLimit {
+        execution: optd_core::Execution::Logical,
         fetch,
         offset,
         input,
@@ -623,7 +662,12 @@ fn convert_join(
     if matches!(join.join_type, DFJoinType::Inner)
         && (exprs.is_empty() || (exprs.len() == 1 && is_true_expr(exprs[0], ctx)))
     {
-        return Ok(OperatorData::CrossProduct(CrossProduct { outer, inner }).add(ctx));
+        return Ok(OperatorData::CrossProduct(CrossProduct {
+            execution: optd_core::Execution::Logical,
+            outer,
+            inner,
+        })
+        .add(ctx));
     }
 
     let on = match exprs.len() {
@@ -637,6 +681,7 @@ fn convert_join(
     };
 
     Ok(OperatorData::Join(OptdJoin {
+        execution: optd_core::Execution::Logical,
         join_type,
         on,
         outer,

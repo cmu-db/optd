@@ -376,6 +376,7 @@ fn sales_rollup_query() -> QueryContext {
     let buyer_count = ColumnData::new("buyer_count", DataType::Int64).add(&mut ctx);
 
     let users = OperatorData::Scan(Scan {
+        execution: optd_core::Execution::Logical,
         table: TableRef::bare("users"),
         columns: vec![user_id, user_age, user_region],
     })
@@ -384,6 +385,7 @@ fn sales_rollup_query() -> QueryContext {
     let orders_path =
         ExprData::Literal(ScalarValue::Utf8("orders.parquet".to_string())).add(&mut ctx);
     let orders = OperatorData::TableFunction(TableFunction {
+        execution: optd_core::Execution::Logical,
         function: TableFunctionDef::ReadParquet,
         args: vec![orders_path],
         columns: vec![order_id, order_user_id],
@@ -391,6 +393,7 @@ fn sales_rollup_query() -> QueryContext {
     .add(&mut ctx);
 
     let line_items = OperatorData::Scan(Scan {
+        execution: optd_core::Execution::Logical,
         table: TableRef::bare("line_items"),
         columns: vec![
             line_item_order_id,
@@ -401,6 +404,7 @@ fn sales_rollup_query() -> QueryContext {
     })
     .add(&mut ctx);
     let products = OperatorData::Scan(Scan {
+        execution: optd_core::Execution::Logical,
         table: TableRef::bare("products"),
         columns: vec![product_id, product_name],
     })
@@ -415,6 +419,7 @@ fn sales_rollup_query() -> QueryContext {
     }
     .add(&mut ctx);
     let users_orders = OperatorData::Join(Join {
+        execution: optd_core::Execution::Logical,
         join_type: JoinType::Inner,
         on: users_orders_on,
         outer: users,
@@ -431,6 +436,7 @@ fn sales_rollup_query() -> QueryContext {
     }
     .add(&mut ctx);
     let line_items_products = OperatorData::Join(Join {
+        execution: optd_core::Execution::Logical,
         join_type: JoinType::Inner,
         on: line_items_products_on,
         outer: line_items,
@@ -447,6 +453,7 @@ fn sales_rollup_query() -> QueryContext {
     }
     .add(&mut ctx);
     let joined = OperatorData::Join(Join {
+        execution: optd_core::Execution::Logical,
         join_type: JoinType::Inner,
         on: top_join_on,
         outer: users_orders,
@@ -469,6 +476,7 @@ fn sales_rollup_query() -> QueryContext {
     }
     .add(&mut ctx);
     let map = OperatorData::Map(Map {
+        execution: optd_core::Execution::Logical,
         computations: vec![
             (normalized_region, normalize_region),
             (gross_amount, gross_amount_expr),
@@ -497,6 +505,7 @@ fn sales_rollup_query() -> QueryContext {
     }
     .add(&mut ctx);
     let selection = OperatorData::Selection(Selection {
+        execution: optd_core::Execution::Logical,
         predicate,
         input: map,
     })
@@ -507,6 +516,7 @@ fn sales_rollup_query() -> QueryContext {
     let gross_amount_ref = ExprData::ColumnRef(gross_amount).add(&mut ctx);
     let buyer_ref = ExprData::ColumnRef(user_id).add(&mut ctx);
     let aggregation = OperatorData::Aggregation(Aggregation {
+        execution: optd_core::Execution::Logical,
         keys: vec![group_region, group_product_name],
         aggregates: vec![
             (
@@ -532,6 +542,7 @@ fn sales_rollup_query() -> QueryContext {
     .add(&mut ctx);
 
     let projection = OperatorData::Projection(Projection {
+        execution: optd_core::Execution::Logical,
         columns: vec![
             normalized_region,
             product_name,
@@ -542,7 +553,11 @@ fn sales_rollup_query() -> QueryContext {
         input: aggregation,
     })
     .add(&mut ctx);
-    let output = OperatorData::Output(Output { input: projection }).add(&mut ctx);
+    let output = OperatorData::Output(Output {
+        execution: optd_core::Execution::Logical,
+        input: projection,
+    })
+    .add(&mut ctx);
     ctx.set_root(output);
 
     ctx
@@ -556,11 +571,13 @@ fn join_with_free_column_query() -> QueryContext {
     let order_user_id = ColumnData::new("o_userkey", DataType::Int64).add(&mut ctx);
 
     let users = OperatorData::Scan(Scan {
+        execution: optd_core::Execution::Logical,
         table: TableRef::bare("users"),
         columns: vec![user_id],
     })
     .add(&mut ctx);
     let orders = OperatorData::Scan(Scan {
+        execution: optd_core::Execution::Logical,
         table: TableRef::bare("orders"),
         columns: vec![order_id, order_user_id],
     })
@@ -575,6 +592,7 @@ fn join_with_free_column_query() -> QueryContext {
     }
     .add(&mut ctx);
     let scalar_subquery = OperatorData::Selection(Selection {
+        execution: optd_core::Execution::Logical,
         predicate: correlated_predicate,
         input: orders,
     })
@@ -582,6 +600,7 @@ fn join_with_free_column_query() -> QueryContext {
 
     let on = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut ctx);
     let join = OperatorData::Join(Join {
+        execution: optd_core::Execution::Logical,
         join_type: JoinType::Single,
         on,
         outer: users,
@@ -589,11 +608,16 @@ fn join_with_free_column_query() -> QueryContext {
     })
     .add(&mut ctx);
     let projection = OperatorData::Projection(Projection {
+        execution: optd_core::Execution::Logical,
         columns: vec![user_id, order_id],
         input: join,
     })
     .add(&mut ctx);
-    let output = OperatorData::Output(Output { input: projection }).add(&mut ctx);
+    let output = OperatorData::Output(Output {
+        execution: optd_core::Execution::Logical,
+        input: projection,
+    })
+    .add(&mut ctx);
     ctx.set_root(output);
 
     ctx

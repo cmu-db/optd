@@ -7,8 +7,11 @@ pub mod analysis;
 pub mod catalog;
 pub mod cost;
 mod display;
+#[cfg(test)]
+mod formatter_tests;
 pub mod hypergraph;
 pub mod optimize;
+pub mod physical;
 pub mod statistics;
 pub mod substrait;
 pub mod tpch;
@@ -42,9 +45,11 @@ pub use hypergraph::{
 pub use optimize::{
     Direction, ExprSimplify, HolisticUnnesting, JoinOrdering, JoinTreeNormalize,
     MarkJoinToSemiJoin, OperatorRewrite, OperatorRewriteAdaptor, OptimizeError, OptimizeResult,
-    Pass, PassManager, PassProfile, PassResult, PassTrace, PredicatePushdown,
-    ProjectionElimination, QueryPass, Rewrite, RewriteMap, SubqueryToJoin, Unnesting,
+    Pass, PassManager, PassProfile, PassResult, PassTrace, PhysicalDecision, PhysicalPlanner,
+    PhysicalPlanningResult, PhysicalSkip, PredicatePushdown, ProjectionElimination, QueryPass,
+    Rewrite, RewriteMap, SubqueryToJoin, Unnesting,
 };
+pub use physical::{Execution, Gather, GatherMerge};
 pub use statistics::{ColumnSketches, EncodedScalarValue, SKETCH_VALUE_ENCODING_VERSION};
 
 /// An opaque reference to a relational operator in a [`QueryContext`].
@@ -103,6 +108,10 @@ pub enum OperatorData {
     Rename(Rename),
     /// Produces constant rows from literal expressions.
     ConstScan(ConstScan),
+    /// Collects parallel streams on the leader.
+    Gather(Gather),
+    /// Merges ordered parallel streams on the leader.
+    GatherMerge(GatherMerge),
 }
 
 impl OperatorData {
@@ -127,6 +136,14 @@ impl OperatorData {
         mut f: impl FnMut(Operator) -> Result<Operator, E>,
     ) -> Result<Self, E> {
         Ok(match self {
+            OperatorData::Gather(mut operator) => {
+                operator.input = f(operator.input)?;
+                OperatorData::Gather(operator)
+            }
+            OperatorData::GatherMerge(mut operator) => {
+                operator.input = f(operator.input)?;
+                OperatorData::GatherMerge(operator)
+            }
             OperatorData::Selection(mut operator) => {
                 operator.input = f(operator.input)?;
                 OperatorData::Selection(operator)
@@ -180,6 +197,8 @@ impl OperatorData {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Scan {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub execution: Execution<physical::ScanMethod>,
     pub table: TableRef,
     pub columns: Vec<Column>,
 }
@@ -188,6 +207,8 @@ pub struct Scan {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConstScan {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub execution: Execution,
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Expr>>,
 }
@@ -196,6 +217,8 @@ pub struct ConstScan {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Selection {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub execution: Execution,
     pub predicate: Expr,
     pub input: Operator,
 }
@@ -204,6 +227,8 @@ pub struct Selection {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Map {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub execution: Execution,
     pub computations: Vec<(Column, Expr)>,
     pub input: Operator,
 }
@@ -212,6 +237,8 @@ pub struct Map {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TableFunction {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub execution: Execution,
     pub function: TableFunctionDef,
     pub args: Vec<Expr>,
     pub columns: Vec<Column>,
@@ -221,6 +248,8 @@ pub struct TableFunction {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Join {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub execution: Execution<physical::JoinMethod>,
     pub join_type: JoinType,
     pub on: Expr,
     pub outer: Operator,
@@ -231,6 +260,8 @@ pub struct Join {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CrossProduct {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub execution: Execution,
     pub outer: Operator,
     pub inner: Operator,
 }
@@ -239,6 +270,8 @@ pub struct CrossProduct {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Sort {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub execution: Execution,
     pub keys: Vec<SortKey>,
     pub input: Operator,
 }
@@ -290,6 +323,8 @@ impl std::fmt::Display for NullOrdering {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Limit {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub execution: Execution,
     pub fetch: Option<usize>,
     pub offset: usize,
     pub input: Operator,
@@ -299,6 +334,8 @@ pub struct Limit {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Aggregation {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub execution: Execution<physical::AggregateMethod>,
     pub keys: Vec<Expr>,
     pub aggregates: Vec<(Column, AggregateExpr)>,
     pub input: Operator,
@@ -308,6 +345,8 @@ pub struct Aggregation {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Projection {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub execution: Execution,
     pub columns: Vec<Column>,
     pub input: Operator,
 }
@@ -316,6 +355,8 @@ pub struct Projection {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Output {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub execution: Execution,
     pub input: Operator,
 }
 
@@ -326,6 +367,8 @@ pub struct Output {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Rename {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub execution: Execution,
     pub alias: String,
     pub defs: Vec<(Column, Column)>,
     pub input: Operator,
@@ -556,7 +599,8 @@ pub enum NaryOp {
 
 /// Group-level expression used by [`OperatorData::Aggregation`].
 ///
-/// Aggregate expressions consume the input rows for one group and produce one scalar value.
+/// Logical and single-stage aggregates produce scalar results. Split physical
+/// aggregates exchange typed transition states instead of raw input values.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AggregateExpr {
@@ -568,6 +612,10 @@ pub enum AggregateExpr {
         arg: Expr,
         distinct: bool,
     },
+    /// Computes a transition state from the original arguments.
+    Partial(Box<physical::AggregateState>),
+    /// Combines state columns and produces the original result.
+    Final(Box<physical::AggregateState>),
 }
 
 /// Aggregate function applied by [`AggregateExpr::Func`].
@@ -776,6 +824,7 @@ pub struct OptimizerContext {
     pub analyses: AnalysisContext,
     pub rewrites: optimize::RewriteMap,
     pub(crate) optimizer_run_id: u64,
+    physical_planning: Option<PhysicalPlanningResult>,
 }
 
 /// An optimized query paired with the catalog that informed planning.
@@ -840,7 +889,19 @@ impl OptimizerContext {
             analyses: AnalysisContext::new(catalog),
             rewrites: optimize::RewriteMap::new(),
             optimizer_run_id: 0,
+            physical_planning: None,
         }
+    }
+
+    /// Borrows the terminal decision from the last successful run, if any.
+    /// Starting another run clears this result, even if the run fails.
+    pub fn physical_planning(&self) -> Option<&PhysicalPlanningResult> {
+        self.physical_planning.as_ref()
+    }
+
+    /// Removes the terminal decision without changing the active query root.
+    pub fn take_physical_planning(&mut self) -> Option<PhysicalPlanningResult> {
+        self.physical_planning.take()
     }
 
     /// Consumes this optimizer context and returns the optimized query.
@@ -893,7 +954,11 @@ impl QueryContext {
 
     /// Appends a scan over already-created columns and returns its operator handle.
     pub fn add_scan(&mut self, table: TableRef, columns: Vec<Column>) -> Operator {
-        self.add_operator(OperatorData::Scan(Scan { table, columns }))
+        self.add_operator(OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table,
+            columns,
+        }))
     }
 
     /// Resolves `table` through `catalog`, creates query columns from its schema, and appends a scan.
@@ -1142,10 +1207,39 @@ fn optimizer_visualizer_trace_json_with_analyses(
         .expect("optimizer visualizer trace serialization should not fail")
 }
 
+/// An explicit explain request does not match the supplied plan or estimates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryFormatError {
+    /// The requested handle is outside this query's operator arena.
+    InvalidRoot(Operator),
+    /// The estimates describe another root.
+    RootMismatch {
+        requested: Operator,
+        costed: Operator,
+    },
+    /// A displayed operator has no estimate in the supplied plan cost.
+    MissingEstimate(Operator),
+}
+
+impl std::fmt::Display for QueryFormatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRoot(root) => write!(f, "root {root} is not in this query"),
+            Self::RootMismatch { requested, costed } => {
+                write!(f, "cannot explain {requested} with costs for {costed}")
+            }
+            Self::MissingEstimate(op) => write!(f, "missing estimate for {op}"),
+        }
+    }
+}
+
+impl std::error::Error for QueryFormatError {}
+
 /// Configuration for query-specific formatting.
 #[derive(Debug, Clone, Default)]
 pub struct QueryFormatConfig {
     analysis_properties: Vec<AnalysisDisplayProperty>,
+    rescan_costs: bool,
 }
 
 impl QueryFormatConfig {
@@ -1154,7 +1248,15 @@ impl QueryFormatConfig {
         Self::default()
     }
 
-    /// Adds an analysis property to the formatted output.
+    /// Includes rescan startup and total when estimates are supplied.
+    pub fn with_rescan_costs(mut self) -> Self {
+        self.rescan_costs = true;
+        self
+    }
+
+    /// Adds an analysis property to the formatted output. Request
+    /// [`physical::properties::PhysicalPropertiesAnalysis`] to include delivery,
+    /// ordering, required outer columns, and worker safety.
     pub fn with_analysis<A>(mut self) -> Self
     where
         A: DisplayableOperatorAnalysis,
@@ -1170,7 +1272,7 @@ impl QueryFormatConfig {
         self
     }
 
-    /// Adds all currently supported analysis properties to the formatted output.
+    /// Adds the standard logical column analysis properties to the formatted output.
     pub fn with_all_analysis(self) -> Self {
         self.with_analysis::<CreatedColumns>()
             .with_analysis::<AvailableColumns>()
@@ -1192,6 +1294,34 @@ pub trait DisplayableOperatorAnalysis: Analyzable + Default + 'static {
 
     /// Formats this analysis' output as a display value.
     fn format_output(formatter: &QueryFormatter<'_>, output: Self::Value) -> DisplayValue;
+}
+
+impl DisplayableOperatorAnalysis for physical::properties::PhysicalPropertiesAnalysis {
+    const DISPLAY_KEY: &'static str = "analysis::physical_properties";
+
+    fn format_output(formatter: &QueryFormatter<'_>, output: Self::Value) -> DisplayValue {
+        let Some(properties) = output else {
+            return DisplayValue::Atom("unavailable".into());
+        };
+        let ordering = properties
+            .ordering
+            .iter()
+            .map(|key| formatter.format_sort_key(key))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let required_outer = properties
+            .required_outer
+            .into_iter()
+            .map(|column| formatter.format_column_name(column))
+            .collect::<Vec<_>>()
+            .join(", ");
+        DisplayValue::List(vec![
+            format!("delivery: {:?}", properties.delivery),
+            format!("ordering: [{ordering}]"),
+            format!("required_outer: [{required_outer}]"),
+            format!("worker_safe: {}", properties.worker_safe),
+        ])
+    }
 }
 
 impl DisplayableOperatorAnalysis for CreatedColumns {
@@ -1315,7 +1445,7 @@ impl<'a> QueryFormatter<'a> {
     /// Formats the reachable query plan from the root operator into a display tree.
     pub fn format(&self) -> DisplayNode {
         if let Some(root) = self.ctx.root {
-            self.format_operator(root)
+            self.format_root(root, None).expect("valid query root")
         } else {
             DisplayNode::with_kind("empty_query", "EMPTY QUERY")
         }
@@ -1323,48 +1453,93 @@ impl<'a> QueryFormatter<'a> {
 
     /// Formats the reachable query plan as flat records in deterministic DFS post-order.
     pub fn format_plan(&self) -> DisplayPlan {
-        let mut nodes = Vec::new();
-
         if let Some(root) = self.ctx.root {
-            for operator in self.dfs_post_order(root) {
-                nodes.push(self.format_operator_record(operator));
-            }
-        } else {
-            nodes.push(DisplayNodeRecord {
+            return self.format_plan_root(root, None).expect("valid query root");
+        }
+        DisplayPlan {
+            nodes: vec![DisplayNodeRecord {
                 id: 0,
                 kind: "empty_query".to_string(),
                 title: "EMPTY QUERY".to_string(),
                 fields: DisplayProperties::new(),
                 inputs: DisplayProperties::new(),
                 metadata: DisplayProperties::new(),
-            });
+            }],
         }
-
-        DisplayPlan { nodes }
     }
 
-    fn format_operator(&self, operator: Operator) -> DisplayNode {
-        let operator_display = self.format_operator_display(operator);
+    /// Formats the same nodes and estimates as [`Self::format_root`] in DFS post-order.
+    pub fn format_plan_root(
+        &self,
+        root: Operator,
+        costs: Option<&physical::PlanCost>,
+    ) -> Result<DisplayPlan, QueryFormatError> {
+        self.check_root(root, costs)?;
+        let nodes = self
+            .dfs_post_order(root)
+            .into_iter()
+            .map(|operator| self.format_operator_record(operator, costs))
+            .collect::<Result<_, _>>()?;
+        Ok(DisplayPlan { nodes })
+    }
+
+    /// Explains an existing root without changing the active root or computing costs.
+    /// Handles and estimates must come from this query. Supplied costs must name
+    /// `root` and cover every displayed node, including subqueries. Physical
+    /// nodes number repeated subquery labels from the second occurrence
+    /// (for example, `scalar subquery 2`) to keep JSON keys distinct.
+    ///
+    /// Physical nodes show planned participants as `parallelism`. Gathers also
+    /// show the background worker request as `workers_planned`. Estimates add
+    /// `rows`, `width` in bytes, `startup`, and `total`. Box text rounds rows
+    /// and costs to two decimals. JSON preserves their numeric values.
+    pub fn format_root(
+        &self,
+        root: Operator,
+        costs: Option<&physical::PlanCost>,
+    ) -> Result<DisplayNode, QueryFormatError> {
+        self.check_root(root, costs)?;
+        self.format_operator(root, costs)
+    }
+
+    fn check_root(
+        &self,
+        root: Operator,
+        costs: Option<&physical::PlanCost>,
+    ) -> Result<(), QueryFormatError> {
+        if root.0 >= self.ctx.operator_count() {
+            return Err(QueryFormatError::InvalidRoot(root));
+        }
+        if let Some(costs) = costs
+            && costs.root() != root
+        {
+            return Err(QueryFormatError::RootMismatch {
+                requested: root,
+                costed: costs.root(),
+            });
+        }
+        Ok(())
+    }
+
+    fn format_operator(
+        &self,
+        operator: Operator,
+        costs: Option<&physical::PlanCost>,
+    ) -> Result<DisplayNode, QueryFormatError> {
+        let operator_display = self.format_operator_display(operator, costs)?;
         let mut node =
             DisplayNode::with_kind(operator_display.kind, operator_display.title).with_id(operator);
 
-        for field in operator_display.fields {
-            node.fields.push(field);
-        }
-
+        node.fields = operator_display.fields;
         for input in operator_display.inputs {
-            node = node.with_input(input.name, self.format_operator(input.target));
-        }
-
-        for input in self.operator_subquery_inputs(operator) {
-            node = node.with_input(input.name, self.format_operator(input.target));
+            node = node.with_input(input.name, self.format_operator(input.target, costs)?);
         }
 
         for (key, value) in self.format_analysis_properties(operator) {
             node.metadata.insert(key, value);
         }
 
-        node
+        Ok(node)
     }
 
     fn format_column_name(&self, column: Column) -> String {
@@ -1493,6 +1668,12 @@ impl<'a> QueryFormatter<'a> {
 
     fn format_aggregate_expr(&self, aggregate: &AggregateExpr) -> String {
         match aggregate {
+            AggregateExpr::Partial(state) => {
+                format!("partial {}", self.format_aggregate_expr(state.aggregate()))
+            }
+            AggregateExpr::Final(state) => {
+                format!("final({})", self.format_column_name(state.column()))
+            }
             AggregateExpr::CountStar => "count_star()".to_string(),
             AggregateExpr::Func {
                 func,
@@ -1607,20 +1788,98 @@ impl<'a> QueryFormatter<'a> {
 
     fn operator_inputs(&self, operator: Operator) -> Vec<Operator> {
         let mut inputs = self.ctx.operator(operator).inputs();
-        inputs.extend(
-            self.operator_subquery_inputs(operator)
-                .into_iter()
-                .map(|input| input.target),
-        );
+        inputs.extend(self.ctx.subqueries(operator));
         inputs
     }
 
-    fn format_operator_display(&self, operator: Operator) -> OperatorDisplay {
-        self.ctx.operator(operator).format(self)
+    fn format_operator_display(
+        &self,
+        operator: Operator,
+        costs: Option<&physical::PlanCost>,
+    ) -> Result<OperatorDisplay, QueryFormatError> {
+        let data = self.ctx.operator(operator);
+        let mut display = data.format(self);
+        let mut occurrences = std::collections::BTreeMap::new();
+        for (label, target) in self.ctx.named_subqueries(operator) {
+            let name = if data.is_logical() {
+                label.to_owned()
+            } else {
+                let count = occurrences.entry(label).or_insert(0usize);
+                *count += 1;
+                match *count {
+                    1 => label.to_owned(),
+                    n => format!("{label} {n}"),
+                }
+            };
+            display.inputs.push(OperatorDisplayInput { name, target });
+        }
+        if let Some(parallelism) = data.parallelism() {
+            display.fields.push(display_field(
+                "parallelism",
+                DisplayValue::Count(parallelism.get()),
+            ));
+        }
+        if let Some(costs) = costs {
+            let estimate = costs
+                .get(operator)
+                .ok_or(QueryFormatError::MissingEstimate(operator))?;
+            let mut add = |key, value| {
+                display
+                    .fields
+                    .push(display_field(key, DisplayValue::Number(value)))
+            };
+            add("rows", estimate.rows);
+            add("width", estimate.width);
+            add("startup", estimate.cost.first.startup);
+            add("total", estimate.cost.first.total);
+            if self.config.rescan_costs {
+                add("rescan_startup", estimate.cost.rescan.startup);
+                add("rescan_total", estimate.cost.rescan.total);
+            }
+        }
+        Ok(display)
     }
 
-    fn format_operator_record(&self, operator: Operator) -> DisplayNodeRecord {
-        let operator_display = self.format_operator_display(operator);
+    fn format_scan_method(&self, method: &physical::ScanMethod, fields: &mut Vec<DisplayField>) {
+        use physical::ScanMethod;
+        let aware = match method {
+            ScanMethod::Sequential { parallel_aware } => {
+                fields.push(display_scalar_field("method", "Sequential"));
+                *parallel_aware
+            }
+            ScanMethod::BTree(scan) => {
+                fields.push(display_scalar_field("method", "BTree"));
+                fields.push(display_scalar_field("index", &scan.index.name));
+                fields.push(display_scalar_field(
+                    "direction",
+                    format!("{:?}", scan.direction),
+                ));
+                fields.push(display_field(
+                    "index_only",
+                    DisplayValue::Bool(scan.index_only),
+                ));
+                if !scan.bounds.is_empty() {
+                    fields.push(display_list_field(
+                        "bounds",
+                        scan.bounds.iter().map(|bound| {
+                            let predicate = self.format_expr(bound.predicate);
+                            let recheck = if bound.recheck { " (recheck)" } else { "" };
+                            format!("key {}: {predicate}{recheck}", bound.key)
+                        }),
+                    ));
+                }
+                scan.parallel_aware
+            }
+        };
+        fields.push(display_field("parallel_aware", DisplayValue::Bool(aware)));
+    }
+
+    fn format_operator_record(
+        &self,
+        operator: Operator,
+        costs: Option<&physical::PlanCost>,
+    ) -> Result<DisplayNodeRecord, QueryFormatError> {
+        let operator_display = self.format_operator_display(operator, costs)?;
         let mut record = DisplayNodeRecord {
             id: operator.0,
             kind: operator_display.kind,
@@ -1635,16 +1894,7 @@ impl<'a> QueryFormatter<'a> {
         }
 
         for (order, input) in operator_display.inputs.into_iter().enumerate() {
-            insert_input(&mut record, order, input.name, input.target);
-        }
-
-        let offset = record.inputs.len();
-        for (order, input) in self
-            .operator_subquery_inputs(operator)
-            .into_iter()
-            .enumerate()
-        {
-            insert_input(&mut record, offset + order, input.name, input.target);
+            record.inputs.insert(order, input.name, input.target.0);
         }
 
         for (order, (key, value)) in self
@@ -1655,13 +1905,36 @@ impl<'a> QueryFormatter<'a> {
             record.metadata.insert(order, key, value);
         }
 
-        record
+        Ok(record)
     }
 
-    fn operator_subquery_inputs(&self, operator: Operator) -> Vec<OperatorDisplayInput> {
+    fn format_analysis_properties(&self, operator: Operator) -> Vec<(String, DisplayValue)> {
+        self.config
+            .analysis_properties
+            .iter()
+            .map(|property| (property.key.to_string(), (property.format)(self, operator)))
+            .collect()
+    }
+}
+
+impl QueryContext {
+    /// Roots embedded in this operator's expressions, in expression order.
+    /// These are separate from [`Relation::inputs`] and may repeat.
+    pub fn subqueries(&self, operator: Operator) -> impl Iterator<Item = Operator> {
+        self.named_subqueries(operator)
+            .into_iter()
+            .map(|(_, root)| root)
+    }
+
+    fn named_subqueries(&self, operator: Operator) -> Vec<(&'static str, Operator)> {
         let mut inputs = Vec::new();
-        match self.ctx.operator(operator) {
-            OperatorData::Scan(_) => {}
+        match self.operator(operator) {
+            OperatorData::Scan(_) | OperatorData::Gather(_) => {}
+            OperatorData::GatherMerge(data) => {
+                for key in &data.keys {
+                    self.collect_expr_subquery_inputs(key.expr, &mut inputs);
+                }
+            }
             OperatorData::Selection(data) => {
                 self.collect_expr_subquery_inputs(data.predicate, &mut inputs);
             }
@@ -1693,16 +1966,18 @@ impl<'a> QueryFormatter<'a> {
                     self.collect_aggregate_subquery_inputs(aggregate, &mut inputs);
                 }
             }
-            OperatorData::Projection(_)
-            | OperatorData::Output(_)
-            | OperatorData::Rename(_)
-            | OperatorData::ConstScan(_) => {}
+            OperatorData::ConstScan(data) => {
+                for expr in data.rows.iter().flatten() {
+                    self.collect_expr_subquery_inputs(*expr, &mut inputs);
+                }
+            }
+            OperatorData::Projection(_) | OperatorData::Output(_) | OperatorData::Rename(_) => {}
         }
         inputs
     }
 
-    fn collect_expr_subquery_inputs(&self, expr: Expr, inputs: &mut Vec<OperatorDisplayInput>) {
-        match self.ctx.expr(expr) {
+    fn collect_expr_subquery_inputs(&self, expr: Expr, inputs: &mut Vec<(&'static str, Operator)>) {
+        match self.expr(expr) {
             ExprData::Literal(_) | ExprData::ColumnRef(_) => {}
             ExprData::Unary { expr, .. } | ExprData::Cast { expr, .. } => {
                 self.collect_expr_subquery_inputs(*expr, inputs);
@@ -1734,10 +2009,7 @@ impl<'a> QueryFormatter<'a> {
                 } else {
                     "exists subquery"
                 };
-                inputs.push(OperatorDisplayInput {
-                    name: name.to_string(),
-                    target: *subquery,
-                });
+                inputs.push((name, *subquery));
             }
             ExprData::InSubquery {
                 expr,
@@ -1750,16 +2022,10 @@ impl<'a> QueryFormatter<'a> {
                 } else {
                     "in subquery"
                 };
-                inputs.push(OperatorDisplayInput {
-                    name: name.to_string(),
-                    target: *subquery,
-                });
+                inputs.push((name, *subquery));
             }
             ExprData::ScalarSubquery { subquery } => {
-                inputs.push(OperatorDisplayInput {
-                    name: "scalar subquery".to_string(),
-                    target: *subquery,
-                });
+                inputs.push(("scalar subquery", *subquery));
             }
             ExprData::Like { expr, pattern, .. } => {
                 self.collect_expr_subquery_inputs(*expr, inputs);
@@ -1771,20 +2037,15 @@ impl<'a> QueryFormatter<'a> {
     fn collect_aggregate_subquery_inputs(
         &self,
         aggregate: &AggregateExpr,
-        inputs: &mut Vec<OperatorDisplayInput>,
+        inputs: &mut Vec<(&'static str, Operator)>,
     ) {
         match aggregate {
-            AggregateExpr::CountStar => {}
+            AggregateExpr::CountStar | AggregateExpr::Final(_) => {}
+            AggregateExpr::Partial(state) => {
+                self.collect_aggregate_subquery_inputs(state.aggregate(), inputs)
+            }
             AggregateExpr::Func { arg, .. } => self.collect_expr_subquery_inputs(*arg, inputs),
         }
-    }
-
-    fn format_analysis_properties(&self, operator: Operator) -> Vec<(String, DisplayValue)> {
-        self.config
-            .analysis_properties
-            .iter()
-            .map(|property| (property.key.to_string(), (property.format)(self, operator)))
-            .collect()
     }
 }
 
@@ -1830,6 +2091,8 @@ pub trait Relation {
 impl Relation for OperatorData {
     fn inputs(&self) -> Vec<Operator> {
         match self {
+            Self::Gather(operator) => operator.inputs(),
+            Self::GatherMerge(operator) => operator.inputs(),
             Self::Scan(operator) => operator.inputs(),
             Self::Selection(operator) => operator.inputs(),
             Self::Map(operator) => operator.inputs(),
@@ -1850,6 +2113,8 @@ impl Relation for OperatorData {
 impl OperatorDisplayFormat for OperatorData {
     fn format(&self, formatter: &QueryFormatter<'_>) -> OperatorDisplay {
         match self {
+            Self::Gather(operator) => operator.format(formatter),
+            Self::GatherMerge(operator) => operator.format(formatter),
             Self::Scan(operator) => operator.format(formatter),
             Self::Selection(operator) => operator.format(formatter),
             Self::Map(operator) => operator.format(formatter),
@@ -1867,22 +2132,78 @@ impl OperatorDisplayFormat for OperatorData {
     }
 }
 
+impl Relation for Gather {
+    fn inputs(&self) -> Vec<Operator> {
+        vec![self.input]
+    }
+}
+
+impl OperatorDisplayFormat for Gather {
+    fn format(&self, _formatter: &QueryFormatter<'_>) -> OperatorDisplay {
+        OperatorDisplay {
+            kind: "gather".to_string(),
+            title: "Gather".to_string(),
+            fields: vec![display_field(
+                "workers_planned",
+                DisplayValue::Count(self.workers_planned.get()),
+            )],
+            inputs: vec![OperatorDisplayInput {
+                name: "input".to_string(),
+                target: self.input,
+            }],
+        }
+    }
+}
+
+impl Relation for GatherMerge {
+    fn inputs(&self) -> Vec<Operator> {
+        vec![self.input]
+    }
+}
+
+impl OperatorDisplayFormat for GatherMerge {
+    fn format(&self, formatter: &QueryFormatter<'_>) -> OperatorDisplay {
+        OperatorDisplay {
+            kind: "gather_merge".to_string(),
+            title: "Gather Merge".to_string(),
+            fields: vec![
+                display_field(
+                    "workers_planned",
+                    DisplayValue::Count(self.workers_planned.get()),
+                ),
+                display_list_field(
+                    "keys",
+                    self.keys.iter().map(|key| formatter.format_sort_key(key)),
+                ),
+            ],
+            inputs: vec![OperatorDisplayInput {
+                name: "input".to_string(),
+                target: self.input,
+            }],
+        }
+    }
+}
+
 impl Relation for Scan {}
 
 impl OperatorDisplayFormat for Scan {
     fn format(&self, formatter: &QueryFormatter<'_>) -> OperatorDisplay {
+        let mut fields = vec![
+            display_scalar_field("table_name", self.table.to_string()),
+            display_list_field(
+                "columns",
+                self.columns
+                    .iter()
+                    .map(|column| formatter.format_column_name(*column)),
+            ),
+        ];
+        if let Execution::Physical { method, .. } = &self.execution {
+            formatter.format_scan_method(method, &mut fields);
+        }
         OperatorDisplay {
             kind: "scan".to_string(),
             title: "⊞ Scan".to_string(),
-            fields: vec![
-                display_scalar_field("table_name", self.table.to_string()),
-                display_list_field(
-                    "columns",
-                    self.columns
-                        .iter()
-                        .map(|column| formatter.format_column_name(*column)),
-                ),
-            ],
+            fields,
             inputs: Vec::new(),
         }
     }
@@ -1902,7 +2223,12 @@ impl OperatorDisplayFormat for ConstScan {
                         .iter()
                         .map(|column| formatter.format_column_name(*column)),
                 ),
-                display_scalar_field("rows", self.rows.len().to_string()),
+                match self.execution {
+                    Execution::Logical => display_scalar_field("rows", self.rows.len().to_string()),
+                    Execution::Physical { .. } => {
+                        display_field("literal_rows", DisplayValue::Count(self.rows.len()))
+                    }
+                },
             ],
             inputs: Vec::new(),
         }
@@ -2008,6 +2334,27 @@ impl OperatorDisplayFormat for Join {
                 nullable.to_string(),
             ));
         }
+        if let Execution::Physical { method, .. } = &self.execution {
+            match method {
+                physical::JoinMethod::NestedLoop => {
+                    fields.push(display_scalar_field("method", "NestedLoop"))
+                }
+                physical::JoinMethod::Hash { keys, build } => {
+                    fields.push(display_scalar_field("method", "Hash"));
+                    fields.push(display_scalar_field("build", format!("{build:?}")));
+                    fields.push(display_list_field(
+                        "hash_keys",
+                        keys.iter().map(|(outer, inner)| {
+                            format!(
+                                "{} = {}",
+                                formatter.format_expr(*outer),
+                                formatter.format_expr(*inner)
+                            )
+                        }),
+                    ));
+                }
+            }
+        }
         OperatorDisplay {
             kind: "join".to_string(),
             title: formatter.format_join_title(&self.join_type),
@@ -2110,19 +2457,26 @@ impl Relation for Aggregation {
 
 impl OperatorDisplayFormat for Aggregation {
     fn format(&self, formatter: &QueryFormatter<'_>) -> OperatorDisplay {
+        let mut fields = vec![
+            display_scalar_field("keys", formatter.format_exprs(&self.keys)),
+            display_list_field(
+                "aggregates",
+                self.aggregates.iter().map(|(column, aggregate)| {
+                    formatter.format_definition(*column, formatter.format_aggregate_expr(aggregate))
+                }),
+            ),
+        ];
+        if let Execution::Physical { method, .. } = &self.execution {
+            fields.push(display_scalar_field(
+                "method",
+                format!("{:?}", method.strategy),
+            ));
+            fields.push(display_scalar_field("stage", format!("{:?}", method.stage)));
+        }
         OperatorDisplay {
             kind: "aggregation".to_string(),
             title: "γ Aggregation".to_string(),
-            fields: vec![
-                display_scalar_field("keys", formatter.format_exprs(&self.keys)),
-                display_list_field(
-                    "aggregates",
-                    self.aggregates.iter().map(|(column, aggregate)| {
-                        formatter
-                            .format_definition(*column, formatter.format_aggregate_expr(aggregate))
-                    }),
-                ),
-            ],
+            fields,
             inputs: vec![OperatorDisplayInput {
                 name: "input".to_string(),
                 target: self.input,
@@ -2205,11 +2559,15 @@ impl OperatorDisplayFormat for Rename {
     }
 }
 
-fn display_scalar_field(key: impl Into<String>, value: impl Into<String>) -> DisplayField {
+fn display_field(key: impl Into<String>, value: DisplayValue) -> DisplayField {
     DisplayField {
         key: key.into(),
-        value: DisplayValue::Atom(value.into()),
+        value,
     }
+}
+
+fn display_scalar_field(key: impl Into<String>, value: impl Into<String>) -> DisplayField {
+    display_field(key, DisplayValue::Atom(value.into()))
 }
 
 fn display_list_field<I, S>(key: impl Into<String>, values: I) -> DisplayField
@@ -2221,15 +2579,6 @@ where
         key: key.into(),
         value: DisplayValue::List(values.into_iter().map(Into::into).collect()),
     }
-}
-
-fn insert_input(
-    record: &mut DisplayNodeRecord,
-    order: usize,
-    name: impl Into<String>,
-    target: Operator,
-) {
-    record.inputs.insert(order, name, target.0);
 }
 
 impl std::fmt::Display for QueryContext {
@@ -2251,6 +2600,7 @@ mod tests {
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let id_ref = ExprData::ColumnRef(id).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id],
         })
@@ -2270,6 +2620,7 @@ mod tests {
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let age = ColumnData::new("age", DataType::Int32).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id, age],
         })
@@ -2283,16 +2634,22 @@ mod tests {
         }
         .add(&mut ctx);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })
         .add(&mut ctx);
         let projection = OperatorData::Projection(Projection {
+            execution: crate::Execution::Logical,
             columns: vec![id],
             input: selection,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: projection }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: projection,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         assert_eq!(
@@ -2334,11 +2691,16 @@ mod tests {
         let mut ctx = QueryContext::new();
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id],
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: scan }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: scan,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let json = ctx.pretty_json();
@@ -2364,6 +2726,7 @@ mod tests {
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let age = ColumnData::new("age", DataType::Int32).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id, age],
         })
@@ -2377,11 +2740,16 @@ mod tests {
         }
         .add(&mut ctx);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: selection }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: selection,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let json = ctx.optimizer_visualizer_json("0. Initial", crate::test_analyses(&ctx));
@@ -2424,6 +2792,7 @@ mod tests {
         let mut ctx = QueryContext::new();
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id],
         })
@@ -2489,6 +2858,7 @@ mod tests {
         let mut ctx = QueryContext::new();
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id],
         })
@@ -2512,11 +2882,16 @@ mod tests {
         let mut ctx = QueryContext::new();
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id],
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: scan }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: scan,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
         let config = QueryFormatConfig::new().with_analysis::<AvailableColumns>();
 
@@ -2559,6 +2934,7 @@ mod tests {
         let mut ctx = QueryContext::new();
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id],
         })
@@ -2598,6 +2974,7 @@ mod tests {
         let mut query = QueryContext::new();
         let column = ColumnData::new("value", DataType::Int64).add(&mut query);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("t"),
             columns: vec![column],
         })
@@ -2642,12 +3019,14 @@ mod tests {
         let mut query = QueryContext::new();
         let column = ColumnData::new("value", DataType::Int64).add(&mut query);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("t"),
             columns: vec![column],
         })
         .add(&mut query);
         let predicate = ExprData::Literal(ScalarValue::Int64(1)).add(&mut query);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })
@@ -2683,11 +3062,13 @@ mod tests {
         let order_user_id = ColumnData::new("order_user_id", DataType::Int64).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![user_id],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![order_user_id],
         })
@@ -2701,13 +3082,18 @@ mod tests {
         }
         .add(&mut ctx);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on,
             outer: orders,
             inner: users,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: join }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: join,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let pretty = ctx.pretty();
@@ -2725,11 +3111,13 @@ mod tests {
         let order_id = ColumnData::new("order_id", DataType::Int64).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![user_id],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![order_id],
         })
@@ -2743,6 +3131,7 @@ mod tests {
         }
         .add(&mut ctx);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: users,
         })
@@ -2768,11 +3157,13 @@ mod tests {
         let order_user_id = ColumnData::new("order_user_id", DataType::Int64).add(&mut ctx);
 
         let users = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![user_id],
         })
         .add(&mut ctx);
         let orders = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![order_user_id],
         })
@@ -2786,13 +3177,18 @@ mod tests {
         }
         .add(&mut ctx);
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on,
             outer: orders,
             inner: users,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: join }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: join,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let flat = ctx.pretty_flat();
@@ -2817,6 +3213,7 @@ mod tests {
         let total_amount = ColumnData::new("total_amount", DataType::Float64).add(&mut ctx);
         let order_count = ColumnData::new("order_count", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("orders"),
             columns: vec![region, amount],
         })
@@ -2824,6 +3221,7 @@ mod tests {
         let region_ref = ExprData::ColumnRef(region).add(&mut ctx);
         let amount_ref = ExprData::ColumnRef(amount).add(&mut ctx);
         let aggregation = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
             keys: vec![region_ref],
             aggregates: vec![
                 (
@@ -2857,12 +3255,14 @@ mod tests {
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let age = ColumnData::new("age", DataType::Int32).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id, age],
         })
         .add(&mut ctx);
         let age_ref = ExprData::ColumnRef(age).add(&mut ctx);
         let sort = OperatorData::Sort(Sort {
+            execution: crate::Execution::Logical,
             keys: vec![SortKey {
                 expr: age_ref,
                 direction: SortDirection::Desc,
@@ -2872,6 +3272,7 @@ mod tests {
         })
         .add(&mut ctx);
         let limit = OperatorData::Limit(Limit {
+            execution: crate::Execution::Logical,
             fetch: Some(10),
             offset: 5,
             input: sort,
@@ -2904,6 +3305,7 @@ mod tests {
         let normalized_region = ColumnData::new("normalized_region", DataType::Utf8).add(&mut ctx);
         let score = ColumnData::new("score", DataType::Float64).add(&mut ctx);
         let table = OperatorData::TableFunction(TableFunction {
+            execution: crate::Execution::Logical,
             function: TableFunctionDef::extension("read_orders"),
             args: vec![path],
             columns: vec![order_id, region],
@@ -2916,6 +3318,7 @@ mod tests {
         }
         .add(&mut ctx);
         let map = OperatorData::Map(Map {
+            execution: crate::Execution::Logical,
             computations: vec![(normalized_region, normalize_region)],
             input: table,
         })
@@ -2923,6 +3326,7 @@ mod tests {
         let key = ExprData::ColumnRef(normalized_region).add(&mut ctx);
         let order_id_ref = ExprData::ColumnRef(order_id).add(&mut ctx);
         let aggregation = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
             keys: vec![key],
             aggregates: vec![(
                 score,
@@ -2956,6 +3360,7 @@ mod tests {
         let second =
             ColumnData::new("second_really_long_column_name", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("wide_table"),
             columns: vec![first, second],
         })
@@ -3053,16 +3458,19 @@ mod tests {
         let right_col = ColumnData::new("right_id", DataType::Int64).add(&mut ctx);
         let replacement_col = ColumnData::new("replacement_id", DataType::Int64).add(&mut ctx);
         let left = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("left_t"),
             columns: vec![left_col],
         })
         .add(&mut ctx);
         let right = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("right_t"),
             columns: vec![right_col],
         })
         .add(&mut ctx);
         let replacement = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("replacement_t"),
             columns: vec![replacement_col],
         })
@@ -3070,6 +3478,7 @@ mod tests {
         let predicate = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut ctx);
 
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: left,
         })
@@ -3080,6 +3489,7 @@ mod tests {
         ));
 
         let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
             join_type: JoinType::Inner,
             on: predicate,
             outer: left,
@@ -3097,6 +3507,7 @@ mod tests {
         let mut ctx = QueryContext::new();
         let col = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("t"),
             columns: vec![col],
         })
@@ -3104,6 +3515,7 @@ mod tests {
         let predicate = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut ctx);
 
         let err = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })
@@ -3113,6 +3525,7 @@ mod tests {
 
         let mut calls = 0;
         let leaf = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("leaf"),
             columns: vec![col],
         })
@@ -3132,6 +3545,7 @@ mod tests {
         let id = ColumnData::new("id", DataType::Int64).add(&mut ctx);
         let age = ColumnData::new("age", DataType::Int32).add(&mut ctx);
         let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
             table: TableRef::bare("users"),
             columns: vec![id, age],
         })
@@ -3145,11 +3559,16 @@ mod tests {
         }
         .add(&mut ctx);
         let selection = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
             predicate,
             input: scan,
         })
         .add(&mut ctx);
-        let output = OperatorData::Output(Output { input: selection }).add(&mut ctx);
+        let output = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: selection,
+        })
+        .add(&mut ctx);
         ctx.set_root(output);
 
         let serialized = serde_json::to_string(&ctx).unwrap();

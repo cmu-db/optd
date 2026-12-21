@@ -86,7 +86,8 @@ struct PhysicalPlanNode {
     columns: Vec<optd_core::Column>,
 }
 
-/// Converts a optd `QueryContext` root directly into a DataFusion physical plan.
+/// Converts the logical root directly into a DataFusion physical plan.
+/// This bridge does not execute physical methods selected for another backend.
 pub async fn to_physical_plan(
     planned: &PlannedQuery,
     session: &SessionContext,
@@ -128,12 +129,21 @@ async fn convert_operator(
     catalog: &Arc<dyn Catalog>,
     session: &SessionContext,
 ) -> ToPhysicalResult<PhysicalPlanNode> {
-    match op.get(ctx) {
+    let data = op.get(ctx);
+    match data {
+        OperatorData::Gather(_) | OperatorData::GatherMerge(_) => {
+            Err(ToPhysicalError::Unsupported("gather".into()))
+        }
+        _ if !data.is_logical() => Err(ToPhysicalError::Unsupported(format!(
+            "physical operator {op}"
+        ))),
         OperatorData::Scan(scan) => convert_scan(scan, required, &[], ctx, catalog, session).await,
 
         OperatorData::Selection(sel) => {
             reject_subquery_exprs(sel.predicate, ctx)?;
-            if let OperatorData::Scan(scan) = sel.input.get(ctx) {
+            if let OperatorData::Scan(scan) = sel.input.get(ctx)
+                && sel.input.get(ctx).is_logical()
+            {
                 let input_required =
                     merge_columns(required, &expr_columns(sel.predicate, ctx, catalog)?);
                 let input = Box::pin(convert_scan(
@@ -1411,6 +1421,7 @@ mod tests {
         let col = ColumnData::new("a", DataType::Int32).add(&mut ctx);
         let one = ExprData::Literal(ScalarValue::Int32(1)).add(&mut ctx);
         let root = OperatorData::ConstScan(ConstScan {
+            execution: optd_core::Execution::Logical,
             columns: vec![col],
             rows: vec![vec![one]],
         })
@@ -1437,16 +1448,19 @@ mod tests {
         let two = ExprData::Literal(ScalarValue::Int32(2)).add(&mut ctx);
         let true_expr = ExprData::Literal(ScalarValue::Boolean(true)).add(&mut ctx);
         let left = OperatorData::ConstScan(ConstScan {
+            execution: optd_core::Execution::Logical,
             columns: vec![left_col],
             rows: vec![vec![one]],
         })
         .add(&mut ctx);
         let right = OperatorData::ConstScan(ConstScan {
+            execution: optd_core::Execution::Logical,
             columns: vec![right_col],
             rows: vec![vec![one], vec![two]],
         })
         .add(&mut ctx);
         let root = OperatorData::Join(Join {
+            execution: optd_core::Execution::Logical,
             join_type: JoinType::Single,
             on: true_expr,
             outer: left,

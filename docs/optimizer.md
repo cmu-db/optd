@@ -24,9 +24,24 @@ This preserves analysis results associated with old handles: their payloads neve
 `QueryContext::add_operator`, `add_expr`, and `add_column`, or the payload `.add(...)` helpers, rather
 than mutating an existing node during a normal rewrite.
 
+## Physical alternatives
+
+A logical operator has `Execution::Logical` and no parallelism. To try a physical method, append
+an operator with `Execution::Physical` and keep its handle. The degree counts participants,
+including the leader if it participates. `Gather` and `GatherMerge` instead name the number of
+background workers and emit one leader stream. Only `GatherMerge` preserves the specified order.
+
+For split aggregates, use `AggregateState::new` to bind the transition column to the original
+call and result. `Aggregation::validate_states` checks the binding across physical sorts and an
+optional gather. Run `cargo run -p optd-core --example physical_ir` to inspect alternatives for
+one grouped sum without changing the logical root.
+
+Keep the active tree logical for rewrite passes and for export to Substrait or DataFusion.
+Physical alternatives outside that tree can share its column and expression handles.
+
 ## Pass Interfaces
 
-All passes implement `Pass`, which supplies a stable name. There are two implementation levels:
+All passes implement `Pass`, which supplies a stable name. Logical passes have two implementation levels:
 
 - `QueryPass` rewrites or analyzes a whole query and returns `PassResult::Changed` or
   `PassResult::Unchanged`.
@@ -60,6 +75,58 @@ next pass starts. `PassManager::new()` has no iteration limit;
 Every invocation records a `PassProfile` with pass index, pass-local iteration, result, and duration.
 `run_with_trace` additionally snapshots the query after each invocation for optimizer explain
 output.
+
+## Terminal physical planning
+
+To opt in, call `PassManager::add_physical_planner` after registering all logical passes.
+Both `run` and `run_with_trace` reject a second planner or a later pass before any rewrite.
+The default pipeline stays logical.
+
+`PhysicalPlanner::plan` receives the final logical root, the query arena, and the current analyses.
+The planner must preserve query semantics, price candidates before pruning, and return the winning
+`PlanCost` and comparison count. It must not change the active root. The manager checks arena
+references, exact estimate coverage, and physical stream properties. These checks cannot prove
+logical equivalence. The manager installs `cost.root()` directly, without adding a logical rewrite
+or pricing the winner again. The next iteration reports `Unchanged` without repeating the search.
+Both iterations use the normal profiles and trace snapshots.
+
+`OptimizerContext::physical_planning()` borrows the logical root and decision.
+`take_physical_planning()` moves the result out before you consume the context. A skip records
+`Unsupported` or `BudgetExhausted` and leaves the logical root active. An empty query, a logical-only
+run, or a failed run has no result. A failed terminal pass leaves the logical root active, even if
+it reached the iteration limit after selection. Starting a run clears the previous result before
+validation. To plan again, set the active root to the retained logical handle first. The manager
+rejects physical input. Neither query snapshots nor serialized plans contain the decision.
+
+### PostgreSQL fixed-tree search
+
+Register `physical::postgres::search::PostgresPhysicalPlanning { metadata, required }` with
+`add_physical_planner`. Supply a `PgPlanningMetadata` snapshot with storage estimates for each
+scan. Core cardinality estimates still come from the planning catalog. Run
+`cargo run -p optd-core --example fixed_search` for an in-memory example that renders the
+retained `PlanCost` without pricing the plan again.
+
+`RequiredProperties::default()` compares serial methods only. Set `workers_planned` to `Some(n)`
+to also compare a parallel-aware sequential scan with `n` background workers, capped at
+`max_parallel_workers_per_gather`. Zero disables this alternative. Leader participation changes
+scan parallelism, not the worker request. A Gather collects filtered rows before a join, scalar
+aggregate, output marker, or the query root.
+
+Search preserves join order and input sides. It compares private hash joins on the first eligible
+column equality with nested loops. Both retain the full inner join predicate. Search also handles
+selections, projections, column-reference maps, renames, output markers, and single-stage plain
+`COUNT(*)`, `SUM`, and `MIN` calls supported by the cost model. A filter directly on a scan can
+use a serial, non-covering unique B-tree probe for an exact Boolean, Int32, Int64, or Date32
+literal equality conjunct. Search keeps the filter and ignores probes under `OR`, probes without
+a measured tree height, and repeated probes without sufficient total heap pages. If the heap page,
+index page, or index row estimate is below one, search skips that probe and keeps sequential
+scans available. Search does not parameterize probes, swap join sides, or run joins in workers.
+
+One comparison is one node estimate, including child alternatives and repeated inner searches.
+`comparison_budget` defaults to 2,000,000 and cannot raise that cap. Search stops before the next
+estimate would exceed the limit. It selects the lowest first-execution total, breaking ties by
+enumeration order. Unsupported plans and exhausted budgets yield `PhysicalSkip`, never a partial
+winner. Invalid settings, missing required statistics, and malformed inputs fail the pass.
 
 ## DataFusion Pipeline
 
