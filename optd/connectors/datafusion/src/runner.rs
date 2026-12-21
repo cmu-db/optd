@@ -1371,6 +1371,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn correlated_aggregate_preserves_mark_sibling_demand() {
+        let config = SessionConfig::new().with_target_partitions(1);
+        let runner = OptdRunner::new(SessionContext::new_with_config(config));
+        for sql in [
+            "CREATE TABLE t (x BIGINT)",
+            "INSERT INTO t VALUES (1), (0)",
+            "CREATE TABLE l (k BIGINT)",
+            "INSERT INTO l VALUES (1)",
+            "CREATE TABLE p (id BIGINT)",
+            "INSERT INTO p VALUES (1)",
+            "CREATE TABLE r (a BIGINT, v BIGINT)",
+            "INSERT INTO r VALUES (1, 0)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        let sql = "SELECT x FROM (SELECT x, 1/x AS y FROM t) AS tt WHERE x=1 AND y IN \
+                   (SELECT k FROM l WHERE k IN (SELECT id FROM p) AND k>(SELECT MAX(v) FROM r WHERE a=k))";
+        let check = |batches: &[RecordBatch]| {
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].column(0).as_ref(), &Int64Array::from(vec![1]));
+        };
+        let raw = runner
+            .session
+            .sql(sql)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        check(&raw);
+        let plan = runner.parse_logical_plan(sql).await.unwrap();
+        let ir = runner.optimized_ir_from_logical_plan(&plan).await.unwrap();
+        let (_, logical, path) = runner
+            .execute_optimized_ir_with_mode(&ir, false)
+            .await
+            .unwrap();
+        assert_eq!(path, IrExecutionPath::Logical);
+        check(&logical);
+        let (_, physical, path) = runner
+            .execute_optimized_ir_with_mode(&ir, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            path,
+            IrExecutionPath::PhysicalUnsupported("correlated join input".into())
+        );
+        check(&physical);
+    }
+
+    #[tokio::test]
     async fn correlated_aggregate_after_in_marks_is_physical() {
         let runner = physical_runner();
         for sql in [
