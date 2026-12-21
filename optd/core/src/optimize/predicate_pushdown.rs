@@ -8,6 +8,7 @@ use crate::{
 };
 
 mod bounds;
+mod empty;
 
 pub struct PredicatePushdown;
 
@@ -23,6 +24,9 @@ impl OperatorRewrite for PredicatePushdown {
     }
 
     fn rewrite(&mut self, op: Operator, ctx: &mut OptimizerContext) -> OptimizeResult<Rewrite> {
+        if let Some(rewrite) = empty::fold(op, ctx) {
+            return Ok(rewrite);
+        }
         let (input, predicate) = match op.get(&ctx.query) {
             OperatorData::Selection(sel) => (sel.input, Some(sel.predicate)),
             OperatorData::Join(_) => (op, None),

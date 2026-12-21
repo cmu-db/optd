@@ -532,7 +532,7 @@ fn convert_operator_inner(
 
         OperatorData::ConstScan(const_scan) => {
             use datafusion::logical_expr::EmptyRelation;
-            let schema = const_scan_schema(&const_scan, ctx)?;
+            let schema = const_scan_schema(op, &const_scan, ctx)?;
             match const_scan.rows.len() {
                 0 => Ok(LogicalPlan::EmptyRelation(EmptyRelation {
                     produce_one_row: false,
@@ -569,15 +569,25 @@ fn convert_operator_inner(
     }
 }
 
-fn const_scan_schema(
+pub(crate) fn const_scan_schema(
+    op: Operator,
     const_scan: &optd_core::ConstScan,
     ctx: &QueryContext,
 ) -> ToDFResult<datafusion::common::DFSchemaRef> {
     use datafusion::common::DFSchema;
+    // Folding removes the expressions that supplied names and nullability.
+    let output = const_scan.rows.is_empty()
+        && ctx.root().is_some_and(
+            |root| matches!(root.get(ctx), OperatorData::Output(out) if out.input == op),
+        );
+    let names = ctx.output_names();
+    let nullable = ctx.output_nullability();
+    let width = const_scan.columns.len();
     let qualified_fields = const_scan
         .columns
         .iter()
-        .map(|column| {
+        .enumerate()
+        .map(|(i, column)| {
             let column = ctx.column(*column);
             let qualifier = column
                 .qualifier
@@ -585,7 +595,15 @@ fn const_scan_schema(
                 .map(|q| TableReference::bare(q.as_str()));
             (
                 qualifier,
-                Arc::new(Field::new(&column.name, column.ty.clone(), true)),
+                Arc::new(Field::new(
+                    if output && names.len() == width {
+                        &names[i]
+                    } else {
+                        &column.name
+                    },
+                    column.ty.clone(),
+                    !output || nullable.len() != width || nullable[i],
+                )),
             )
         })
         .collect::<Vec<_>>();

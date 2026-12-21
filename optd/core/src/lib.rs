@@ -811,6 +811,11 @@ pub struct QueryContext {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     output_nullability: Vec<bool>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    output_names: Vec<String>,
     #[cfg_attr(feature = "serde", serde(skip))]
     repeatable_scans: std::collections::HashSet<Operator>,
 }
@@ -936,6 +941,7 @@ impl QueryContext {
             exprs: Vec::new(),
             columns: Vec::new(),
             output_nullability: Vec::new(),
+            output_names: Vec::new(),
             repeatable_scans: Default::default(),
         }
     }
@@ -1005,6 +1011,16 @@ impl QueryContext {
             .collect();
 
         Ok(self.add_scan(TableRef::from(metadata.table), columns))
+    }
+
+    /// Records imported result names independently of internal column aliases.
+    pub fn set_output_names(&mut self, names: Vec<String>) {
+        self.output_names = names;
+    }
+
+    /// Returns imported field names in result order, or an empty slice if absent.
+    pub fn output_names(&self) -> &[String] {
+        &self.output_names
     }
 
     /// Records the imported output fields' nullability in result order. Logical rewrites

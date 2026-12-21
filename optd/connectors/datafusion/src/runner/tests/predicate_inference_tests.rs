@@ -17,6 +17,51 @@ async fn fixture() -> OptdRunner {
 }
 
 #[tokio::test]
+async fn proven_empty_preserves_output_and_aggregate_semantics() {
+    let runner = fixture().await;
+    let sql = "SELECT ak, COUNT(*) AS n FROM ia WHERE ak<2 AND ak>=2 GROUP BY ak";
+    let logical = runner.parse_logical_plan(sql).await.unwrap();
+    let plan = runner
+        .optimized_ir_from_logical_plan(&logical)
+        .await
+        .unwrap();
+    let q = &plan.query;
+    let OperatorData::Output(out) = q.root().unwrap().get(q) else {
+        panic!()
+    };
+    assert!(
+        matches!(out.input.get(q),OperatorData::ConstScan(s) if s.rows.is_empty()),
+        "{}",
+        q.pretty()
+    );
+    for (schema, batches) in [
+        runner.execute_physical_ir(&plan).await.unwrap(),
+        runner.execute_logical_ir(&plan).await.unwrap(),
+    ] {
+        assert_eq!(schema.fields(), logical.schema().fields());
+        assert!(batches.iter().all(|b| b.num_rows() == 0));
+    }
+    assert_physical_int_rows(
+        &runner,
+        "SELECT COUNT(*),SUM(ak) FROM ia WHERE ak<2 AND ak>=2",
+        &[&[Some(0), None]],
+    )
+    .await;
+    assert_physical_int_rows(
+        &runner,
+        "SELECT ak,bk FROM ia LEFT JOIN ib ON ak=bk AND bk>=2 WHERE ak<2",
+        &[&[Some(1), None]],
+    )
+    .await;
+    assert_physical_int_rows(
+        &runner,
+        "SELECT ak FROM ia JOIN ib ON ak=bk WHERE ak<2 AND bk>=2",
+        &[],
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn cascade_filters_all_three_inputs_on_direct_path() {
     let runner = fixture().await;
     let sql = "SELECT ak FROM ia LEFT JOIN ib ON ak=bk LEFT JOIN ic ON bk=ck WHERE ck=1";

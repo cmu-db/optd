@@ -3,13 +3,13 @@ use super::*;
 // LogicalFacts merges null-safe equivalences and stores ranges as f64. Keep
 // the original typed literal for both placement and exact comparisons.
 #[derive(Clone, PartialEq)]
-pub(super) struct Bound {
+struct Bound {
     op: BinaryOp,
     literal: ScalarValue,
 }
 
 impl Bound {
-    pub(super) fn parse(expr: Expr, q: &QueryContext) -> Option<(Column, Self)> {
+    fn parse(expr: Expr, q: &QueryContext) -> Option<(Column, Self)> {
         use BinaryOp::*;
         let ExprData::Binary { op, left, right } = expr.get(q) else {
             return None;
@@ -60,6 +60,50 @@ impl Bound {
         }
         .add(q)
     }
+}
+
+pub(super) fn contradictory(predicate: Expr, columns: &[Column], q: &QueryContext) -> bool {
+    use BinaryOp::*;
+    use arrow_schema::DataType;
+    let mut ranges = std::collections::HashMap::new();
+    for term in split_conjuncts(predicate, q) {
+        if matches!(
+            term.get(q),
+            ExprData::Literal(
+                ScalarValue::Boolean(false) | ScalarValue::Null(DataType::Boolean | DataType::Null)
+            )
+        ) {
+            return true;
+        }
+        let Some((column, bound)) = Bound::parse(term, q) else {
+            continue;
+        };
+        if !columns.contains(&column) {
+            continue;
+        }
+        // Widen before taking the successor or predecessor of an open bound.
+        let (value, min, max) = match bound.literal {
+            ScalarValue::Int32(v) | ScalarValue::Date32(v) => {
+                (i128::from(v), i128::from(i32::MIN), i128::from(i32::MAX))
+            }
+            ScalarValue::Int64(v) => (i128::from(v), i128::from(i64::MIN), i128::from(i64::MAX)),
+            _ => continue,
+        };
+        let (low, high) = ranges.entry(column).or_insert((min, max));
+        match bound.op {
+            Eq => {
+                *low = (*low).max(value);
+                *high = (*high).min(value);
+            }
+            Gt | GtEq => *low = (*low).max(value + i128::from(bound.op == Gt)),
+            Lt | LtEq => *high = (*high).min(value - i128::from(bound.op == Lt)),
+            _ => continue,
+        }
+        if *low > *high {
+            return true;
+        }
+    }
+    false
 }
 
 // Follow only paths where the child constraint remains true for every output

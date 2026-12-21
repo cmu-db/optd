@@ -600,10 +600,10 @@ async fn convert_operator(
 
         OperatorData::ConstScan(const_scan) => match const_scan.rows.len() {
             0 => {
-                let schema = schema_for_columns(ctx, &const_scan.columns);
+                let df_schema = crate::to_df_logical::const_scan_schema(op, const_scan, ctx)?;
                 Ok(PhysicalPlanNode {
-                    exec: Arc::new(EmptyExec::new(Arc::clone(&schema))),
-                    df_schema: df_schema_for_columns(ctx, &const_scan.columns)?,
+                    exec: Arc::new(EmptyExec::new(Arc::clone(df_schema.inner()))),
+                    df_schema,
                     columns: const_scan.columns.clone(),
                 })
             }

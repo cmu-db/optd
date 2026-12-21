@@ -5,6 +5,8 @@ use crate::{
 };
 use arrow_schema::DataType;
 
+#[path = "empty_tests.rs"]
+mod empty_tests;
 #[path = "inference_tests.rs"]
 mod inference_tests;
 

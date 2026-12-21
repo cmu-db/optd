@@ -151,7 +151,7 @@ selections and moves filters through projections and renames by column handle. D
 binds aliases by projection position or qualified input field. Pushdown checks that each renamed
 reference maps to a column available below the rename. It stops at maps and aggregations.
 
-Before any rewrite, `Evaluation::Skip` checks the entire candidate subtree, including both
+Before moving or inferring a predicate, `Evaluation::Skip` checks the entire candidate subtree, including both
 join inputs, the ON condition, and any filter. This also applies to adjacent selections,
 projections, and renames. The proof requires repeatable scans and excludes arithmetic, casts,
 unknown functions, aggregates, and limits. A filter can change which batches execution reads
@@ -188,7 +188,25 @@ Original filters and key equalities remain. The pass recognizes reversed compari
 column handles through projections, renames and preserved join inputs. A copied filter can reject
 NULLs on a lower outer join, so inference and reduction share the same fixpoint.
 
-DataFusion import records the original output nullability in result order. If a rewrite proves
+### Proven empty inputs
+
+In the same fixpoint, `PredicatePushdown` replaces a safe filter with a zero-row `ConstScan`
+when a conjunct is FALSE or a Boolean NULL, or when exact bounds on one available column do
+not overlap. It intersects the typed integer and day ranges above in `i128`, including open
+endpoints. It does not use estimates, floating-point ranges, null-safe equivalence classes or
+`ConstraintSet::contradictory` as proof. A comparison to NULL alone is not a supported bound.
+
+An empty scan has `rows = []`, not `[[]]`. The pass keeps `Output` and takes column handles in
+`AvailableColumns` order. Emptiness propagates through projection, rename, safe map and sort,
+a limit over an already empty input, and keyed aggregation with skippable keys and calls
+(such as `COUNT(*)`). Scalar aggregation stays in place. The pass checks `Evaluation::Skip`
+before eliminating a join or skipping a subtree. Either empty input empties INNER, CROSS and
+left SEMI. Left ANTI with an empty right input returns its left input. LEFT and RIGHT require
+an empty preserved side; FULL requires both sides empty. Otherwise the join still produces
+unmatched rows. Mark and single joins stay in place.
+
+DataFusion import records the output names and nullability in result order. Both bridges apply
+them directly when `Output` wraps a zero-row `ConstScan`. Column handles alone can lose SQL aliases. If a rewrite proves
 an output field non-null, both bridges restore the promised nullable field with a same-type
 `TRY_CAST` at export. This output contract does not supply facts to the optimizer.
 

@@ -1,0 +1,46 @@
+statement ok
+CREATE TABLE ea (ak BIGINT);
+
+statement ok
+CREATE TABLE eb (bk BIGINT);
+
+statement ok
+INSERT INTO ea VALUES (1),(1),(2),(NULL);
+
+statement ok
+INSERT INTO eb VALUES (1),(2),(NULL);
+
+query I
+SELECT ak FROM ea JOIN eb ON ak=bk WHERE ak<2 AND bk>=2;
+----
+
+query II
+SELECT ak,bk FROM ea LEFT JOIN eb ON ak=bk AND bk>=2 WHERE ak<2;
+----
+1	NULL
+1	NULL
+
+query II rowsort
+SELECT ak,bk FROM ea LEFT JOIN eb ON ak=bk AND bk>2 AND bk<1;
+----
+1	NULL
+1	NULL
+2	NULL
+NULL	NULL
+
+query II
+SELECT COUNT(*),SUM(ak) FROM ea WHERE ak>3 AND ak<=3;
+----
+0	NULL
+
+query II
+SELECT ak,COUNT(*) FROM ea WHERE ak>3 AND ak<=3 GROUP BY ak;
+----
+
+query I rowsort
+SELECT ak FROM ea WHERE NOT EXISTS (SELECT 1 FROM eb WHERE bk=ak AND bk<2 AND bk>=2);
+----
+1
+1
+2
+NULL
