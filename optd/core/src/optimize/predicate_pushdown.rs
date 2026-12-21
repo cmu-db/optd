@@ -35,7 +35,7 @@ impl OperatorRewrite for PredicatePushdown {
             }
             (OperatorData::CrossProduct(cp), _) => (JoinType::Inner, None, cp.outer, cp.inner),
             (OperatorData::Selection(sel), Some(filter))
-                if Evaluation::Skip.expr(sel.predicate, &ctx.query) =>
+                if Evaluation::Skip.input(input, &ctx.query) =>
             {
                 return Ok(Rewrite::Replace(wrap_selection(
                     vec![sel.predicate, filter],
@@ -60,6 +60,11 @@ impl OperatorRewrite for PredicatePushdown {
             || original.clone(),
             |p| reduce_join(&original, p, &outer_cols, &inner_cols, &ctx.query),
         );
+        // A new inner join can skip an entire input, including a scalar aggregate
+        // whose result is read through an otherwise harmless column comparison.
+        if join_type != original && !Evaluation::Skip.input(input, &ctx.query) {
+            return Ok(Rewrite::Keep);
+        }
         let conjuncts = predicate
             .into_iter()
             .flat_map(|p| split_conjuncts(p, &ctx.query));

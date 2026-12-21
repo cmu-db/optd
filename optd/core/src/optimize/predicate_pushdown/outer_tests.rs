@@ -7,7 +7,7 @@ use arrow_schema::DataType;
 
 fn scan(q: &mut QueryContext, name: &str) -> (Operator, Column) {
     let k = ColumnData::new("k", DataType::Int64).add(q);
-    (q.add_scan(TableRef::bare(name), vec![k]), k)
+    (q.add_repeatable_scan(TableRef::bare(name), vec![k]), k)
 }
 
 fn binary(q: &mut QueryContext, op: BinaryOp, l: Column, r: Option<Column>) -> Expr {
@@ -170,6 +170,28 @@ fn strict_disjunction_rejects_nulls_but_does_not_reduce_special_joins() {
         let root = wrap_selection(vec![filter], input, &mut q);
         assert_eq!(optimize(q.clone(), root).root(), Some(root));
     }
+}
+
+#[test]
+fn stacked_filters_cannot_skip_a_throwing_join_input() {
+    let mut q = QueryContext::new();
+    let (a, l) = scan(&mut q, "a");
+    let (b, r) = scan(&mut q, "b");
+    let value = ColumnData::new("v", DataType::Int64).add(&mut q);
+    let division = binary(&mut q, BinaryOp::Divide, r, Some(r));
+    let map = OperatorData::Map(crate::Map {
+        execution: Execution::Logical,
+        input: b,
+        computations: vec![(value, division)],
+    })
+    .add(&mut q);
+    let key = binary(&mut q, BinaryOp::Eq, l, Some(r));
+    let joined = join(&mut q, JoinType::LeftOuter, a, map, key);
+    let consumer = binary(&mut q, BinaryOp::Gt, value, None);
+    let lower = wrap_selection(vec![consumer], joined, &mut q);
+    let independent = binary(&mut q, BinaryOp::Eq, l, None);
+    let root = wrap_selection(vec![independent], lower, &mut q);
+    assert_eq!(optimize(q, root).root(), Some(root));
 }
 
 #[test]
