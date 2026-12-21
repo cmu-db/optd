@@ -144,6 +144,35 @@ At the time of writing, `default_pass_manager` registers:
 Do not duplicate this list in operational instructions; it changes as the optimizer evolves. Update
 this section when the architecture changes, while treating `default_pass_manager` as canonical.
 
+### Predicate placement and outer joins
+
+`PredicatePushdown` runs to a fixpoint before join normalization. It combines adjacent safe
+selections and moves filters through projections and renames by column handle. It stops at maps
+and aggregations. The pass uses `Evaluation::Skip` for filters and join conditions because changing
+where a predicate runs can change which rows evaluate it. Casts, arithmetic, subqueries, and
+unknown functions block these rewrites.
+
+Only a post-join filter can remove unmatched rows. For each null-supplying side, the pass asks
+whether the filter can be true when every column on that side is NULL. Ordinary comparisons with
+a direct operand from that side yield UNKNOWN. A direct `IS NOT NULL` yields FALSE. One rejecting
+arm suffices for `AND`, but every arm must reject for `OR`. References inside `COALESCE`,
+`IS NULL`, or null-safe equality do not prove rejection.
+
+Rejecting right-side NULLs turns LEFT into INNER and FULL into RIGHT. Rejecting left-side NULLs
+turns RIGHT into INNER and FULL into LEFT. Rejecting both turns FULL into INNER. The pass routes
+predicates against the resulting join type without swapping inputs or replacing column handles.
+
+| Join | Single-input WHERE moves to | Single-input ON moves to |
+| --- | --- | --- |
+| INNER | Either input | Either input |
+| LEFT | Left | Right |
+| RIGHT | Right | Left |
+| FULL | Neither | Neither |
+
+A two-input WHERE condition can join the ON conditions only for INNER. A preserved-side ON
+condition must not filter out preserved rows. The pass does not reduce semi, anti, single, or
+mark joins. It does not infer new predicates across equality keys.
+
 ## Adding or Changing a Pass
 
 1. Implement the pass under `optd/core/src/optimize/` and add its module/re-export.
