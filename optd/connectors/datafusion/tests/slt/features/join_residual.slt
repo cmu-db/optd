@@ -1,0 +1,24 @@
+statement ok
+CREATE TABLE l (k BIGINT);
+
+statement ok
+INSERT INTO l VALUES (1), (3), (3), (NULL);
+
+statement ok
+CREATE TABLE r (v BIGINT);
+
+statement ok
+INSERT INTO r VALUES (1), (2), (2);
+
+statement ok
+CREATE TABLE pairs (x BIGINT, y BIGINT);
+
+statement ok
+INSERT INTO pairs VALUES (1, 2), (3, 1);
+
+# The equalities also match (3, 1) twice. The residual must remove both rows.
+query IIII
+SELECT k, v, x, y FROM l CROSS JOIN r JOIN pairs ON k = x AND v = y AND k < v;
+----
+1 2 1 2
+1 2 1 2

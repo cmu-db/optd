@@ -424,8 +424,20 @@ mod tests {
         pm.run(&mut opt)
             .expect("join tree normalize should succeed");
 
-        let root = opt.query.root().expect("root should be set");
-        let OperatorData::CrossProduct(cross) = opt.query.operator(root) else {
+        assert_eq!(pm.profiles().len(), 2);
+        assert_eq!(pm.profiles()[0].result, Some(PassResult::Changed));
+        assert_eq!(pm.profiles()[1].result, Some(PassResult::Unchanged));
+        let root = opt.query.root().unwrap();
+        assert_eq!(
+            opt.analyses
+                .get::<crate::AvailableColumns>(&opt.query, root)
+                .unwrap(),
+            [a, b, c]
+        );
+        let OperatorData::Projection(projection) = opt.query.operator(root) else {
+            panic!("expected original output order");
+        };
+        let OperatorData::CrossProduct(cross) = opt.query.operator(projection.input) else {
             panic!("expected cross product root");
         };
         assert!(
@@ -482,15 +494,26 @@ mod tests {
         .add(&mut query);
         query.set_root(root);
 
-        let mut opt = crate::test_optimizer_context(query);
-        let mut pm = PassManager::new();
-        pm.add_pass(JoinTreeNormalize::new());
-        pm.run(&mut opt)
-            .expect("join tree normalize should succeed");
-
-        let root = opt.query.root().expect("root should be set");
-        let join_conditions = join_condition_strings(&opt.query, root);
-        assert_eq!(join_conditions.len(), 2, "{join_conditions:?}");
+        let mut expected = join_condition_strings(&query, root);
+        expected.sort();
+        let mut normalization = PassManager::new();
+        normalization.add_pass(JoinTreeNormalize::new());
+        let mut ordering = PassManager::new();
+        ordering.add_pass(crate::JoinOrdering::new());
+        for mut pm in [normalization, ordering] {
+            let mut opt = crate::test_optimizer_context(query.clone());
+            pm.run(&mut opt).unwrap();
+            let root = opt.query.root().unwrap();
+            let mut actual = join_condition_strings(&opt.query, root);
+            actual.sort();
+            assert_eq!(actual, expected, "{}", pm.profiles()[0].pass);
+            assert_eq!(
+                opt.analyses
+                    .get::<crate::AvailableColumns>(&opt.query, root)
+                    .unwrap(),
+                [a, b, c]
+            );
+        }
     }
 
     fn eq(left: Column, right: Column, query: &mut QueryContext) -> Expr {

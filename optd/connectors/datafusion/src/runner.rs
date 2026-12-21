@@ -1091,6 +1091,25 @@ mod tests {
         assert_eq!(rows, expected, "{sql}");
     }
 
+    #[tokio::test]
+    async fn join_residual_is_physical() {
+        let runner = correlated_aggregate_runner().await;
+        runner
+            .execute_sql("CREATE TABLE pairs (x BIGINT, y BIGINT)")
+            .await
+            .unwrap();
+        runner
+            .execute_sql("INSERT INTO pairs VALUES (1, 2), (3, 1)")
+            .await
+            .unwrap();
+        assert_physical_int_rows(
+            &runner,
+            "SELECT k, v, x, y FROM l CROSS JOIN r JOIN pairs ON k = x AND v = y AND k < v",
+            &[&[Some(1), Some(2), Some(1), Some(2)][..]; 2],
+        )
+        .await;
+    }
+
     const CORRELATED_EXISTS: &str = "SELECT k FROM l WHERE EXISTS \
         (SELECT COUNT(*) FROM r WHERE v = k) ORDER BY k NULLS LAST";
 
