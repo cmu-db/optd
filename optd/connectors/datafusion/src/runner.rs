@@ -1231,6 +1231,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn correlated_aggregate_mixed_scope_is_physical() {
+        let runner = correlated_aggregate_runner().await;
+        for sql in [
+            "CREATE TABLE t (k BIGINT, b BIGINT)",
+            "INSERT INTO t VALUES (1,10),(3,10),(3,20)",
+            "CREATE TABLE u (k BIGINT, b BIGINT)",
+            "INSERT INTO u VALUES (3,10),(1,20),(NULL,10)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        assert_physical_int_rows(
+            &runner,
+            "SELECT l.k, (SELECT COUNT(*) FROM t WHERE t.k=l.k AND \
+             (SELECT COUNT(*) FROM u WHERE u.b=t.b AND u.k=l.k)>0) AS n \
+             FROM l ORDER BY l.k NULLS LAST",
+            &[
+                &[Some(1), Some(0)],
+                &[Some(3), Some(1)],
+                &[Some(3), Some(1)],
+                &[None, Some(0)],
+            ],
+        )
+        .await;
+        for sql in [
+            "INSERT INTO t VALUES (3,10),(3,NULL),(NULL,10)",
+            "INSERT INTO u VALUES (3,NULL)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        for (predicate, [one, three, null]) in [
+            ("u.b=t.b AND u.k=l.k", [0, 2, 0]),
+            ("u.b IS NOT DISTINCT FROM t.b AND u.k=l.k", [0, 3, 0]),
+            ("u.b=t.b AND u.k IS NOT DISTINCT FROM l.k", [0, 2, 1]),
+            ("u.b=t.b AND (u.k=l.k OR l.k IS NULL)", [0, 2, 1]),
+            ("u.k=l.k", [1, 4, 0]),
+        ] {
+            let sql = format!(
+                "SELECT l.k, (SELECT COUNT(*) FROM t WHERE t.k IS NOT DISTINCT FROM l.k AND \
+                (SELECT COUNT(*) FROM u WHERE {predicate})>0) AS n FROM l ORDER BY l.k NULLS LAST"
+            );
+            assert_physical_int_rows(
+                &runner,
+                &sql,
+                &[
+                    &[Some(1), Some(one)],
+                    &[Some(3), Some(three)],
+                    &[Some(3), Some(three)],
+                    &[None, Some(null)],
+                ],
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
     async fn correlated_aggregate_nested_ancestor_is_physical() {
         let runner = correlated_aggregate_runner().await;
         for sql in [

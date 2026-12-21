@@ -1,4 +1,7 @@
-//! Aggregate unnesting over one distinct domain of outer bindings.
+//! Aggregate unnesting over distinct domains of outer bindings.
+
+#[cfg(test)]
+mod tests;
 
 use arrow_schema::DataType;
 
@@ -13,23 +16,33 @@ use crate::{
     optimize::{OptimizeResult, subquery_safety::Evaluation},
 };
 
-/// One entry per actual outer reference, in outer output order. The grouped domain
-/// holds the original keys. Each use of it gets its own representative columns.
+/// Each logical reference has a source in the current input. In a nested domain
+/// an ancestor's source is its representative on the rebased left side.
 struct BindingDomain {
     distinct: Operator,
     keys: Vec<Column>,
+    sources: Vec<Column>,
 }
 
 impl BindingDomain {
-    fn new(outer: Operator, keys: Vec<Column>, query: &mut QueryContext) -> Self {
+    fn new(
+        outer: Operator,
+        keys: Vec<Column>,
+        sources: Vec<Column>,
+        query: &mut QueryContext,
+    ) -> Self {
         let distinct = OperatorData::Aggregation(Aggregation {
             execution: crate::Execution::Logical,
-            keys: key_exprs(&keys, query),
+            keys: key_exprs(&sources, query),
             aggregates: vec![],
             input: outer,
         })
         .add(query);
-        Self { distinct, keys }
+        Self {
+            distinct,
+            keys,
+            sources,
+        }
     }
 
     fn representatives(&self, query: &mut QueryContext) -> (Operator, Vec<Column>) {
@@ -44,7 +57,7 @@ impl BindingDomain {
             defs: reps
                 .iter()
                 .copied()
-                .zip(self.keys.iter().copied())
+                .zip(self.sources.iter().copied())
                 .collect(),
             input: self.distinct,
         })
@@ -111,7 +124,7 @@ pub(super) fn rewrite(
         .filter(|key| free.contains(key))
         .collect();
     super::dedup_columns(&mut outer_keys);
-    let domain = BindingDomain::new(site.outer, outer_keys, &mut ctx.query);
+    let domain = BindingDomain::new(site.outer, outer_keys.clone(), outer_keys, &mut ctx.query);
     let mode = if site.join_type == JoinType::Single {
         Partition::Scalar
     } else {
@@ -176,7 +189,7 @@ pub(super) fn rewrite(
 enum Partition {
     Relation,
     Scalar,
-    AncestorOnly,
+    Nested,
 }
 
 /// Return the aggregate and one representative per domain key, in domain order.
@@ -187,26 +200,14 @@ fn partition(
     ctx: &mut OptimizerContext,
 ) -> OptimizeResult<Option<(Operator, Vec<Column>)>> {
     let safe = Evaluation::Repeat;
-    let mut predicates = Vec::new();
-    let mut inner = aggregate.input;
-    while let OperatorData::Selection(selection) = inner.get(&ctx.query) {
-        if !safe.expr(selection.predicate, &ctx.query) {
-            return Ok(None);
-        }
-        predicates.push(selection.predicate);
-        inner = selection.input;
-    }
-    // An ancestor-only scalar depends on the binding, not on the intermediate row.
-    // Its seeded result is itself a complete domain with one extra value per key.
+    let Some((mut inner, predicates)) = filtered_input(aggregate.input, &ctx.query) else {
+        return Ok(None);
+    };
     let nested = if let OperatorData::Join(join) = inner.get(&ctx.query).clone()
         && join.join_type == JoinType::Single
         && matches!(mode, Partition::Scalar)
         && super::is_true_literal(join.on, &ctx.query)
     {
-        let refs = free_columns_for(ctx, join.inner)?;
-        if refs.is_empty() || !refs.iter().all(|key| domain.keys.contains(key)) {
-            return Ok(None);
-        }
         let OperatorData::Projection(project) = join.inner.get(&ctx.query) else {
             return Ok(None);
         };
@@ -218,8 +219,11 @@ fn partition(
         {
             return Ok(None);
         }
-        inner = join.outer;
-        Some(nested.clone())
+        let Some((base, filters)) = filtered_input(join.outer, &ctx.query) else {
+            return Ok(None);
+        };
+        inner = base;
+        Some((join.inner, nested.clone(), filters))
     } else {
         None
     };
@@ -242,25 +246,27 @@ fn partition(
         return Ok(None);
     }
 
-    let (match_domain, match_keys) = if let Some(nested) = nested {
-        let Some(result) = partition(nested, domain, Partition::AncestorOnly, ctx)? else {
+    let (rows, match_keys) = if let Some((rhs, nested, filters)) = nested {
+        let Some(result) = nested_matches(inner, filters, rhs, nested, domain, predicates, ctx)?
+        else {
             return Ok(None);
         };
         result
     } else {
-        domain.representatives(&mut ctx.query)
+        let (bindings, keys) = domain.representatives(&mut ctx.query);
+        let rows = join_matches(
+            bindings,
+            inner,
+            predicates,
+            &domain.keys,
+            &keys,
+            &mut ctx.query,
+        );
+        (rows, keys)
     };
     let query = &mut ctx.query;
     let rebase = column_rewrite(&domain.keys, &match_keys);
-    let predicate = make_and(predicates, query);
-    aggregate.input = OperatorData::Join(Join {
-        execution: crate::Execution::Logical,
-        join_type: JoinType::Inner,
-        on: rebase.rewrite_expr(predicate, query),
-        outer: match_domain,
-        inner,
-    })
-    .add(query);
+    aggregate.input = rows;
     aggregate.keys.extend(key_exprs(&match_keys, query));
     let mut count_defaults = Vec::new();
     for (column, expr) in &mut aggregate.aggregates {
@@ -317,6 +323,110 @@ fn partition(
     };
 
     Ok(Some((repaired, keys)))
+}
+
+fn filtered_input(mut input: Operator, query: &QueryContext) -> Option<(Operator, Vec<Expr>)> {
+    let mut predicates = Vec::new();
+    while let OperatorData::Selection(selection) = input.get(query) {
+        if !Evaluation::Repeat.expr(selection.predicate, query) {
+            return None;
+        }
+        predicates.push(selection.predicate);
+        input = selection.input;
+    }
+    Some((input, predicates))
+}
+
+fn join_matches(
+    outer: Operator,
+    inner: Operator,
+    predicates: Vec<Expr>,
+    keys: &[Column],
+    reps: &[Column],
+    query: &mut QueryContext,
+) -> Operator {
+    let predicate = make_and(predicates, query);
+    OperatorData::Join(Join {
+        execution: crate::Execution::Logical,
+        join_type: JoinType::Inner,
+        on: column_rewrite(keys, reps).rewrite_expr(predicate, query),
+        outer,
+        inner,
+    })
+    .add(query)
+}
+
+fn nested_matches(
+    base: Operator,
+    mut filters: Vec<Expr>,
+    rhs: Operator,
+    nested: Aggregation,
+    domain: &BindingDomain,
+    predicates: Vec<Expr>,
+    ctx: &mut OptimizerContext,
+) -> OptimizeResult<Option<(Operator, Vec<Column>)>> {
+    let (parent, keys) = domain.representatives(&mut ctx.query);
+    let left = join_matches(
+        parent,
+        base,
+        filters.clone(),
+        &domain.keys,
+        &keys,
+        &mut ctx.query,
+    );
+    if !closed_tree(left, ctx)? {
+        return Ok(None);
+    }
+    let refs = free_columns_for(ctx, rhs)?;
+    if refs.is_empty()
+        || !refs
+            .iter()
+            .all(|col| identity_type(&col.get(&ctx.query).ty))
+    {
+        return Ok(None);
+    }
+    // An ancestor-only seeded result already has exactly one row per parent binding.
+    if refs.iter().all(|col| domain.keys.contains(col)) {
+        let Some((result, reps)) = partition(nested, domain, Partition::Nested, ctx)? else {
+            return Ok(None);
+        };
+        filters.extend(predicates);
+        let rows = join_matches(result, base, filters, &domain.keys, &reps, &mut ctx.query);
+        return Ok(Some((rows, reps)));
+    }
+    let rebase = column_rewrite(&domain.keys, &keys);
+    let sources: Vec<_> = refs
+        .iter()
+        .map(|col| rebase.repr.get(col).copied().unwrap_or(*col))
+        .collect();
+    let available = available_columns_for(ctx, left)?;
+    if !sources.iter().all(|col| available.contains(col)) {
+        return Ok(None);
+    }
+    // Deduplicate only the scalar's inputs. The parent aggregate must see every left row.
+    let effective = BindingDomain::new(left, refs, sources, &mut ctx.query);
+    let Some((result, result_keys)) = partition(nested, &effective, Partition::Nested, ctx)? else {
+        return Ok(None);
+    };
+    let query = &mut ctx.query;
+    let predicate = make_and(predicates, query);
+    // Restore the scalar before applying its consumer's filter. Only binding
+    // identity belongs in the Single replacement's join condition.
+    let joined = OperatorData::Join(Join {
+        execution: crate::Execution::Logical,
+        join_type: JoinType::LeftOuter,
+        outer: left,
+        inner: result,
+        on: binding_identity(&effective.sources, &result_keys, query),
+    })
+    .add(query);
+    let rows = OperatorData::Selection(crate::Selection {
+        execution: crate::Execution::Logical,
+        input: joined,
+        predicate: rebase.rewrite_expr(predicate, query),
+    })
+    .add(query);
+    Ok(Some((rows, keys)))
 }
 
 fn closed_tree(op: Operator, ctx: &mut OptimizerContext) -> OptimizeResult<bool> {

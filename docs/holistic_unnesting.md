@@ -7,8 +7,8 @@ and column metadata. They do not mutate existing handles.
 
 The pass adapts the outermost-first approach of Thomas Neumann's "Improving
 Unnesting of Complex Queries" (BTW 2025). It supports predicate lifting for
-non-aggregate subqueries and a binding domain for a single aggregate. It does not
-implement the paper's nested propagation or shared-domain materialization.
+non-aggregate subqueries and distinct binding domains for aggregates, including
+one nested scalar. It does not materialize shared domains.
 
 ## Expression lowering
 
@@ -27,11 +27,11 @@ potentially failing expressions. It does not cross `HAVING`, `LIMIT`, or
 
 ## The aggregate binding domain
 
-The aggregate rewrite admits a single aggregate with a repeatable, closed
-outer input and a repeatable, closed inner input beneath a chain of filters.
+The aggregate rewrite requires a repeatable, closed outer input and a
+repeatable, closed inner base beneath the filters.
 It allows supported maps, projections, renames, sorts, and filters above the
-aggregate. It rejects unknown functions and table providers, mixed-scope
-nested inputs, and row limits. The connector marks `MemTable` and `ListingTable` scans
+aggregate. It rejects unknown functions and table providers, unsupported
+nested shapes, and row limits. The connector marks `MemTable` and `ListingTable` scans
 as repeatable under the assumption that source data stays stable during a
 statement. Other providers are not marked by default.
 
@@ -70,14 +70,21 @@ A free-column check alone does not prove scalar cardinality.
 The domain can rescan the outer input and use a filtered nested loop for
 inequalities. The rewrite targets correctness, not a guaranteed speedup.
 
-## Limits and verification
+## Nested scalar filters
 
-A scalar filter can read one nested scalar aggregate that depends only on the
-same ancestor binding. For example, an order filter may compare the order total
-to the average shipment total for the outer customer. The projected, ungrouped
-nested aggregate must have one result and no `HAVING`. Its seeded output has
-exactly one row per customer, so it can supply the domain for matching orders.
-This does not cover references to both the customer and the current order.
+A scalar aggregate filter can read one projected, ungrouped scalar aggregate
+with one result and no `HAVING`. If that aggregate reads only ancestor values,
+its seeded output supplies one row per parent binding.
+
+If the nested filter reads both `l.k` and `t.b`, the pass first joins the
+parent domain to `t`, rebasing any filters on that input. Each resulting row
+carries a representative for `l.k` alongside `t.b`. The nested domain groups
+these pairs, including pairs with `NULL` components. The pass seeds the nested
+aggregate per pair and joins it back to the **ungrouped** intermediate rows
+by null-safe identity. Two identical `t` rows share one nested result but
+still contribute twice to the parent count.
+
+## Limits and verification
 
 The pass does not push a correlation through a null-supplying join or across a
 row limit. General nested propagation, shared
