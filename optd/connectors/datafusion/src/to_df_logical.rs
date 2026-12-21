@@ -478,6 +478,15 @@ fn convert_operator_inner(
             } else {
                 join_type
             };
+            let (outer, inner) = if df_join_type == DFJoinType::Inner {
+                let null_safe = has_null_safe_key(&condition);
+                (
+                    separate_join_modes(outer, null_safe)?,
+                    separate_join_modes(inner, null_safe)?,
+                )
+            } else {
+                (outer, inner)
+            };
             Ok(LogicalPlanBuilder::from(outer)
                 .join_on(inner, df_join_type, Some(condition))?
                 .build()?)
@@ -672,6 +681,46 @@ fn convert_semi_anti_join(
     Ok(LogicalPlanBuilder::from(outer)
         .join_on(inner, convert_join_type(&join.join_type)?, Some(condition))?
         .build()?)
+}
+
+fn has_null_safe_key(condition: &DFExpr) -> bool {
+    datafusion::logical_expr::utils::split_conjunction(condition)
+        .into_iter()
+        .any(|expr| matches!(expr, DFExpr::BinaryExpr(binary) if binary.op == DFOperator::IsNotDistinctFrom))
+}
+
+// DataFusion 56's EliminateCrossJoin flattens adjacent inner joins and
+// assigns the parent's null equality to every key. A subquery alias stops
+// flattening; restore the original names and qualifiers for the parent.
+fn separate_join_modes(input: LogicalPlan, parent_null_safe: bool) -> ToDFResult<LogicalPlan> {
+    let LogicalPlan::Join(join) = &input else {
+        return Ok(input);
+    };
+    if join.join_type != DFJoinType::Inner
+        || !(parent_null_safe || join.filter.as_ref().is_some_and(has_null_safe_key))
+    {
+        return Ok(input);
+    }
+    let schema = Arc::clone(input.schema());
+    let aliased = LogicalPlanBuilder::from(input)
+        .alias("optd_join_keys")?
+        .build()?;
+    let exprs = aliased
+        .schema()
+        .columns()
+        .into_iter()
+        .zip(schema.iter())
+        .map(|(column, (qualifier, field))| {
+            DFExpr::Column(column).alias_qualified(qualifier.cloned(), field.name())
+        })
+        .collect();
+    Ok(LogicalPlan::Projection(
+        datafusion::logical_expr::Projection::try_new_with_schema(
+            exprs,
+            Arc::new(aliased),
+            schema,
+        )?,
+    ))
 }
 
 fn convert_join_condition(
