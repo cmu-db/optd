@@ -152,6 +152,26 @@ Only `ToPhysicalError::Unsupported` triggers a fallback to
 errors propagate. In the CLI and SLT tests, `--logical` sets `optd.physical_planning` to false
 and selects logical conversion up front. Neither path runs the PostgreSQL planner.
 
+### Metadata-only PostgreSQL advice
+
+[`postgres_advisor::plan_sql`](../optd/connectors/datafusion/src/postgres_advisor.rs) binds one
+PostgreSQL SELECT block to a caller-supplied `PlanningSnapshot`. The snapshot identifies one schema
+and supplies Arrow table schemas and optional optd statistics. The advisor does not contact
+PostgreSQL, scan providers, collect statistics, or run a physical planner.
+
+Call `plan_sql(&snapshot, sql).await` on a Tokio runtime with time enabled. The owning
+`PlanningOutput` contains the logical `PlannedQuery` and a serializable response. The response
+includes the original SQL, logical trace, warnings, and join tree. For joins, `hinted_sql` prefixes one
+nested `Leading` comment and otherwise preserves the SQL byte for byte. For a single table it returns
+the original SQL unchanged. PostgreSQL still chooses access paths and join methods.
+
+Use ordinary tables, inner and cross joins, and distinct aliases for repeated table occurrences.
+Writes, multiple statements, subqueries, existing hint comments, and unsupported or ambiguous
+bindings return `AdvisorError` without a hint. The limits are 32 KiB of SQL, eight occurrences,
+1,024 expressions, and expression depth 48. Relation identifiers longer than 63 bytes are rejected
+rather than truncated. The 60-second deadline bounds the response. It cannot preempt a synchronous
+optimizer pass already running on a blocking thread.
+
 ## Adding or Changing a Pass
 
 For a logical pass in the DataFusion pipeline:
