@@ -195,6 +195,10 @@ impl<'a, M: CostModel> DPhyp<'a, M> {
             return Ok(());
         };
 
+        let combined = s1 | s2;
+        if strands_predicate(self.hg, combined, self.ctx) {
+            return Ok(());
+        }
         let edge_indices = connecting_edge_indices(s1, s2, self.hg);
         if edge_indices.is_empty() {
             return Ok(());
@@ -216,7 +220,6 @@ impl<'a, M: CostModel> DPhyp<'a, M> {
             self.ctx,
             self.analyses,
         )?;
-        let combined = s1 | s2;
 
         let better = self
             .dp
@@ -287,6 +290,55 @@ fn all_nodes_mask(n: usize) -> NodeSet {
     } else {
         (1u64 << n) - 1
     }
+}
+
+/// A subtree touching both endpoints before the full edge is available
+/// cannot evaluate the predicate, and no ancestor can separate the endpoints.
+pub(super) fn strands_predicate(hg: &QueryHypergraph, nodes: NodeSet, ctx: &QueryContext) -> bool {
+    hg.edges.iter().any(|edge| {
+        let required = edge.left | edge.right;
+        edge.left & nodes != 0
+            && edge.right & nodes != 0
+            && required & nodes != required
+            && edge.predicate.is_some_and(|p| {
+                !matches!(ctx.expr(p), ExprData::Literal(ScalarValue::Boolean(true)))
+            })
+    })
+}
+
+/// Restore the visible column order if no projection above the group already does so.
+pub(super) fn materialize_join_rewrites(
+    root: Operator,
+    ctx: &mut OptimizerContext,
+    pass: &'static str,
+) -> OptimizeResult<()> {
+    let input = match root.get(&ctx.query) {
+        OperatorData::Output(output) => output.input,
+        _ => root,
+    };
+    let rewritten = super::materialize_reachable_rewrites(input, ctx);
+    let mut columns_for = |op| {
+        ctx.analyses
+            .get::<crate::AvailableColumns>(&ctx.query, op)
+            .map_err(|error| OptimizeError::PassError {
+                pass,
+                message: error.to_string(),
+            })
+    };
+    let columns = columns_for(input)?;
+    if columns != columns_for(rewritten)? {
+        let projection = OperatorData::Projection(crate::Projection {
+            execution: crate::Execution::Logical,
+            columns,
+            input: rewritten,
+        })
+        .add(&mut ctx.query);
+        ctx.rewrites.replace(input, projection);
+    }
+    if root != input {
+        super::materialize_operator_inputs(root, ctx);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -493,7 +545,7 @@ impl<M: CostModel> QueryPass for JoinOrdering<M> {
             ctx.rewrites.replace(group_root, new_op);
         }
 
-        super::materialize_reachable_rewrites(root, ctx);
+        materialize_join_rewrites(root, ctx, self.name())?;
 
         Ok(PassResult::Changed)
     }

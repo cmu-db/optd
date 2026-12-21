@@ -14,7 +14,7 @@ use crate::{
 
 use super::{
     OptimizeError, OptimizeResult, Pass, PassResult, QueryPass,
-    join_ordering::collect_join_group_roots,
+    join_ordering::{collect_join_group_roots, materialize_join_rewrites, strands_predicate},
 };
 
 pub struct JoinTreeNormalize {
@@ -85,7 +85,7 @@ impl QueryPass for JoinTreeNormalize {
             ctx.rewrites.replace(group_root, new_op);
         }
 
-        super::materialize_reachable_rewrites(root, ctx);
+        materialize_join_rewrites(root, ctx, self.name())?;
 
         Ok(PassResult::Changed)
     }
@@ -175,6 +175,10 @@ fn normalize_group(
             });
         };
 
+        let nodes = components[left_idx].nodes | components[right_idx].nodes;
+        if strands_predicate(hg, nodes, ctx) {
+            return Ok(None);
+        }
         let edge_indices =
             collect_connecting_edges(hg, &components, &used_edges, left_idx, right_idx);
         for edge_idx in &edge_indices {
@@ -185,7 +189,7 @@ fn normalize_group(
         let right = components[right_idx].clone();
         let (op, equalities) = build_join_input(hg, &edge_indices, &left, &right, ctx);
         let merged = Component {
-            nodes: left.nodes | right.nodes,
+            nodes,
             op,
             equalities,
         };

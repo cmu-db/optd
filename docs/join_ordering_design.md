@@ -277,7 +277,12 @@ fn join_tree_to_ir(
 }
 ```
 
-For cross-product dummy edges (predicate = `None`), `on` = `ExprData::Literal(true)`.
+A dummy edge without a predicate can produce a cross product. Both `JoinTreeNormalize`
+and `JoinOrdering` reject a subtree that touches both endpoints of a nontrivial predicate
+before it contains the entire edge. For example, merging `B` with `C` strands an edge
+`{A, B} | {C}`. No later join can put `B` and `C` on opposite sides. Normalization keeps
+the original group in this case. DPhyp can try other splits. Both passes restore the
+query's output column order with a projection if the rewrite changes it.
 
 ---
 

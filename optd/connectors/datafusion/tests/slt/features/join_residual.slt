@@ -20,5 +20,26 @@ INSERT INTO pairs VALUES (1, 2), (3, 1);
 query IIII
 SELECT k, v, x, y FROM l CROSS JOIN r JOIN pairs ON k = x AND v = y AND k < v;
 ----
-1 2 1 2
-1 2 1 2
+1	2	1	2
+1	2	1	2
+
+statement ok
+INSERT INTO r VALUES (NULL);
+
+statement ok
+INSERT INTO pairs VALUES (1, 1), (NULL, NULL);
+
+# Null-safe keys do not make an ordinary residual null-safe.
+query IIII
+SELECT k, v, x, y FROM l CROSS JOIN r JOIN pairs
+ON k IS NOT DISTINCT FROM x AND v IS NOT DISTINCT FROM y AND k = v;
+----
+1	1	1	1
+
+query IIII
+SELECT k, v, x, y FROM l CROSS JOIN r JOIN pairs
+ON k IS NOT DISTINCT FROM x AND v IS NOT DISTINCT FROM y AND k IS NOT DISTINCT FROM v
+ORDER BY k NULLS LAST;
+----
+1	1	1	1
+NULL	NULL	NULL	NULL
