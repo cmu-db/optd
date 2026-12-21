@@ -306,17 +306,29 @@ pub(super) fn strands_predicate(hg: &QueryHypergraph, nodes: NodeSet, ctx: &Quer
     })
 }
 
-/// Restore the visible column order if no projection above the group already does so.
+/// Only a join whose column order reaches the output needs a restoring projection.
 pub(super) fn materialize_join_rewrites(
     root: Operator,
     ctx: &mut OptimizerContext,
     pass: &'static str,
 ) -> OptimizeResult<()> {
-    let input = match root.get(&ctx.query) {
-        OperatorData::Output(output) => output.input,
-        _ => root,
-    };
-    let rewritten = super::materialize_reachable_rewrites(input, ctx);
+    let mut group = root;
+    loop {
+        group = match group.get(&ctx.query) {
+            OperatorData::Output(output) => output.input,
+            OperatorData::Selection(selection) => selection.input,
+            OperatorData::Map(map) => map.input,
+            OperatorData::Sort(sort) => sort.input,
+            OperatorData::Limit(limit) => limit.input,
+            OperatorData::Join(_) | OperatorData::CrossProduct(_) => break,
+            _ => {
+                // Aggregation, projection and rename define their own output order.
+                super::materialize_reachable_rewrites(root, ctx);
+                return Ok(());
+            }
+        };
+    }
+    let rewritten = ctx.rewrites.resolve(group);
     let mut columns_for = |op| {
         ctx.analyses
             .get::<crate::AvailableColumns>(&ctx.query, op)
@@ -325,7 +337,7 @@ pub(super) fn materialize_join_rewrites(
                 message: error.to_string(),
             })
     };
-    let columns = columns_for(input)?;
+    let columns = columns_for(group)?;
     if columns != columns_for(rewritten)? {
         let projection = OperatorData::Projection(crate::Projection {
             execution: crate::Execution::Logical,
@@ -333,11 +345,9 @@ pub(super) fn materialize_join_rewrites(
             input: rewritten,
         })
         .add(&mut ctx.query);
-        ctx.rewrites.replace(input, projection);
+        ctx.rewrites.replace(group, projection);
     }
-    if root != input {
-        super::materialize_operator_inputs(root, ctx);
-    }
+    super::materialize_reachable_rewrites(root, ctx);
     Ok(())
 }
 
