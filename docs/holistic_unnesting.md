@@ -67,6 +67,12 @@ same-type equality between that key and a binding column in the input filters.
 The pass leaves grouped scalar queries with unproved multiplicity as `Single`.
 A free-column check alone does not prove scalar cardinality.
 
+When `IN` adds mark joins directly above the outer input, the domain can use
+just their left input. Each mark preserves every left row and adds only a
+marker. The original rows retain the marks for the `IN` test. This requires
+that no binding uses a marker, the mark predicates are safe to skip, and the
+right inputs are repeatable. The entire outer tree must still be closed.
+
 The domain can rescan the outer input and use a filtered nested loop for
 inequalities. The rewrite targets correctness, not a guaranteed speedup.
 
