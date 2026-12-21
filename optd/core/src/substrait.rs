@@ -1,6 +1,6 @@
 #![allow(deprecated)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -139,7 +139,8 @@ struct Relation {
 struct Converter {
     ctx: QueryContext,
     functions: HashMap<u32, String>,
-    next_computed_column: usize,
+    column_names: HashSet<String>,
+    next_suffix: usize,
     catalog: Option<Arc<dyn Catalog>>,
 }
 
@@ -1120,17 +1121,16 @@ impl Converter {
         Self {
             ctx: QueryContext::new(),
             functions: collect_function_anchors(plan),
-            next_computed_column: 0,
+            column_names: HashSet::new(),
+            next_suffix: 0,
             catalog: None,
         }
     }
 
     fn with_catalog(plan: &Plan, catalog: Arc<dyn Catalog>) -> Self {
         Self {
-            ctx: QueryContext::new(),
-            functions: collect_function_anchors(plan),
-            next_computed_column: 0,
             catalog: Some(catalog),
+            ..Self::new(plan)
         }
     }
 
@@ -1358,6 +1358,11 @@ impl Converter {
             let OperatorData::Scan(scan) = operator.get(&self.ctx) else {
                 unreachable!("add_scan_from_catalog always creates a scan")
             };
+            self.column_names.extend(
+                scan.columns
+                    .iter()
+                    .map(|c| self.ctx.column(*c).name.clone()),
+            );
             return Ok(Relation {
                 operator,
                 columns: scan.columns.clone(),
@@ -1973,6 +1978,7 @@ impl Converter {
             .as_ref()
             .ok_or(SubstraitError::MissingField("NamedStruct.struct"))?;
 
+        self.column_names.extend(schema.names.iter().cloned());
         fields
             .types
             .iter()
@@ -1983,7 +1989,7 @@ impl Converter {
                     .names
                     .get(index)
                     .cloned()
-                    .unwrap_or_else(|| format!("field_{index}"));
+                    .unwrap_or_else(|| self.fresh_name(format!("field_{index}")));
                 Ok(ColumnData::new(name, data_type).add(&mut self.ctx))
             })
             .collect()
@@ -2146,8 +2152,18 @@ impl Converter {
         }
     }
 
+    // Emit applies after Map, so its inputs and new fields must coexist.
+    fn fresh_name(&mut self, base: String) -> String {
+        let mut name = base.clone();
+        while !self.column_names.insert(name.clone()) {
+            name = format!("{base}_{}", self.next_suffix);
+            self.next_suffix += 1;
+        }
+        name
+    }
+
     fn add_computed_column(&mut self, name: String, ty: Option<DataType>) -> Column {
-        self.next_computed_column += 1;
+        let name = self.fresh_name(name);
         ColumnData::new(name, ty.unwrap_or(DataType::Null)).add(&mut self.ctx)
     }
 
