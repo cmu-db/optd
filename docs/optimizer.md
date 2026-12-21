@@ -98,6 +98,36 @@ it reached the iteration limit after selection. Starting a run clears the previo
 validation. To plan again, set the active root to the retained logical handle first. The manager
 rejects physical input. Neither query snapshots nor serialized plans contain the decision.
 
+### PostgreSQL fixed-tree search
+
+Register `physical::postgres::search::PostgresPhysicalPlanning { metadata, required }` with
+`add_physical_planner`. Supply a `PgPlanningMetadata` snapshot with storage estimates for each
+scan. Core cardinality estimates still come from the planning catalog. Run
+`cargo run -p optd-core --example fixed_search` for an in-memory example that renders the
+retained `PlanCost` without pricing the plan again.
+
+`RequiredProperties::default()` compares serial methods only. Set `workers_planned` to `Some(n)`
+to also compare a parallel-aware sequential scan with `n` background workers, capped at
+`max_parallel_workers_per_gather`. Zero disables this alternative. Leader participation changes
+scan parallelism, not the worker request. A Gather collects filtered rows before a join, scalar
+aggregate, output marker, or the query root.
+
+Search preserves join order and input sides. It compares private hash joins on the first eligible
+column equality with nested loops. Both retain the full inner join predicate. Search also handles
+selections, projections, column-reference maps, renames, output markers, and single-stage plain
+`COUNT(*)`, `SUM`, and `MIN` calls supported by the cost model. A filter directly on a scan can
+use a serial, non-covering unique B-tree probe for an exact Boolean, Int32, Int64, or Date32
+literal equality conjunct. Search keeps the filter and ignores probes under `OR`, probes without
+a measured tree height, and repeated probes without sufficient total heap pages. If the heap page,
+index page, or index row estimate is below one, search skips that probe and keeps sequential
+scans available. Search does not parameterize probes, swap join sides, or run joins in workers.
+
+One comparison is one node estimate, including child alternatives and repeated inner searches.
+`comparison_budget` defaults to 2,000,000 and cannot raise that cap. Search stops before the next
+estimate would exceed the limit. It selects the lowest first-execution total, breaking ties by
+enumeration order. Unsupported plans and exhausted budgets yield `PhysicalSkip`, never a partial
+winner. Invalid settings, missing required statistics, and malformed inputs fail the pass.
+
 ## DataFusion Pipeline
 
 At the time of writing, `default_pass_manager` registers:

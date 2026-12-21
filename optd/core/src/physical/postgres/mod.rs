@@ -13,6 +13,7 @@
 
 mod cost;
 mod metadata;
+pub mod search;
 
 use crate::{BinaryOp, Expr, ExprData, NaryOp, QueryContext};
 pub use cost::PostgresCostModel;
