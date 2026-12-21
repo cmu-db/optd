@@ -388,15 +388,25 @@ fn nested_matches(
     predicates: Vec<Expr>,
     ctx: &mut OptimizerContext,
 ) -> OptimizeResult<Option<(Operator, Vec<Column>)>> {
+    // SubqueryToJoin can leave independent conjuncts above Single. Apply safe
+    // ones on its left before deciding which bindings reach the scalar.
+    let value = nested.aggregates[0].0;
+    let mut consumers = Vec::new();
+    for expr in predicates
+        .into_iter()
+        .flat_map(|expr| split_conjuncts(expr, &ctx.query))
+    {
+        if Evaluation::Skip.expr(expr, &ctx.query)
+            && crate::expr_used_columns(&ctx.query, &mut ctx.analyses, expr)
+                .is_ok_and(|used| !used.contains(&value))
+        {
+            filters.push(expr);
+        } else {
+            consumers.push(expr);
+        }
+    }
     let (parent, keys) = domain.representatives(&mut ctx.query);
-    let left = join_matches(
-        parent,
-        base,
-        filters.clone(),
-        &domain.keys,
-        &keys,
-        &mut ctx.query,
-    );
+    let left = join_matches(parent, base, filters, &domain.keys, &keys, &mut ctx.query);
     if !closed_tree(left, ctx)? {
         return Ok(None);
     }
@@ -407,15 +417,6 @@ fn nested_matches(
             .all(|col| identity_type(&col.get(&ctx.query).ty))
     {
         return Ok(None);
-    }
-    // An ancestor-only seeded result already has exactly one row per parent binding.
-    if refs.iter().all(|col| domain.keys.contains(col)) {
-        let Some((result, reps)) = partition(nested, domain, Partition::Nested, ctx)? else {
-            return Ok(None);
-        };
-        filters.extend(predicates);
-        let rows = join_matches(result, base, filters, &domain.keys, &reps, &mut ctx.query);
-        return Ok(Some((rows, reps)));
     }
     let rebase = column_rewrite(&domain.keys, &keys);
     let sources: Vec<_> = refs
@@ -432,7 +433,6 @@ fn nested_matches(
         return Ok(None);
     };
     let query = &mut ctx.query;
-    let predicate = make_and(predicates, query);
     // Restore the scalar before applying its consumer's filter. Only binding
     // identity belongs in the Single replacement's join condition.
     let joined = OperatorData::Join(Join {
@@ -443,6 +443,10 @@ fn nested_matches(
         on: binding_identity(&effective.sources, &result_keys, query),
     })
     .add(query);
+    if consumers.is_empty() {
+        return Ok(Some((joined, keys)));
+    }
+    let predicate = make_and(consumers, query);
     let rows = OperatorData::Selection(crate::Selection {
         execution: crate::Execution::Logical,
         input: joined,
