@@ -74,8 +74,15 @@ Exporter gaps remain:
 - expression coverage is still conservative compared to full Substrait expression space
 - `ConstScan` export is currently unsupported in Substrait (`SubstraitError::UnsupportedRel("ConstScan")`)
 
+For a catalog-backed named read, a flat `ReadRel.base_schema` binds ordinals by field name. It may
+select or reorder catalog fields, but each name must match a distinct catalog field. Catalog types
+and nullability remain authoritative. If no base schema is supplied, the importer uses catalog
+order. Generated field names avoid source names throughout the relation tree.
+
 Importer limitations to watch:
 
+- repeated `emit` positions can produce duplicate fields before root aliases apply. The DataFusion
+  bridges do not support this shape.
 - aggregation grouping allows expression keys, but available-column analysis rejects expression aggregation keys for now
 - `ColumnData` no longer stores nullability; nullability is analysis/catalog-derived
 - Substrait type handling is still a conservative subset

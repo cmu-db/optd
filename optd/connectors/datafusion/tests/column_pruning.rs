@@ -367,6 +367,9 @@ async fn substrait_root_reuses_an_unselected_sibling_name() {
 
 #[tokio::test]
 async fn catalog_round_trip_reads_second_column_values_in_both_bridges() {
+    use optd_core::{ColumnPruning, Execution, OperatorData, PassManager, Rename};
+    use substrait::proto::{plan_rel, rel, rel_common};
+
     let session = SessionContext::new();
     for sql in [
         "CREATE TABLE t (a INT NOT NULL, b BIGINT)",
@@ -383,16 +386,43 @@ async fn catalog_round_trip_reads_second_column_values_in_both_bridges() {
         )
         .unwrap();
     let original = session
-        .sql("SELECT b FROM t")
+        .sql("SELECT b AS a FROM t")
         .await
         .unwrap()
         .into_unoptimized_plan();
     let mut q = QueryContext::new();
-    let root = from_logical_plan(&original, &mut q).unwrap();
+    let a = ColumnData::new("a", DataType::Int32).add(&mut q);
+    let b = ColumnData::new("b", DataType::Int64).add(&mut q);
+    let scan = q.add_repeatable_scan(TableRef::bare("t"), vec![a, b]);
+    let alias = ColumnData::new("a", DataType::Int64).add(&mut q);
+    let root = OperatorData::Rename(Rename {
+        execution: Execution::Logical,
+        alias: String::new(),
+        defs: vec![(alias, b)],
+        input: scan,
+    })
+    .add(&mut q);
     q.set_root(root);
     let mut ctx = OptimizerContext::new(q, catalog.clone());
-    default_pass_manager().run(&mut ctx).unwrap();
+    let mut pm = PassManager::with_max_iterations(2);
+    pm.add_pass(ColumnPruning);
+    pm.run(&mut ctx).unwrap();
+    assert_eq!(pm.profiles()[0].result, Some(PassResult::Changed));
     let plan = optd_core::substrait::to_plan(&ctx.query).unwrap();
+    let Some(plan_rel::RelType::Root(root)) = &plan.relations[0].rel_type else {
+        panic!("expected root relation");
+    };
+    let Some(rel::RelType::Project(project)) = &root.input.as_ref().unwrap().rel_type else {
+        panic!("expected project above the read");
+    };
+    let Some(rel_common::EmitKind::Emit(emit)) = &project.common.as_ref().unwrap().emit_kind else {
+        panic!("expected original read ordinal in emit");
+    };
+    assert_eq!(emit.output_mapping, [1]);
+    let Some(rel::RelType::Read(read)) = &project.input.as_ref().unwrap().rel_type else {
+        panic!("expected read");
+    };
+    assert_eq!(read.base_schema.as_ref().unwrap().names, ["a", "b"]);
     let restored = optd_core::substrait::from_plan_with_catalog(&plan, catalog.clone()).unwrap();
     let planned = PlannedQuery::new(restored, catalog);
     for batches in execute(&planned, &session).await {

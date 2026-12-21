@@ -30,6 +30,8 @@ pub fn from_plan(plan: &Plan) -> Result<QueryContext, SubstraitError> {
 }
 
 /// Converts a Substrait plan using `catalog` to resolve named table reads when possible.
+/// For resolved reads, a flat `base_schema` determines field order by name;
+/// the catalog supplies source types and nullability.
 pub fn from_plan_with_catalog(
     plan: &Plan,
     catalog: Arc<dyn Catalog>,
@@ -40,16 +42,16 @@ pub fn from_plan_with_catalog(
 /// Converts a single Substrait relation tree into this crate's relational IR.
 pub fn from_rel(rel: &Rel) -> Result<QueryContext, SubstraitError> {
     let empty = Plan::default();
-    Converter::new(&empty).convert_standalone_rel(rel)
+    Converter::new(&empty).convert_root(rel, &[])
 }
 
-/// Converts a single Substrait relation tree using `catalog` to resolve named table reads.
+/// Converts one relation tree with the same catalog binding as [`from_plan_with_catalog`].
 pub fn from_rel_with_catalog(
     rel: &Rel,
     catalog: Arc<dyn Catalog>,
 ) -> Result<QueryContext, SubstraitError> {
     let empty = Plan::default();
-    Converter::with_catalog(&empty, catalog).convert_standalone_rel(rel)
+    Converter::with_catalog(&empty, catalog).convert_root(rel, &[])
 }
 
 /// Converts the logical root into a Substrait protobuf plan. Physical nodes
@@ -139,8 +141,8 @@ struct Relation {
 struct Converter {
     ctx: QueryContext,
     functions: HashMap<u32, String>,
-    column_names: HashSet<String>,
-    next_suffix: usize,
+    source_names: HashSet<String>,
+    synthetic_columns: Vec<Column>,
     catalog: Option<Arc<dyn Catalog>>,
 }
 
@@ -1121,8 +1123,8 @@ impl Converter {
         Self {
             ctx: QueryContext::new(),
             functions: collect_function_anchors(plan),
-            column_names: HashSet::new(),
-            next_suffix: 0,
+            source_names: HashSet::new(),
+            synthetic_columns: Vec::new(),
             catalog: None,
         }
     }
@@ -1134,31 +1136,31 @@ impl Converter {
         }
     }
 
-    fn convert_plan(mut self, plan: &Plan) -> Result<QueryContext, SubstraitError> {
+    fn convert_plan(self, plan: &Plan) -> Result<QueryContext, SubstraitError> {
         let roots = plan
             .relations
             .iter()
-            .filter(|relation| relation.rel_type.is_some())
+            .filter_map(|relation| relation.rel_type.as_ref())
             .collect::<Vec<_>>();
 
-        match roots.len() {
-            0 => Err(SubstraitError::EmptyPlan),
-            1 => {
-                let relation = self.convert_plan_rel(roots[0])?;
-                let output = OperatorData::Output(Output {
-                    execution: crate::Execution::Logical,
-                    input: relation.operator,
-                })
-                .add(&mut self.ctx);
-                self.ctx.set_root(output);
-                Ok(self.ctx)
+        match roots.as_slice() {
+            [] => Err(SubstraitError::EmptyPlan),
+            [plan_rel::RelType::Rel(rel)] => self.convert_root(rel, &[]),
+            [plan_rel::RelType::Root(root)] => {
+                let input = root
+                    .input
+                    .as_ref()
+                    .ok_or(SubstraitError::MissingField("RelRoot.input"))?;
+                self.convert_root(input, &root.names)
             }
-            count => Err(SubstraitError::MultipleRoots(count)),
+            _ => Err(SubstraitError::MultipleRoots(roots.len())),
         }
     }
 
-    fn convert_standalone_rel(mut self, rel: &Rel) -> Result<QueryContext, SubstraitError> {
-        let relation = self.convert_rel(rel)?;
+    fn convert_root(mut self, rel: &Rel, names: &[String]) -> Result<QueryContext, SubstraitError> {
+        let mut relation = self.convert_rel(rel)?;
+        self.assign_synthetic_names();
+        self.apply_root_names(&mut relation, names);
         let output = OperatorData::Output(Output {
             execution: crate::Execution::Logical,
             input: relation.operator,
@@ -1166,25 +1168,6 @@ impl Converter {
         .add(&mut self.ctx);
         self.ctx.set_root(output);
         Ok(self.ctx)
-    }
-
-    fn convert_plan_rel(&mut self, plan_rel: &PlanRel) -> Result<Relation, SubstraitError> {
-        match plan_rel
-            .rel_type
-            .as_ref()
-            .ok_or(SubstraitError::MissingField("PlanRel.rel_type"))?
-        {
-            plan_rel::RelType::Rel(rel) => self.convert_rel(rel),
-            plan_rel::RelType::Root(root) => {
-                let input = root
-                    .input
-                    .as_ref()
-                    .ok_or(SubstraitError::MissingField("RelRoot.input"))?;
-                let mut relation = self.convert_rel(input)?;
-                self.apply_root_names(&mut relation, &root.names);
-                Ok(relation)
-            }
-        }
     }
 
     fn convert_rel(&mut self, rel: &Rel) -> Result<Relation, SubstraitError> {
@@ -1358,15 +1341,56 @@ impl Converter {
             let OperatorData::Scan(scan) = operator.get(&self.ctx) else {
                 unreachable!("add_scan_from_catalog always creates a scan")
             };
-            self.column_names.extend(
+            self.source_names.extend(
                 scan.columns
                     .iter()
                     .map(|c| self.ctx.column(*c).name.clone()),
             );
-            return Ok(Relation {
-                operator,
-                columns: scan.columns.clone(),
-            });
+            let Some(schema) = base_schema else {
+                return Ok(Relation {
+                    operator,
+                    columns: scan.columns.clone(),
+                });
+            };
+            let fields = schema
+                .r#struct
+                .as_ref()
+                .ok_or(SubstraitError::MissingField("NamedStruct.struct"))?;
+            if schema.names.len() != fields.types.len() {
+                return Err(SubstraitError::UnsupportedRead(
+                    "ReadRel.base_schema must name each catalog field in a flat layout",
+                ));
+            }
+            // Bind serialized ordinals before any read filter, mask, or emit.
+            let mut bindings = HashMap::new();
+            for &column in &scan.columns {
+                bindings
+                    .entry(self.ctx.column(column).name.as_str())
+                    .and_modify(|binding| *binding = None)
+                    .or_insert(Some(column));
+            }
+            let columns = schema
+                .names
+                .iter()
+                .map(|name| {
+                    bindings
+                        .remove(name.as_str())
+                        .flatten()
+                        .ok_or(SubstraitError::UnsupportedRead(
+                            "ReadRel.base_schema field has no unique catalog binding",
+                        ))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if columns == scan.columns {
+                return Ok(Relation { operator, columns });
+            }
+            let operator = OperatorData::Projection(Projection {
+                execution: crate::Execution::Logical,
+                columns: columns.clone(),
+                input: operator,
+            })
+            .add(&mut self.ctx);
+            return Ok(Relation { operator, columns });
         }
 
         let columns = self.convert_named_struct(base_schema)?;
@@ -1400,7 +1424,8 @@ impl Converter {
                     ExprData::ColumnRef(source) => Some(self.ctx.column(*source).ty.clone()),
                     _ => self.expr_output_type(expr)?,
                 };
-                let column = self.add_computed_column(format!("expr_{index}"), ty);
+                let column = self
+                    .add_synthetic_column(format!("expr_{index}"), ty.unwrap_or(DataType::Null));
                 Ok((column, value))
             })
             .collect::<Result<Vec<_>, SubstraitError>>()?;
@@ -1751,14 +1776,13 @@ impl Converter {
             }
         };
 
-        let column = self.add_computed_column(
-            format!("agg_{index}"),
-            function
-                .output_type
-                .as_ref()
-                .map(substrait_type_to_arrow)
-                .transpose()?,
-        );
+        let ty = function
+            .output_type
+            .as_ref()
+            .map(substrait_type_to_arrow)
+            .transpose()?
+            .unwrap_or(DataType::Null);
+        let column = self.add_synthetic_column(format!("agg_{index}"), ty);
         Ok((column, aggregate))
     }
 
@@ -1978,19 +2002,17 @@ impl Converter {
             .as_ref()
             .ok_or(SubstraitError::MissingField("NamedStruct.struct"))?;
 
-        self.column_names.extend(schema.names.iter().cloned());
+        self.source_names.extend(schema.names.iter().cloned());
         fields
             .types
             .iter()
             .enumerate()
             .map(|(index, ty)| {
                 let (data_type, _nullable) = substrait_type_to_column_type(ty)?;
-                let name = schema
-                    .names
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_else(|| self.fresh_name(format!("field_{index}")));
-                Ok(ColumnData::new(name, data_type).add(&mut self.ctx))
+                Ok(match schema.names.get(index) {
+                    Some(name) => ColumnData::new(name, data_type).add(&mut self.ctx),
+                    None => self.add_synthetic_column(format!("field_{index}"), data_type),
+                })
             })
             .collect()
     }
@@ -2152,19 +2174,27 @@ impl Converter {
         }
     }
 
-    // Emit applies after Map, so its inputs and new fields must coexist.
-    fn fresh_name(&mut self, base: String) -> String {
-        let mut name = base.clone();
-        while !self.column_names.insert(name.clone()) {
-            name = format!("{base}_{}", self.next_suffix);
-            self.next_suffix += 1;
-        }
-        name
+    fn add_synthetic_column(&mut self, base: String, ty: DataType) -> Column {
+        let column = ColumnData::new(base, ty).add(&mut self.ctx);
+        self.synthetic_columns.push(column);
+        column
     }
 
-    fn add_computed_column(&mut self, name: String, ty: Option<DataType>) -> Column {
-        let name = self.fresh_name(name);
-        ColumnData::new(name, ty.unwrap_or(DataType::Null)).add(&mut self.ctx)
+    fn assign_synthetic_names(&mut self) {
+        // Bind ordinals by handle first so source fields on later siblings can
+        // reserve their names before we finalize any synthetic column names.
+        let mut used = std::mem::take(&mut self.source_names);
+        let mut suffix = 0;
+        for &column in &self.synthetic_columns {
+            let data = &mut self.ctx.columns[column.0];
+            let base = &data.name;
+            let mut name = base.clone();
+            while !used.insert(name.clone()) {
+                name = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            data.name = name;
+        }
     }
 
     fn function_name(&self, reference: u32) -> String {
@@ -2855,6 +2885,20 @@ mod tests {
             )
             .unwrap();
         catalog
+    }
+
+    #[test]
+    fn catalog_read_rejects_unbound_or_repeated_base_schema_fields() {
+        for names in [&["missing"][..], &["b", "b"]] {
+            let error =
+                from_rel_with_catalog(&named_read("t", names), two_column_catalog()).unwrap_err();
+            assert_eq!(
+                error,
+                SubstraitError::UnsupportedRead(
+                    "ReadRel.base_schema field has no unique catalog binding",
+                )
+            );
+        }
     }
 
     #[test]
