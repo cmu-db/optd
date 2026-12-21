@@ -1124,6 +1124,7 @@ mod tests {
         assert_eq!(rows, expected, "{sql}");
     }
 
+    mod grouping_tests;
     mod predicate_inference_tests;
 
     #[tokio::test]

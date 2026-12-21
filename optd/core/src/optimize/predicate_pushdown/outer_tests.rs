@@ -7,6 +7,8 @@ use arrow_schema::DataType;
 
 #[path = "empty_tests.rs"]
 mod empty_tests;
+#[path = "grouping_tests.rs"]
+mod grouping_tests;
 #[path = "inference_tests.rs"]
 mod inference_tests;
 

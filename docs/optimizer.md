@@ -149,7 +149,8 @@ this section when the architecture changes, while treating `default_pass_manager
 `PredicatePushdown` runs to a fixpoint before join normalization. It combines adjacent safe
 selections and moves filters through projections and renames by column handle. DataFusion import
 binds aliases by projection position or qualified input field. Pushdown checks that each renamed
-reference maps to a column available below the rename. It stops at maps and aggregations.
+reference maps to a column available below the rename. It stops at maps. Grouped aggregation
+has a separate rule below.
 
 Before moving or inferring a predicate, `Evaluation::Skip` checks the entire candidate subtree, including both
 join inputs, the ON condition, and any filter. This also applies to adjacent selections,
@@ -187,6 +188,24 @@ right and RIGHT only right to left. FULL, special joins and null-safe keys do no
 Original filters and key equalities remain. The pass recognizes reversed comparisons and follows
 column handles through projections, renames and preserved join inputs. A copied filter can reject
 NULLs on a lower outer join, so inference and reduction share the same fixpoint.
+
+### Grouping and HAVING
+
+For a nonempty list of direct input columns, each HAVING conjunct that references only
+those keys has the same truth value for every row of a group, including a NULL group.
+`PredicatePushdown` moves such conjuncts below the aggregation. Terms with no references,
+aggregate results or unknown columns stay above. Scalar aggregation must still produce its
+single group on empty input.
+
+The rule checks `Evaluation::Skip` on the entire HAVING expression, each aggregate call and
+the input subtree. A rejected group can skip a failing aggregate argument or another HAVING
+term. Limits and unsafe inputs also block the move. The same fixpoint can then combine the
+new filter with WHERE and fold contradictory bounds.
+
+Two key-only aggregations with the same ordered column handles need only the inner one.
+The inner result already has one row per tuple, including NULLs. The rule accepts an intervening
+identity projection and requires a skippable input. It never drops a key position or infers
+uniqueness from statistics.
 
 ### Proven empty inputs
 

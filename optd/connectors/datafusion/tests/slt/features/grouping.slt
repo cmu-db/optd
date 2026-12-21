@@ -1,0 +1,43 @@
+statement ok
+CREATE TABLE gr (k BIGINT);
+
+statement ok
+INSERT INTO gr VALUES (1),(1),(2),(4),(NULL);
+
+query II rowsort
+SELECT k,COUNT(*) FROM gr GROUP BY k HAVING k>1 AND COUNT(*)=1;
+----
+2	1
+4	1
+
+query II rowsort
+SELECT COUNT(*) AS n,k FROM gr GROUP BY k HAVING k IS NULL OR k=1;
+----
+1	NULL
+2	1
+
+query I
+SELECT COUNT(*) FROM gr HAVING COUNT(*)=0;
+----
+
+query I
+SELECT COUNT(*) FROM gr WHERE k>10 HAVING COUNT(*)=0;
+----
+0
+
+query I
+SELECT COUNT(*) FROM (SELECT k FROM gr GROUP BY k);
+----
+4
+
+query II
+SELECT k,COUNT(*) FROM gr WHERE k<=1 GROUP BY k HAVING k>1;
+----
+
+query I rowsort
+SELECT k FROM (SELECT k FROM gr GROUP BY k) GROUP BY k;
+----
+1
+2
+4
+NULL
