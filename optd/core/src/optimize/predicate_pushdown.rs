@@ -9,6 +9,7 @@ use crate::{
 
 mod bounds;
 mod empty;
+mod grouping;
 
 pub struct PredicatePushdown;
 
@@ -28,7 +29,15 @@ impl OperatorRewrite for PredicatePushdown {
             return Ok(rewrite);
         }
         let (input, predicate) = match op.get(&ctx.query) {
-            OperatorData::Selection(sel) => (sel.input, Some(sel.predicate)),
+            OperatorData::Aggregation(group) => {
+                return Ok(grouping::collapse(group, &ctx.query, &mut ctx.analyses));
+            }
+            OperatorData::Selection(sel) => {
+                if let OperatorData::Aggregation(group) = sel.input.get(&ctx.query) {
+                    return Ok(grouping::push(group.clone(), sel.predicate, ctx));
+                }
+                (sel.input, Some(sel.predicate))
+            }
             OperatorData::Join(_) => (op, None),
             _ => return Ok(Rewrite::Keep),
         };
