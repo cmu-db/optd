@@ -489,6 +489,67 @@ fn unknown_height_null_type_mismatch_and_disjunction_cannot_bound_a_scan() {
     }
 }
 
+fn empty_lookup(heap_pages: f64, pages: f64, rows: f64) -> (OptimizerContext, PgPlanningMetadata) {
+    let (mut ctx, scan, id, mut pg) = items(0);
+    let predicate = equality(&mut ctx.query, id, ScalarValue::Int32(1));
+    let root = filter(&mut ctx.query, scan, predicate);
+    ctx.query.set_root(root);
+    let table = TableRef::bare("items");
+    pg.relations.get_mut(&table).unwrap().pages = heap_pages;
+    let index = PgUniqueBTree {
+        column: "id".into(),
+        pages,
+        rows,
+        tree_height: Some(0),
+    };
+    pg.unique_btrees
+        .insert(table, [("items_pkey".into(), index)].into());
+    (ctx, pg)
+}
+
+fn check_unpriceable_probe(heap_pages: f64, index_pages: f64, index_rows: f64) {
+    let (mut ctx, pg) = empty_lookup(heap_pages, index_pages, index_rows);
+    let (cost, count) = select(&mut ctx, &pg, RequiredProperties::default());
+    assert_eq!(count, 2);
+    assert_sequential(&ctx.query, cost.root());
+}
+
+#[test]
+fn empty_heap_keeps_sequential_scan_with_known_index_height() {
+    check_unpriceable_probe(0.0, 1.0, 0.0);
+    check_unpriceable_probe(0.0, 1.0, 1.0);
+    check_unpriceable_probe(0.5, 1.0, 1.0);
+}
+
+#[test]
+fn insufficient_index_pages_keep_sequential_scan() {
+    check_unpriceable_probe(1.0, 0.0, 1.0);
+    check_unpriceable_probe(1.0, 0.5, 1.0);
+}
+
+#[test]
+fn insufficient_index_rows_keep_sequential_scan() {
+    check_unpriceable_probe(1.0, 1.0, 0.0);
+    check_unpriceable_probe(1.0, 1.0, 0.5);
+}
+
+#[test]
+fn invalid_index_sizes_still_fail_on_an_empty_heap() {
+    for rows in [-1.0, f64::NAN, f64::INFINITY] {
+        let (mut ctx, pg) = empty_lookup(0.0, 1.0, rows);
+        let root = ctx.query.root().unwrap();
+        assert!(matches!(
+            run(&mut ctx, &pg, RequiredProperties::default()),
+            Err(OptimizeError::PassError {
+                pass: "PostgresPhysicalPlanning",
+                ..
+            })
+        ));
+        assert_eq!(ctx.query.root(), Some(root));
+        assert!(ctx.physical_planning().is_none());
+    }
+}
+
 #[test]
 fn repeated_literal_probes_require_sufficient_heap_pages() {
     let (mut ctx, outer, left, mut pg) = items(1024);
