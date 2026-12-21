@@ -1309,6 +1309,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn correlated_aggregate_after_in_marks_is_physical() {
+        let runner = physical_runner();
+        for sql in [
+            "CREATE TABLE stock (part BIGINT, supplier BIGINT, qty BIGINT)",
+            "INSERT INTO stock VALUES (1, 2, 5), (1, 2, 5), (1, 3, 5), (1, 4, 5), (2, 2, 5)",
+            "CREATE TABLE parts (id BIGINT)",
+            "INSERT INTO parts VALUES (1), (1), (NULL)",
+            "CREATE TABLE shipped (p BIGINT, s BIGINT, amount BIGINT)",
+            "INSERT INTO shipped VALUES (1, 2, 3), (1, 2, 4), (1, 3, 10), (2, 2, 1)",
+        ] {
+            runner.execute_sql(sql).await.unwrap();
+        }
+        assert_physical_int_rows(
+            &runner,
+            "SELECT supplier FROM stock WHERE part IN (SELECT id FROM parts) \
+             AND qty > (SELECT 0.5 * SUM(amount) FROM shipped WHERE p = part AND s = supplier)",
+            &[&[Some(2)], &[Some(2)]],
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn correlated_aggregate_mixed_scope_is_physical() {
         let runner = correlated_aggregate_runner().await;
         for sql in [

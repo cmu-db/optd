@@ -256,6 +256,60 @@ fn upper_equality_stays_above_the_fallible_scalar_filter() {
 }
 
 #[test]
+fn binding_domain_requires_stable_mark_inputs_and_infallible_operands() {
+    for (stable, division, expected) in [
+        (true, false, PassResult::Changed),
+        (false, false, PassResult::Unchanged),
+        (true, true, PassResult::Unchanged),
+    ] {
+        let mut ctx = mixed_scope(Shape::Equality);
+        let q = &mut ctx.query;
+        let OperatorData::Join(mut scalar) = q.root().unwrap().get(q).clone() else {
+            unreachable!()
+        };
+        let marker = ColumnData::new("matched", DataType::Boolean).add(q);
+        let key = ColumnData::new("key", DataType::Int64).add(q);
+        let inner = if stable {
+            q.add_repeatable_scan(TableRef::bare("parts"), vec![key])
+        } else {
+            q.add_scan(TableRef::bare("parts"), vec![key])
+        };
+        let one = ExprData::Literal(ScalarValue::Int64(1)).add(q);
+        let mut operand = ExprData::ColumnRef(key).add(q);
+        if division {
+            operand = ExprData::Binary {
+                op: BinaryOp::Divide,
+                left: one,
+                right: operand,
+            }
+            .add(q);
+        }
+        scalar.outer = OperatorData::Join(Join {
+            execution: Logical,
+            join_type: JoinType::LeftMark {
+                marker,
+                nullable: false,
+            },
+            outer: scalar.outer,
+            inner,
+            on: ExprData::Binary {
+                op: BinaryOp::Eq,
+                left: one,
+                right: operand,
+            }
+            .add(q),
+        })
+        .add(q);
+        let root = OperatorData::Join(scalar).add(q);
+        q.set_root(root);
+        assert_eq!(
+            super::super::HolisticUnnesting.run(&mut ctx).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn does_not_publish_a_partial_rewrite_for_a_grouped_nested_scalar() {
     let mut ctx = mixed_scope(Shape::Grouped);
     let original = ctx.query.root();
