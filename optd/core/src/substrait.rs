@@ -2874,6 +2874,57 @@ mod tests {
     }
 
     #[test]
+    fn root_name_swap_never_exposes_colliding_source_and_output_fields() {
+        use crate::{AvailableColumns, ColumnNullability, Relation as _};
+        let catalog = two_column_catalog();
+        let mut q = QueryContext::new();
+        let scan = q
+            .add_scan_from_catalog(catalog.as_ref(), TableRef::bare("t"))
+            .unwrap();
+        q.set_root(scan);
+        let mut plan = to_plan(&q).unwrap();
+        let Some(plan_rel::RelType::Root(root)) = plan.relations[0].rel_type.as_mut() else {
+            panic!()
+        };
+        root.names = vec!["b".into(), "a".into()];
+        for _ in 0..2 {
+            let q = from_plan_with_catalog(&plan, catalog.clone()).unwrap();
+            let mut analyses = q.analyze(catalog.clone());
+            let root = q.root().unwrap();
+            let out = analyses.get::<AvailableColumns>(&q, root).unwrap();
+            assert_eq!(out.len(), 2);
+            assert_eq!(
+                out.iter()
+                    .map(|&c| q.column(c).name.as_str())
+                    .collect::<Vec<_>>(),
+                ["b", "a"]
+            );
+            assert_eq!(q.column(out[0]).ty, DataType::Int32);
+            assert_eq!(q.column(out[1]).ty, DataType::Int64);
+            assert_eq!(
+                analyses.get::<ColumnNullability>(&q, root).unwrap(),
+                [(out[0], false), (out[1], true)]
+            );
+            let mut pending = vec![root];
+            while let Some(op) = pending.pop() {
+                let columns = analyses.get::<AvailableColumns>(&q, op).unwrap();
+                let names = columns
+                    .iter()
+                    .map(|&c| q.column(c).name.as_str())
+                    .collect::<std::collections::HashSet<_>>();
+                assert_eq!(
+                    names.len(),
+                    columns.len(),
+                    "colliding fields at {:?}",
+                    op.get(&q)
+                );
+                pending.extend(op.get(&q).inputs());
+            }
+            plan = to_plan(&q).unwrap();
+        }
+    }
+
+    #[test]
     fn root_alias_does_not_bind_nullable_b_to_nonnullable_sibling_a() {
         let catalog = two_column_catalog();
         let project = ProjectRel {

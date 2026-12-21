@@ -163,6 +163,95 @@ async fn execute(planned: &PlannedQuery, session: &SessionContext) -> [Vec<Recor
     [logical, collect(direct, session.task_ctx()).await.unwrap()]
 }
 
+async fn check_root_names(select: &str, names: &[&str], expected_sql: &str) {
+    let session = SessionContext::new();
+    for sql in [
+        "CREATE TABLE t (a INT NOT NULL, b BIGINT)",
+        "INSERT INTO t VALUES (1,4294967296),(2,NULL)",
+        "CREATE TABLE u (a INT NOT NULL, b BIGINT, c INT NOT NULL)",
+        "INSERT INTO u VALUES (1,4294967296,12),(2,NULL,13)",
+    ] {
+        session.sql(sql).await.unwrap().collect().await.unwrap();
+    }
+    let catalog = Arc::new(MemoryCatalog::new("datafusion", "public"));
+    for table in ["t", "u"] {
+        catalog
+            .create_table(
+                TableRef::bare(table),
+                session.table_provider(table).await.unwrap().schema(),
+                None,
+            )
+            .unwrap();
+    }
+    let original = session.sql(select).await.unwrap().into_unoptimized_plan();
+    let mut q = QueryContext::new();
+    let root = from_logical_plan(&original, &mut q).unwrap();
+    q.set_root(root);
+    let mut plan = optd_core::substrait::to_plan(&q).unwrap();
+    let Some(substrait::proto::plan_rel::RelType::Root(root)) = plan.relations[0].rel_type.as_mut()
+    else {
+        panic!()
+    };
+    root.names = names.iter().map(|name| name.to_string()).collect();
+    let imported = optd_core::substrait::from_plan_with_catalog(&plan, catalog.clone()).unwrap();
+    let planned = PlannedQuery::new(imported, catalog);
+    let logical = to_logical_plan(&planned, &session).await;
+    let direct = to_physical_plan(&planned, &session).await;
+    assert!(
+        logical.is_ok() && direct.is_ok(),
+        "logical: {:?}, direct: {:?}",
+        logical.as_ref().err(),
+        direct.as_ref().err()
+    );
+    let logical = logical.unwrap();
+    let direct = direct.unwrap();
+    let expected = session
+        .sql(expected_sql)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(logical.schema().fields(), expected[0].schema().fields());
+    assert_eq!(direct.schema().fields(), expected[0].schema().fields());
+    assert_eq!(
+        session
+            .execute_logical_plan(logical)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap(),
+        expected
+    );
+    assert_eq!(collect(direct, session.task_ctx()).await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn substrait_root_swap_preserves_types_values_and_nullability() {
+    check_root_names(
+        "SELECT * FROM t",
+        &["b", "a"],
+        "SELECT a AS b, b AS a FROM t",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn substrait_root_three_name_cycle() {
+    check_root_names(
+        "SELECT * FROM u",
+        &["b", "c", "a"],
+        "SELECT a AS b, b AS c, c AS a FROM u",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn substrait_root_reuses_an_unselected_sibling_name() {
+    check_root_names("SELECT b FROM t", &["a"], "SELECT b AS a FROM t").await;
+}
+
 #[tokio::test]
 async fn catalog_round_trip_reads_second_column_values_in_both_bridges() {
     let session = SessionContext::new();
