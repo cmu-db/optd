@@ -65,7 +65,6 @@ impl OperatorRewrite for PredicatePushdown {
             .flat_map(|p| split_conjuncts(p, &ctx.query));
         let mut push_outer: Vec<Expr> = Vec::new();
         let mut push_inner: Vec<Expr> = Vec::new();
-        let mut push_join: Vec<Expr> = Vec::new();
         let mut keep: Vec<Expr> = Vec::new();
 
         let mut on = Vec::new();
@@ -90,6 +89,7 @@ impl OperatorRewrite for PredicatePushdown {
                 on.push(c);
             }
         }
+        let mut on_changed = !push_outer.is_empty() || !push_inner.is_empty();
         for c in conjuncts {
             let Ok(used) = expr_used_columns(&ctx.query, &mut ctx.analyses, c) else {
                 return Ok(Rewrite::Keep);
@@ -105,27 +105,21 @@ impl OperatorRewrite for PredicatePushdown {
             } else if refs_inner && can_push_inner(&join_type) {
                 push_inner.push(c);
             } else if refs_join_inputs && can_push_into_join(&join_type) {
-                push_join.push(c);
+                on.push(c);
+                on_changed = true;
             } else {
                 keep.push(c);
             }
         }
 
-        if original == join_type
-            && push_outer.is_empty()
-            && push_inner.is_empty()
-            && push_join.is_empty()
-        {
+        // Even removing an ON conjunct can expose a hash key and change which
+        // input executes. Keep the original ON handle when only WHERE moves.
+        let join_changed = original != join_type || on_changed;
+        if !join_changed && push_outer.is_empty() && push_inner.is_empty() {
             return Ok(Rewrite::Keep);
         }
-
-        // Emptying one input can suppress evaluation of the other. A new join key
-        // can do the same when all build keys are NULL, even without a child filter.
-        let check_both = original != join_type || !push_join.is_empty();
-        let may_skip_outer =
-            check_both || (!push_inner.is_empty() && join_type != JoinType::LeftOuter);
-        let may_skip_inner =
-            check_both || (!push_outer.is_empty() && join_type != JoinType::RightOuter);
+        let may_skip_outer = join_changed || !push_inner.is_empty();
+        let may_skip_inner = join_changed || !push_outer.is_empty();
         if (may_skip_outer && !Evaluation::Skip.input(outer, &ctx.query))
             || (may_skip_inner && !Evaluation::Skip.input(inner, &ctx.query))
         {
@@ -135,30 +129,28 @@ impl OperatorRewrite for PredicatePushdown {
         let new_outer = wrap_selection(push_outer, outer, &mut ctx.query);
         let new_inner = wrap_selection(push_inner, inner, &mut ctx.query);
 
-        let new_join_input = if existing_on.is_none() && push_join.is_empty() {
-            OperatorData::CrossProduct(crate::CrossProduct {
-                execution: crate::Execution::Logical,
-                outer: new_outer,
-                inner: new_inner,
-            })
-            .add(&mut ctx.query)
+        let new_on = if !on_changed {
+            existing_on
+        } else if on.is_empty() {
+            Some(ExprData::Literal(ScalarValue::Boolean(true)).add(&mut ctx.query))
         } else {
-            on.extend(push_join);
-            let new_on = if on.is_empty() {
-                ExprData::Literal(ScalarValue::Boolean(true)).add(&mut ctx.query)
-            } else {
-                make_and(on, &mut ctx.query)
-            };
-
-            OperatorData::Join(crate::Join {
+            Some(make_and(on, &mut ctx.query))
+        };
+        let new_join_input = match new_on {
+            Some(on) => OperatorData::Join(crate::Join {
                 execution: crate::Execution::Logical,
                 join_type,
-                on: new_on,
+                on,
                 outer: new_outer,
                 inner: new_inner,
-            })
-            .add(&mut ctx.query)
-        };
+            }),
+            None => OperatorData::CrossProduct(crate::CrossProduct {
+                execution: crate::Execution::Logical,
+                outer: new_outer,
+                inner: new_inner,
+            }),
+        }
+        .add(&mut ctx.query);
 
         Ok(Rewrite::Replace(wrap_selection(
             keep,

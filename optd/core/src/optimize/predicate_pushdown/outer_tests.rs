@@ -213,6 +213,44 @@ fn unilateral_filters_do_not_skip_an_unsafe_opposite_input() {
 }
 
 #[test]
+fn removing_on_conjunct_requires_the_filtered_input_to_be_skippable() {
+    use JoinType::*;
+    let mut q = QueryContext::new();
+    let (a, l) = scan(&mut q, "a");
+    let (map, r, _) = throwing_map(&mut q);
+    let key = binary(&mut q, BinaryOp::Eq, l, Some(r));
+    let filter = binary(&mut q, BinaryOp::Eq, r, None);
+    let on = make_and(vec![key, filter], &mut q);
+    for (kind, left, right) in [
+        (Inner, a, map),
+        (Inner, map, a),
+        (LeftOuter, a, map),
+        (RightOuter, map, a),
+    ] {
+        let root = join(&mut q, kind, left, right, on);
+        assert_eq!(optimize(q.clone(), root).root(), Some(root));
+    }
+}
+
+#[test]
+fn where_only_pushdown_preserves_the_original_on_expression() {
+    let mut q = QueryContext::new();
+    let (a, l) = scan(&mut q, "a");
+    let (map, r, value) = throwing_map(&mut q);
+    let key = binary(&mut q, BinaryOp::Eq, l, Some(r));
+    let other = binary(&mut q, BinaryOp::Gt, l, Some(value));
+    let nested = make_and(vec![key, other], &mut q);
+    let on = make_and(vec![key, nested], &mut q);
+    let input = join(&mut q, JoinType::Inner, a, map, on);
+    let filter = binary(&mut q, BinaryOp::Gt, r, None);
+    let root = wrap_selection(vec![filter], input, &mut q);
+    let q = optimize(q, root);
+    let j = expect_join(&q, q.root().unwrap());
+    assert_eq!(j.on, on);
+    expect_filter(&q, j.inner, map, filter);
+}
+
+#[test]
 fn stacked_filters_cannot_skip_a_throwing_join_input() {
     let mut q = QueryContext::new();
     let (a, l) = scan(&mut q, "a");

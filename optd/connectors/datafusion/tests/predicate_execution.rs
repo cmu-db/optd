@@ -11,11 +11,15 @@ use optd_core::{
 use optd_datafusion::{from_df_logical::from_logical_plan, to_df_physical::to_physical_plan};
 
 async fn assert_probe_error(sql: &str, join: &str) {
+    assert_probe_error_with_build(sql, join, "INSERT INTO a VALUES (1)").await;
+}
+
+async fn assert_probe_error_with_build(sql: &str, join: &str, build: &str) {
     let session = SessionContext::new();
     for statement in [
         "CREATE TABLE a (k BIGINT)",
         "CREATE TABLE b (k BIGINT, v BIGINT)",
-        "INSERT INTO a VALUES (1)",
+        build,
         "INSERT INTO b VALUES (1,0)",
     ] {
         session
@@ -44,15 +48,26 @@ async fn assert_probe_error(sql: &str, join: &str) {
             .await
             .unwrap();
         let physical = displayable(direct.as_ref()).indent(true).to_string();
-        assert!(physical.contains(join), "{physical}");
         let Err(error) = collect(direct, session.task_ctx()).await else {
             panic!("expected division error for {sql}, pushdown={pushdown}\n{physical}");
         };
+        assert!(physical.contains(join), "{physical}");
         assert!(
             error.to_string().contains("Divide by zero"),
             "{error}\n{physical}"
         );
     }
+}
+
+#[tokio::test]
+async fn removing_on_conjunct_must_not_hide_throwing_probe() {
+    assert_probe_error_with_build(
+        "SELECT r.z FROM a JOIN (SELECT k,10/v AS z FROM b) r \
+         ON r.k=1 AND ((a.k=r.k AND a.k>0) OR (a.k=r.k AND a.k<0))",
+        "NestedLoopJoinExec",
+        "INSERT INTO a VALUES (NULL)",
+    )
+    .await;
 }
 
 #[tokio::test]
