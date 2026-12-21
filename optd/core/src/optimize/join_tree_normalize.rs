@@ -376,8 +376,7 @@ mod tests {
     };
     use arrow_schema::DataType;
 
-    #[test]
-    fn normalizes_predicate_before_dummy_cross_product_edge() {
+    fn cross_then_join() -> (QueryContext, Operator, [Column; 3]) {
         let mut query = QueryContext::new();
         let a = ColumnData::new("a", DataType::Int64).add(&mut query);
         let b = ColumnData::new("b", DataType::Int64).add(&mut query);
@@ -420,6 +419,12 @@ mod tests {
             inner: scan_c,
         })
         .add(&mut query);
+        (query, root, [a, b, c])
+    }
+
+    #[test]
+    fn normalizes_predicate_before_dummy_cross_product_edge() {
+        let (mut query, root, [a, b, c]) = cross_then_join();
         query.set_root(root);
 
         let mut opt = crate::test_optimizer_context(query);
@@ -448,6 +453,89 @@ mod tests {
             matches!(opt.query.operator(cross.outer), OperatorData::Join(_))
                 || matches!(opt.query.operator(cross.inner), OperatorData::Join(_))
         );
+    }
+
+    fn outer_cross_product(query: &mut QueryContext, outer: Operator) -> Column {
+        let d = ColumnData::new("d", DataType::Int64).add(query);
+        let inner = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("D"),
+            columns: vec![d],
+        })
+        .add(query);
+        let input = OperatorData::CrossProduct(CrossProduct {
+            execution: crate::Execution::Logical,
+            outer,
+            inner,
+        })
+        .add(query);
+        let output = OperatorData::Output(crate::Output {
+            execution: crate::Execution::Logical,
+            input,
+        })
+        .add(query);
+        query.set_root(output);
+        d
+    }
+
+    #[test]
+    fn nested_group_preserves_order_through_selection_and_cross_product() {
+        let (mut query, input, [a, b, c]) = cross_then_join();
+        let selection = OperatorData::Selection(crate::Selection {
+            execution: crate::Execution::Logical,
+            predicate: eq(a, b, &mut query),
+            input,
+        })
+        .add(&mut query);
+        let d = outer_cross_product(&mut query, selection);
+        let mut opt = crate::test_optimizer_context(query);
+        let mut pm = PassManager::with_max_iterations(2);
+        pm.add_pass(JoinTreeNormalize::new());
+        pm.add_pass(crate::JoinOrdering::new());
+        let trace = pm.run_with_trace(&mut opt).unwrap();
+        for step in trace {
+            let root = step.query.root().unwrap();
+            assert!(matches!(root.get(&step.query), OperatorData::Output(_)));
+            let columns = crate::test_analyses(&step.query)
+                .get::<crate::AvailableColumns>(&step.query, root)
+                .unwrap();
+            assert_eq!(columns, [a, b, c, d], "{}", step.profile.pass);
+        }
+    }
+
+    #[test]
+    fn nested_group_under_expression_aggregation_and_cross_product() {
+        let (mut query, input, [a, _, _]) = cross_then_join();
+        let key = ExprData::Binary {
+            op: BinaryOp::Add,
+            left: ExprData::ColumnRef(a).add(&mut query),
+            right: ExprData::Literal(ScalarValue::Int64(1)).add(&mut query),
+        }
+        .add(&mut query);
+        let agg = OperatorData::Aggregation(crate::Aggregation {
+            execution: crate::Execution::Logical,
+            keys: vec![key],
+            aggregates: vec![],
+            input,
+        })
+        .add(&mut query);
+        outer_cross_product(&mut query, agg);
+        let mut opt = crate::test_optimizer_context(query);
+        let mut pm = PassManager::with_max_iterations(2);
+        pm.add_pass(JoinTreeNormalize::new());
+        pm.add_pass(crate::JoinOrdering::new());
+        pm.run(&mut opt).unwrap();
+        let OperatorData::Output(output) = opt.query.root().unwrap().get(&opt.query) else {
+            panic!("expected output")
+        };
+        let OperatorData::CrossProduct(cross) = output.input.get(&opt.query) else {
+            panic!("expected cross product")
+        };
+        let OperatorData::Aggregation(agg) = cross.outer.get(&opt.query) else {
+            panic!("expected aggregation")
+        };
+        assert_eq!(agg.keys, [key]);
+        assert_ne!(agg.input, input);
     }
 
     #[test]
