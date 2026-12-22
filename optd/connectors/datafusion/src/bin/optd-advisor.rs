@@ -1,6 +1,10 @@
 //! Local, planning-only HTTP adapter. Each submitted query gets a fresh process.
+#[path = "optd-advisor/private_catalogs.rs"]
+mod private_catalogs;
+use private_catalogs::PrivateCatalog;
 use std::{
     net::SocketAddr,
+    path::PathBuf,
     process::Stdio,
     sync::{
         Arc,
@@ -25,7 +29,9 @@ use optd_catalog::{
         BeginQueryInstance, FinishQueryInstance, QueryHistoryStore, QueryInstanceId, QueryStatus,
     },
 };
-use optd_datafusion::postgres_advisor::{PlanningSnapshot, PlanningTable, plan_sql};
+use optd_datafusion::postgres_advisor::{
+    PlanningSnapshot, PlanningTable, plan_imported_sql, plan_sql,
+};
 use sea_orm::Database;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -54,11 +60,16 @@ struct Args {
     /// Keep request metadata in memory until shutdown. Never store SQL or templates.
     #[arg(long)]
     history: bool,
+    /// Load a trusted offline export as the private dataset. Never accepts HTTP uploads.
+    #[arg(long, requires = "catalog_version")]
+    catalog: Option<PathBuf>,
+    /// Public immutable version label for --catalog.
+    #[arg(long, requires = "catalog")]
+    catalog_version: Option<String>,
     #[arg(long, hide = true)]
     worker: bool,
 }
 
-// Synthetic schemas keep this service independent of PostgreSQL and catalog import.
 #[derive(Serialize)]
 struct Dataset {
     id: &'static str,
@@ -161,7 +172,12 @@ impl History {
         })
     }
 
-    async fn begin(&self, id: QueryInstanceId, dataset: &Dataset) -> Result<(), &'static str> {
+    async fn begin(
+        &self,
+        id: QueryInstanceId,
+        dataset_id: &str,
+        version: &str,
+    ) -> Result<(), &'static str> {
         self.remaining
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .map_err(|_| "capacity")?;
@@ -169,7 +185,7 @@ impl History {
             instance_id: id,
             template: None,
             request: json!({"capture":"metadata_only"}),
-            resolution_context: json!({"dataset_id":dataset.id,"catalog_version":dataset.version}),
+            resolution_context: json!({"dataset_id":dataset_id,"catalog_version":version}),
             optimizer_configuration: json!({"backend":"postgres_advisor"}),
             implementation_descriptor: json!({"crate_version":env!("CARGO_PKG_VERSION")}),
         };
@@ -198,6 +214,7 @@ impl History {
 }
 
 struct App {
+    private: Option<Arc<PrivateCatalog>>,
     authority: String,
     slots: Arc<Semaphore>,
     history: Option<History>,
@@ -212,6 +229,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !args.bind.ip().is_loopback() {
         return Err("only loopback binding is supported".into());
     }
+    let private = args
+        .catalog
+        .zip(args.catalog_version)
+        .map(|(path, version)| PrivateCatalog::load(&path, version))
+        .transpose()?;
     let history = if args.history {
         Some(History::open().await?)
     } else {
@@ -221,6 +243,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let authority = listener.local_addr()?.to_string();
     let slots = Arc::new(Semaphore::new(SLOTS));
     let state = Arc::new(App {
+        private: private.map(Arc::new),
         authority: authority.clone(),
         slots: slots.clone(),
         history,
@@ -232,10 +255,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route(
             "/api/datasets",
-            get(|| async {
+            get(|State(app): State<Arc<App>>| async move {
+                let mut datasets = DATASETS.iter().map(|dataset| json!(dataset)).collect::<Vec<_>>();
+                let mut hints = vec!["Leading"];
+                if let Some(catalog) = &app.private {
+                    datasets.push(json!({"id":private_catalogs::ID,"version":catalog.version,"physical":catalog.physical}));
+                    if catalog.physical {
+                        hints.extend(["SeqScan", "IndexScan", "HashJoin", "NestLoop"]);
+                    }
+                }
                 Json(json!({
-                    "datasets": DATASETS,
-                    "capabilities": {"planning_only":true,"hints":["Leading"],"max_relations":8}
+                    "datasets": datasets,
+                    "capabilities": {"planning_only":true,"hints":hints,"max_relations":8}
                 }))
             }),
         )
@@ -304,8 +335,12 @@ async fn optimize(State(app): State<Arc<App>>, request: Request) -> Reply {
     if input.sql.len() > SQL_LIMIT {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "sql_limit");
     }
-    let Some(dataset) = input.dataset() else {
-        return error(StatusCode::NOT_FOUND, "unknown_dataset");
+    let (version, private) = match (input.dataset(), &app.private) {
+        (Some(dataset), _) => (dataset.version.to_owned(), None),
+        (None, Some(catalog)) if input.dataset_id == private_catalogs::ID => {
+            (catalog.version.clone(), Some(catalog.clone()))
+        }
+        _ => return error(StatusCode::NOT_FOUND, "unknown_dataset"),
     };
     let Ok(permit) = app.slots.clone().try_acquire_owned() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "busy");
@@ -315,11 +350,11 @@ async fn optimize(State(app): State<Arc<App>>, request: Request) -> Reply {
         let id = QueryInstanceId::new();
         let started = Instant::now();
         let mut issue = match &app.history {
-            Some(history) => history.begin(id, dataset).await.err(),
+            Some(history) => history.begin(id, &input.dataset_id, &version).await.err(),
             None => None,
         };
         let acknowledged = app.history.is_some() && issue.is_none();
-        let (status, Json(mut body)) = match run_worker(input).await {
+        let (status, Json(mut body)) = match run_worker(input, private.as_deref()).await {
             Ok(reply) => reply,
             Err(reason) => {
                 if reason == "worker_cleanup_failed" {
@@ -350,9 +385,18 @@ async fn optimize(State(app): State<Arc<App>>, request: Request) -> Reply {
     .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "supervisor_failed"))
 }
 
-async fn run_worker(input: Submission) -> Result<Reply, &'static str> {
+async fn run_worker(
+    input: Submission,
+    private: Option<&PrivateCatalog>,
+) -> Result<Reply, &'static str> {
     let deadline = Instant::now() + WORKER_TIMEOUT;
-    let bytes = serde_json::to_vec(&input).map_err(|_| "worker_failed")?;
+    // A single JSON line precedes the pinned export. No path crosses the pipe.
+    let mut bytes = serde_json::to_vec(&(&input, private.map(|catalog| &catalog.version)))
+        .map_err(|_| "worker_failed")?;
+    bytes.push(b'\n');
+    if let Some(catalog) = private {
+        bytes.extend_from_slice(&catalog.bytes);
+    }
     let exe = std::env::current_exe().map_err(|_| "worker_failed")?;
     let mut command = Command::new(exe);
     // Terminal Ctrl-C belongs to the supervisor. Admitted workers drain normally.
@@ -421,16 +465,25 @@ async fn supervise(
 
 async fn worker() -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = Vec::new();
+    let limit = BODY_LIMIT + 256 + private_catalogs::MAX_BYTES;
     tokio::io::stdin()
-        .take((BODY_LIMIT + 1) as u64)
+        .take((limit + 1) as u64)
         .read_to_end(&mut bytes)
         .await?;
-    if bytes.len() > BODY_LIMIT {
+    if bytes.len() > limit {
         return Err("worker input limit".into());
     }
-    let input: Submission = serde_json::from_slice(&bytes)?;
-    let dataset = input.dataset().ok_or("unknown dataset")?;
-    let bytes = match plan_sql(&dataset.snapshot(), &input.sql).await {
+    let mut parts = bytes.splitn(2, |byte| *byte == b'\n');
+    let (input, version): (Submission, Option<String>) =
+        serde_json::from_slice(parts.next().unwrap())?;
+    let result = if let Some(version) = version {
+        let import = private_catalogs::import(parts.next().ok_or("missing catalog")?, version)?;
+        plan_imported_sql(&import, &input.sql).await
+    } else {
+        let dataset = input.dataset().ok_or("unknown dataset")?;
+        plan_sql(&dataset.snapshot(), &input.sql).await
+    };
+    let bytes = match result {
         Ok(output) => serde_json::to_vec(&output.response)?,
         Err(err) => serde_json::to_vec(&json!({"code":err.code,"message":err.message}))?,
     };
@@ -449,7 +502,10 @@ mod tests {
         let history = History::open().await.unwrap();
         history.remaining.store(1, Ordering::Relaxed);
         let id = QueryInstanceId::new();
-        history.begin(id, &DATASETS[0]).await.unwrap();
+        history
+            .begin(id, DATASETS[0].id, DATASETS[0].version)
+            .await
+            .unwrap();
         history
             .finish(id, QueryStatus::Failed, Duration::from_millis(1))
             .await
@@ -465,7 +521,9 @@ mod tests {
         );
         assert_eq!(row.outcome_details, Some(json!({})));
         assert_eq!(
-            history.begin(QueryInstanceId::new(), &DATASETS[1]).await,
+            history
+                .begin(QueryInstanceId::new(), DATASETS[1].id, DATASETS[1].version)
+                .await,
             Err("capacity")
         );
         let other = History::open().await.unwrap();

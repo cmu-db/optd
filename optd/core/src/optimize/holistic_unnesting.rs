@@ -151,12 +151,12 @@ impl ColumnEqClasses {
 }
 
 #[derive(Debug, Clone, Default)]
-struct ColumnRewrite {
-    repr: HashMap<Column, Column>,
+pub(super) struct ColumnRewrite {
+    pub(super) repr: HashMap<Column, Column>,
 }
 
 impl ColumnRewrite {
-    fn rewrite_expr(&self, expr: Expr, ctx: &mut crate::QueryContext) -> Expr {
+    pub(super) fn rewrite_expr(&self, expr: Expr, ctx: &mut crate::QueryContext) -> Expr {
         match expr.get(ctx).clone() {
             ExprData::ColumnRef(column) => self
                 .repr

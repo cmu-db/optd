@@ -2,6 +2,11 @@
 
 use std::{collections::BTreeSet, ops::ControlFlow, sync::Arc, time::Duration};
 
+pub use crate::postgres_physical::PhysicalAdvice;
+use crate::{
+    postgres_import::ValidatedImport,
+    postgres_physical::{join_hint, scan_hint},
+};
 use async_trait::async_trait;
 use datafusion::{
     catalog::{Session, TableProvider},
@@ -23,7 +28,10 @@ use datafusion::{
 };
 use optd_core::{
     AnalysisContext, Catalog, JoinType, MemoryCatalog, Operator, OperatorData,
-    OptimizerVisualizerPass, PlannedQuery, QueryContext, Relation, TableRef, TableStatistics,
+    OperatorRewriteAdaptor, OptimizerVisualizerNode, OptimizerVisualizerPass,
+    PhysicalPlanningResult, PlannedQuery, QueryContext, Relation, TableRef, TableStatistics,
+    optimize::predicate_pushdown::PushFilterThroughScanRename,
+    physical::postgres::search::PostgresPhysicalPlanning,
 };
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, timeout_at};
@@ -101,12 +109,17 @@ pub struct PlanningResponse {
     pub hints: Vec<String>,
     pub join_tree: JoinTree,
     pub passes: Vec<OptimizerVisualizerPass>,
+    /// Absent when no physical planner was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub physical: Option<PhysicalAdvice>,
     pub warnings: Vec<String>,
 }
 
-/// Owns the optimized logical IR and its recommendation.
+/// Owns the optimized IR and its recommendation. A selected physical root stays active.
 pub struct PlanningOutput {
     pub plan: PlannedQuery,
+    /// Logical root and terminal decision in the same arena as `plan`.
+    pub physical: Option<PhysicalPlanningResult>,
     pub response: PlanningResponse,
 }
 
@@ -117,7 +130,7 @@ pub struct AdvisorError {
     pub message: String,
 }
 impl AdvisorError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -139,13 +152,39 @@ pub async fn plan_sql(
     snapshot: &PlanningSnapshot,
     sql: &str,
 ) -> Result<PlanningOutput, AdvisorError> {
-    plan_before(snapshot, sql, Instant::now() + REQUEST_TIMEOUT).await
+    plan_before(snapshot, sql, Instant::now() + REQUEST_TIMEOUT, None).await
+}
+
+/// Plan against one validated export. Format 2 opts into serial fixed-tree search;
+/// format 1 retains logical-only advice. No catalog files or database are needed.
+pub async fn plan_imported_sql(
+    import: &ValidatedImport,
+    sql: &str,
+) -> Result<PlanningOutput, AdvisorError> {
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let planner = if import.bundle().format_version == 2 {
+        Some(PostgresPhysicalPlanning {
+            metadata: import
+                .planning_metadata()
+                .map_err(|e| AdvisorError::new(e.code, e.message))?,
+            required: Default::default(),
+        })
+    } else {
+        None
+    };
+    let mut output = plan_before(import.snapshot(), sql, deadline, planner).await?;
+    output
+        .response
+        .warnings
+        .extend_from_slice(import.warnings());
+    Ok(output)
 }
 
 async fn plan_before(
     snapshot: &PlanningSnapshot,
     sql: &str,
     deadline: Instant,
+    planner: Option<PostgresPhysicalPlanning>,
 ) -> Result<PlanningOutput, AdvisorError> {
     check_deadline(deadline)?;
     if sql.len() > MAX_SQL_BYTES {
@@ -160,7 +199,7 @@ async fn plan_before(
     let snapshot = snapshot.clone();
     let sql = sql.to_owned();
     let mut job = tokio::task::spawn_blocking(move || {
-        runtime.block_on(plan_request(&snapshot, &sql, deadline))
+        runtime.block_on(plan_request(&snapshot, &sql, deadline, planner))
     });
     match timeout_at(deadline, &mut job).await {
         Ok(result) => {
@@ -193,6 +232,7 @@ async fn plan_request(
     snapshot: &PlanningSnapshot,
     sql: &str,
     deadline: Instant,
+    planner: Option<PostgresPhysicalPlanning>,
 ) -> Result<PlanningOutput, AdvisorError> {
     check_deadline(deadline)?;
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
@@ -252,7 +292,7 @@ async fn plan_request(
     }
     check_deadline(deadline)?;
     let catalog = Arc::new(MemoryCatalog::new(&snapshot.catalog, &snapshot.schema));
-    let mut warnings = vec!["Only join order is recommended. PostgreSQL chooses access paths and join methods. optd costs do not measure PostgreSQL work or time.".into()];
+    let mut warnings = Vec::new();
     for table in &snapshot.tables {
         let reference = TableRef::partial(snapshot.schema.as_str(), table.name.as_str());
         catalog
@@ -300,50 +340,82 @@ async fn plan_request(
             .optimizer_visualizer_pass("Initial", AnalysisContext::new(catalog.clone())),
     ];
     check_deadline(deadline)?;
-    let traces = default_pass_manager()
+    let mut manager = default_pass_manager();
+    if let Some(planner) = planner {
+        manager.add_pass(OperatorRewriteAdaptor::new(PushFilterThroughScanRename));
+        manager.add_physical_planner(planner);
+    }
+    let traces = manager
         .run_with_trace(&mut optimizer)
         .map_err(|e| AdvisorError::new("optimization_failed", e.to_string()))?;
+    let physical = optimizer.take_physical_planning();
+    let advice = physical
+        .as_ref()
+        .map(|result| PhysicalAdvice::render(result, &optimizer.query))
+        .transpose()?;
     for trace in traces {
         check_deadline(deadline)?;
         let profile = trace.profile;
-        passes.push(
+        // Only the two terminal snapshots share the selected root in this append-only arena.
+        let pass = if let Some(PhysicalAdvice::Selected { plan, .. }) = &advice
+            && trace.query.root() == optimizer.query.root()
+        {
+            OptimizerVisualizerPass::new(
+                profile.pass,
+                OptimizerVisualizerNode::from_display_node(plan),
+            )
+        } else {
             trace
                 .query
                 .optimizer_visualizer_pass(profile.pass, AnalysisContext::new(catalog.clone()))
-                .with_profile(
-                    profile.iteration,
-                    profile.pass_index,
-                    match profile.result {
-                        Some(optd_core::PassResult::Changed) => "changed",
-                        Some(optd_core::PassResult::Unchanged) => "unchanged",
-                        None => "failed",
-                    },
-                    profile.duration_ms,
-                ),
-        );
+        };
+        passes.push(pass.with_profile(
+            profile.iteration,
+            profile.pass_index,
+            match profile.result {
+                Some(optd_core::PassResult::Changed) => "changed",
+                Some(optd_core::PassResult::Unchanged) => "unchanged",
+                None => "failed",
+            },
+            profile.duration_ms,
+        ));
     }
     let root = optimizer
         .query
         .root()
         .ok_or_else(|| AdvisorError::new("empty_plan", "optimizer produced no root"))?;
+    warnings.insert(0, if matches!(advice, Some(PhysicalAdvice::Selected { .. })) {
+        "Serial estimates are not timings. Hints request scan and join methods, not exact index conditions, parallelism, aggregate strategy or executor details. Verify the actual PostgreSQL plan.".into()
+    } else {
+        "Only join order is recommended. PostgreSQL chooses access paths and join methods. optd costs do not measure PostgreSQL work or time.".into()
+    });
     let mut seen = BTreeSet::new();
-    let join_tree = recover_tree(root, &optimizer.query, None, &validator.bindings, &mut seen)?;
+    let mut hints = Vec::new();
+    let join_tree = recover_tree(
+        root,
+        &optimizer.query,
+        None,
+        &validator.bindings,
+        &mut seen,
+        &mut hints,
+    )?;
     if seen.len() != validator.bindings.len() {
         return Err(AdvisorError::new(
             "unhintable_rewrite",
             "optimized scans do not cover original table occurrences",
         ));
     }
-    let (hints, hinted_sql) = match &join_tree {
-        JoinTree::Join { .. } => {
-            let hint = format!("Leading({})", join_tree.hint_pair());
-            let hinted_sql = format!("/*+ {hint} */\n{sql}");
-            (vec![hint], hinted_sql)
-        }
-        JoinTree::Scan { .. } => (Vec::new(), sql.to_owned()),
+    if matches!(join_tree, JoinTree::Join { .. }) {
+        hints.insert(0, format!("Leading({})", join_tree.hint_pair()));
+    }
+    let hinted_sql = if hints.is_empty() {
+        sql.to_owned()
+    } else {
+        format!("/*+ {} */\n{sql}", hints.join(" "))
     };
     Ok(PlanningOutput {
         plan: optimizer.into_planned_query(),
+        physical,
         response: PlanningResponse {
             catalog_version: snapshot.version.clone(),
             original_sql: sql.into(),
@@ -351,6 +423,7 @@ async fn plan_request(
             hints,
             join_tree,
             passes,
+            physical: advice,
             warnings,
         },
     })
@@ -531,7 +604,7 @@ impl Visitor for QueryValidator<'_> {
             Ok(alias) => alias,
             Err(error) => return ControlFlow::Break(error),
         };
-        if alias.contains("/*") || alias.contains("*/") || alias.chars().any(char::is_control) {
+        if !safe_hint_identifier(&alias) {
             return ControlFlow::Break(AdvisorError::new(
                 "unsafe_alias",
                 "alias cannot be represented safely inside a hint comment",
@@ -634,7 +707,11 @@ fn normalized_ident(ident: &Ident) -> Result<String, AdvisorError> {
     }
     Ok(ident.value.to_ascii_lowercase())
 }
-fn quote_hint_identifier(value: &str) -> String {
+pub(crate) fn safe_hint_identifier(value: &str) -> bool {
+    !value.contains("/*") && !value.contains("*/") && !value.chars().any(char::is_control)
+}
+
+pub(crate) fn quote_hint_identifier(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 fn recover_tree(
@@ -643,18 +720,17 @@ fn recover_tree(
     alias: Option<&str>,
     bindings: &[ScanBinding],
     seen: &mut BTreeSet<usize>,
+    hints: &mut Vec<String>,
 ) -> Result<JoinTree, AdvisorError> {
-    let data = op.get(ctx);
-    if !data.is_logical() {
-        return Err(AdvisorError::new(
-            "unhintable_rewrite",
-            "the advisor requires a logical plan",
-        ));
-    }
-    match data {
-        OperatorData::Rename(rename) if alias.is_none() => {
-            recover_tree(rename.input, ctx, Some(&rename.alias), bindings, seen)
-        }
+    match op.get(ctx) {
+        OperatorData::Rename(rename) if alias.is_none() => recover_tree(
+            rename.input,
+            ctx,
+            Some(&rename.alias),
+            bindings,
+            seen,
+            hints,
+        ),
         OperatorData::Scan(scan) => {
             let alias = alias.unwrap_or(scan.table.table());
             let binding = bindings
@@ -679,26 +755,29 @@ fn recover_tree(
                     "optimized plan duplicated a SQL occurrence",
                 ));
             }
+            scan_hint(scan, &binding.alias, hints)?;
             Ok(JoinTree::Scan {
                 binding: binding.clone(),
             })
         }
         OperatorData::Join(join) if join.join_type == JoinType::Inner && alias.is_none() => {
-            Ok(JoinTree::Join {
-                outer: Box::new(recover_tree(join.outer, ctx, None, bindings, seen)?),
-                inner: Box::new(recover_tree(join.inner, ctx, None, bindings, seen)?),
-            })
+            let tree = JoinTree::Join {
+                outer: Box::new(recover_tree(join.outer, ctx, None, bindings, seen, hints)?),
+                inner: Box::new(recover_tree(join.inner, ctx, None, bindings, seen, hints)?),
+            };
+            join_hint(join, &tree, hints);
+            Ok(tree)
         }
         OperatorData::CrossProduct(join) if alias.is_none() => Ok(JoinTree::Join {
-            outer: Box::new(recover_tree(join.outer, ctx, None, bindings, seen)?),
-            inner: Box::new(recover_tree(join.inner, ctx, None, bindings, seen)?),
+            outer: Box::new(recover_tree(join.outer, ctx, None, bindings, seen, hints)?),
+            inner: Box::new(recover_tree(join.inner, ctx, None, bindings, seen, hints)?),
         }),
         OperatorData::Rename(_) => Err(AdvisorError::new(
             "unhintable_rewrite",
             "optimized scan has multiple aliases",
         )),
         data if let [input] = data.inputs().as_slice() => {
-            recover_tree(*input, ctx, alias, bindings, seen)
+            recover_tree(*input, ctx, alias, bindings, seen, hints)
         }
         _ => Err(AdvisorError::new(
             "unhintable_rewrite",
@@ -772,6 +851,58 @@ mod tests {
         assert_eq!(SCAN_CALLS.load(Ordering::Relaxed), 0);
     }
 
+    #[tokio::test]
+    async fn comparison_exhaustion_preserves_logical_advice_instead_of_timing_out() {
+        use crate::postgres_import::validate_bundle;
+        use optd_core::physical::postgres::search::RequiredProperties;
+        use serde_json::json;
+
+        let bundle = serde_json::from_str(include_str!("../tests/advisor_http/pg19.json")).unwrap();
+        let import = validate_bundle(bundle, "fixture".into()).unwrap();
+        for (sql, hints) in [
+            (" SELECT x FROM t WHERE x = 42;\r\n", vec![]),
+            (
+                "SELECT a.x FROM t a JOIN t b ON a.x=b.x WHERE b.x=42;  \n",
+                vec![r#"Leading(("a" "b"))"#],
+            ),
+        ] {
+            let planner = PostgresPhysicalPlanning {
+                metadata: import.planning_metadata().unwrap(),
+                required: RequiredProperties {
+                    comparison_budget: 1,
+                    ..Default::default()
+                },
+            };
+            let output = plan_before(
+                import.snapshot(),
+                sql,
+                Instant::now() + REQUEST_TIMEOUT,
+                Some(planner),
+            )
+            .await
+            .unwrap();
+            let logical = output.physical.unwrap().logical_root;
+            assert_eq!(output.plan.query.root(), Some(logical));
+            assert!(logical.get(&output.plan.query).is_logical());
+            let response = output.response;
+            assert_eq!(
+                serde_json::to_value(response.physical).unwrap(),
+                json!({"status":"budget_exhausted","limit":1})
+            );
+            assert_eq!(response.hints, hints);
+            let prefix = hints
+                .first()
+                .map(|hint| format!("/*+ {hint} */\n"))
+                .unwrap_or_default();
+            assert_eq!(response.hinted_sql, format!("{prefix}{sql}"));
+            let terminal = response.passes.last().unwrap();
+            assert_eq!(terminal.pass_name, "PostgresPhysicalPlanning");
+            assert_eq!(terminal.iteration, Some(1));
+            assert_eq!(terminal.result.as_deref(), Some("unchanged"));
+            assert!(!terminal.root.properties.contains_key("total"));
+        }
+    }
+
     #[test]
     fn deadline_includes_time_queued_for_the_blocking_pool() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -783,7 +914,7 @@ mod tests {
             let (release, occupy) = std::sync::mpsc::channel();
             let worker = tokio::task::spawn_blocking(move || occupy.recv());
             let deadline = Instant::now() + Duration::from_millis(25);
-            let result = plan_before(&snapshot(), "SELECT * FROM a", deadline).await;
+            let result = plan_before(&snapshot(), "SELECT * FROM a", deadline, None).await;
             release.send(()).unwrap();
             worker.await.unwrap().unwrap();
             assert_eq!(result.err().unwrap().code, "planning_timeout");

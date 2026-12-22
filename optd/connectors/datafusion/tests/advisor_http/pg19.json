@@ -1,0 +1,45 @@
+{
+  "format_version": 2,
+  "source": {
+    "postgres_version": 190000, "database": "private_fixture", "schema": "public",
+    "collected_at": "2026-01-01T00:00:00Z", "encoding": "UTF8", "collate": "C", "ctype": "C",
+    "collection": "postgres_catalog_and_pg_stats", "sample_rows": null, "sensitive_values": true
+  },
+  "settings": {
+    "seq_page_cost": 1, "random_page_cost": 4, "cpu_tuple_cost": 0.01,
+    "cpu_index_tuple_cost": 0.005, "cpu_operator_cost": 0.0025,
+    "effective_cache_bytes": 1073741824, "work_mem_bytes": 4194304,
+    "join_collapse_limit": 8, "from_collapse_limit": 8, "geqo_threshold": 12,
+    "max_parallel_workers_per_gather": 2,
+    "physical": {
+      "max_worker_processes": 8, "max_parallel_workers": 4,
+      "parallel_leader_participation": true, "parallel_setup_cost": 1000, "parallel_tuple_cost": 0.1,
+      "min_parallel_table_scan_bytes": 8388608, "min_parallel_index_scan_bytes": 524288,
+      "hash_mem_multiplier": 2, "block_size_bytes": 8192
+    }
+  },
+  "relations": [{
+    "name": "t", "schema": "public", "kind": "r", "is_partition": false,
+    "rows": 100000, "pages": 500, "all_visible_pages": 0, "size_bytes": 4096000,
+    "parallel_workers": -1, "constraints": [],
+    "columns": [{
+      "name": "x", "attnum": 1, "type_oid": 20, "type_namespace": "pg_catalog", "type_name": "int8",
+      "typmod": -1, "formatted_type": "bigint", "not_null": true, "collation": null,
+      "collation_namespace": null, "collation_deterministic": null, "null_frac": 0,
+      "n_distinct": -1, "avg_width": 8, "correlation": 1, "mcv_values": null,
+      "mcv_frequencies": null, "histogram_bounds": null
+    }],
+    "indexes": [{
+      "name": "T_x", "method": "btree", "kind": "i", "valid": true, "ready": true, "live": true,
+      "unique": true, "immediate": true, "check_xmin": false, "nulls_not_distinct": false,
+      "pages": 270, "size_bytes": 2211840, "rows": 100000, "predicate": null, "expressions": null,
+      "definition": "CREATE UNIQUE INDEX \"T_x\" ON t(x)", "includes": [],
+      "measured_height": {"version": 1, "fastlevel": 1},
+      "keys": [{
+        "column": "x", "expression": null, "descending": false, "nulls_first": false,
+        "opclass": "int8_ops", "opclass_namespace": "pg_catalog", "opclass_default": true,
+        "collation": null, "collation_namespace": null, "collation_deterministic": null
+      }]
+    }]
+  }]
+}
