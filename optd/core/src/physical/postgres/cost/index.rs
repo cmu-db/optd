@@ -1,8 +1,41 @@
+use super::super::{equalities, probe::ProbeInput};
 use super::{PostgresCostModel, repeat};
 use crate::physical::{
     BTreeScan, Cost, CostContext, CostError, CostResult, ExecutionCost, ScanMethod,
 };
-use crate::{BinaryOp, Execution, Expr, ExprData, OperatorData, Scan};
+use crate::{BinaryOp, Execution, Expr, ExprData, Join, OperatorData, QueryContext, Scan};
+
+/// The scan uses base columns, but the join still names the renamed occurrence.
+pub(super) fn exact_join_bound(query: &QueryContext, join: &Join) -> Option<Expr> {
+    let input = ProbeInput::new(query, join.inner)?;
+    let bound = exact_bound(input.scan.get(query))?;
+    if input.wrappers.is_empty() {
+        return Some(bound);
+    }
+    let ExprData::Binary {
+        op: BinaryOp::Eq,
+        left,
+        right,
+    } = *bound.get(query)
+    else {
+        return None;
+    };
+    if !matches!(
+        (left.get(query), right.get(query)),
+        (ExprData::ColumnRef(_), ExprData::ColumnRef(_))
+    ) {
+        return None;
+    }
+    equalities(query, join.on).find_map(|(clause, l, r)| {
+        if clause == bound {
+            return Some(clause);
+        }
+        let (_, value, column) = input.binding(query, l, r)?;
+        let key = ExprData::ColumnRef(column);
+        ((value == right && *left.get(query) == key) || (value == left && *right.get(query) == key))
+            .then_some(clause)
+    })
+}
 
 /// Exact bound clauses have already paid the index operator charge.
 pub(super) fn exact_bound(input: &OperatorData) -> Option<Expr> {

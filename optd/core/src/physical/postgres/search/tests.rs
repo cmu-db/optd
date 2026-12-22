@@ -1,3 +1,5 @@
+mod parameterized;
+
 use super::*;
 use crate::physical::IndexBound;
 use crate::physical::postgres::{PgRelationStats, PgUniqueBTree};
@@ -468,8 +470,12 @@ fn assert_sequential(query: &QueryContext, root: Operator) {
     let OperatorData::Selection(s) = root.get(query) else {
         panic!()
     };
+    assert_serial_scan(query, s.input);
+}
+
+fn assert_serial_scan(query: &QueryContext, input: Operator) {
     assert!(matches!(
-        s.input.get(query),
+        input.get(query),
         OperatorData::Scan(Scan {
             execution: Execution::Physical {
                 method: ScanMethod::Sequential {
@@ -591,7 +597,8 @@ fn repeated_literal_probes_require_sufficient_heap_pages() {
     }
     .add(q);
     let root = joined(q, outer, inner, on);
-    for (pages, comparisons) in [(None, 10), (Some(1.0), 10), (Some(2596.0), 13)] {
+    // With cache metadata the loop can also price the join probe, its filter and the join.
+    for (pages, comparisons) in [(None, 10), (Some(1.0), 10), (Some(2596.0), 16)] {
         ctx.query.set_root(root);
         pg.total_table_pages = pages;
         let (cost, count) = select(&mut ctx, &pg, RequiredProperties::default());

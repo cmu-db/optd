@@ -134,7 +134,13 @@ use a serial, non-covering unique B-tree probe for an exact Boolean, Int32, Int6
 literal equality conjunct. Search keeps the filter and ignores probes under `OR`, probes without
 a measured tree height, and repeated probes without sufficient total heap pages. If the heap page,
 index page, or index row estimate is below one, search skips that probe and keeps sequential
-scans available. Search does not parameterize probes, swap join sides, or run joins in workers.
+scans available.
+
+A nested loop can also probe a unique B-tree on its inner scan with a same-type outer column
+from an equality conjunct. The same type and storage restrictions apply. Search follows inner
+renames and projections to the scan, retains filters and the full join predicate, and charges only
+residual checks beyond the exact bound. It prices the probe for this outer's invocation count.
+Only the nested loop can supply these bindings. Search does not swap join sides or run joins in workers.
 
 One comparison is one node estimate, including child alternatives and repeated inner searches.
 `comparison_budget` defaults to 2,000,000 and cannot raise that cap. Search stops before the next

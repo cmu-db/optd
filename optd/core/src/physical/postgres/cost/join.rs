@@ -45,7 +45,7 @@ impl PostgresCostModel<'_> {
                     query,
                     join.on,
                     pg.cpu_operator_cost,
-                    super::index::exact_bound(join.inner.get(query)),
+                    super::index::exact_join_bound(query, join),
                 )?;
                 let probes = outer.rows.max(1.0);
                 let pairs = probes * inner.rows.max(1.0);
