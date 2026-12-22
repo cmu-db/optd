@@ -74,6 +74,23 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        // Let the supervisor drain workers and flush its profile before falling back to kill.
+        #[cfg(unix)]
+        if Command::new("kill")
+            .arg("-INT")
+            .arg(self.process.id().to_string())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                match self.process.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        }
         let _ = self.process.kill();
         let _ = self.process.wait();
     }
@@ -233,6 +250,45 @@ fn private_snapshot_is_pinned_across_workers_and_never_applies_to_synthetic_requ
     let (_, logical) = server.post(json!({"dataset_id":"people","sql":"SELECT id FROM person"}));
     assert!(logical.get("physical").is_none());
     assert_eq!(logical["hints"], json!([]));
+}
+
+#[test]
+fn reordered_nested_loops_keep_the_index_on_the_filtered_occurrence() {
+    let sql = "SELECT a.x FROM t a JOIN t b ON a.x=b.x JOIN t c ON b.x=c.x WHERE c.x=42";
+    let mut bundle: Value = serde_json::from_str(include_str!("advisor_http/pg19.json")).unwrap();
+    for measured in [true, false] {
+        if !measured {
+            bundle["relations"][0]["indexes"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("measured_height");
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bundle.to_string()).unwrap();
+        let server = Server::with_catalog(false, Some(file.path()));
+        let (status, response) = server.post(json!({"dataset_id":"private","sql":sql}));
+        assert_eq!(status, 200, "{response}");
+        let scan = if measured {
+            r#"IndexScan("c" "T_x")"#
+        } else {
+            r#"SeqScan("c")"#
+        };
+        assert_eq!(
+            response["hints"],
+            json!([
+                r#"Leading((("c" "b") "a"))"#,
+                scan,
+                r#"SeqScan("b")"#,
+                r#"NestLoop("c" "b")"#,
+                r#"SeqScan("a")"#,
+                r#"NestLoop("c" "b" "a")"#
+            ])
+        );
+        let tree = &response["join_tree"];
+        assert_eq!(tree["outer"]["outer"]["binding"]["occurrence"], 2);
+        assert_eq!(tree["outer"]["inner"]["binding"]["occurrence"], 1);
+        assert_eq!(tree["inner"]["binding"]["occurrence"], 0);
+    }
 }
 
 #[test]

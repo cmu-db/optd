@@ -281,6 +281,54 @@ mod tests {
     }
 
     #[test]
+    fn scan_rename_does_not_move_a_correlated_filter_out_of_scope() {
+        use crate::{Execution, Rename};
+
+        let mut query = QueryContext::new();
+        let x = ColumnData::new("x", DataType::Int64).add(&mut query);
+        let alias = ColumnData::with_qualifier("x", DataType::Int64, "a").add(&mut query);
+        let y = ColumnData::new("y", DataType::Int64).add(&mut query);
+        let scan = query.add_scan(TableRef::bare("t"), vec![x]);
+        let renamed = OperatorData::Rename(Rename {
+            execution: Execution::Logical,
+            alias: "a".into(),
+            defs: vec![(alias, x)],
+            input: scan,
+        })
+        .add(&mut query);
+        let inner = query.add_scan(TableRef::bare("u"), vec![y]);
+        let condition = ExprData::Binary {
+            op: BinaryOp::Eq,
+            left: ExprData::ColumnRef(y).add(&mut query),
+            right: ExprData::ColumnRef(alias).add(&mut query),
+        }
+        .add(&mut query);
+        let subquery = OperatorData::Selection(Selection {
+            execution: Execution::Logical,
+            predicate: condition,
+            input: inner,
+        })
+        .add(&mut query);
+        let predicate = ExprData::Exists {
+            subquery,
+            negated: false,
+        }
+        .add(&mut query);
+        let root = OperatorData::Selection(Selection {
+            execution: Execution::Logical,
+            predicate,
+            input: renamed,
+        })
+        .add(&mut query);
+        query.set_root(root);
+        let mut ctx = crate::test_optimizer_context(query);
+        let mut pm = PassManager::new();
+        pm.add_pass(OperatorRewriteAdaptor::new(PushFilterThroughScanRename));
+        pm.run(&mut ctx).unwrap();
+        assert_eq!(ctx.query.root(), Some(root));
+    }
+
+    #[test]
     fn filtered_cross_product_stays_cross_product_without_join_predicate() {
         let mut query = QueryContext::new();
         let a = ColumnData::new("a", DataType::Int64).add(&mut query);

@@ -851,6 +851,58 @@ mod tests {
         assert_eq!(SCAN_CALLS.load(Ordering::Relaxed), 0);
     }
 
+    #[tokio::test]
+    async fn comparison_exhaustion_preserves_logical_advice_instead_of_timing_out() {
+        use crate::postgres_import::validate_bundle;
+        use optd_core::physical::postgres::search::RequiredProperties;
+        use serde_json::json;
+
+        let bundle = serde_json::from_str(include_str!("../tests/advisor_http/pg19.json")).unwrap();
+        let import = validate_bundle(bundle, "fixture".into()).unwrap();
+        for (sql, hints) in [
+            (" SELECT x FROM t WHERE x = 42;\r\n", vec![]),
+            (
+                "SELECT a.x FROM t a JOIN t b ON a.x=b.x WHERE b.x=42;  \n",
+                vec![r#"Leading(("a" "b"))"#],
+            ),
+        ] {
+            let planner = PostgresPhysicalPlanning {
+                metadata: import.planning_metadata().unwrap(),
+                required: RequiredProperties {
+                    comparison_budget: 1,
+                    ..Default::default()
+                },
+            };
+            let output = plan_before(
+                import.snapshot(),
+                sql,
+                Instant::now() + REQUEST_TIMEOUT,
+                Some(planner),
+            )
+            .await
+            .unwrap();
+            let logical = output.physical.unwrap().logical_root;
+            assert_eq!(output.plan.query.root(), Some(logical));
+            assert!(logical.get(&output.plan.query).is_logical());
+            let response = output.response;
+            assert_eq!(
+                serde_json::to_value(response.physical).unwrap(),
+                json!({"status":"budget_exhausted","limit":1})
+            );
+            assert_eq!(response.hints, hints);
+            let prefix = hints
+                .first()
+                .map(|hint| format!("/*+ {hint} */\n"))
+                .unwrap_or_default();
+            assert_eq!(response.hinted_sql, format!("{prefix}{sql}"));
+            let terminal = response.passes.last().unwrap();
+            assert_eq!(terminal.pass_name, "PostgresPhysicalPlanning");
+            assert_eq!(terminal.iteration, Some(1));
+            assert_eq!(terminal.result.as_deref(), Some("unchanged"));
+            assert!(!terminal.root.properties.contains_key("total"));
+        }
+    }
+
     #[test]
     fn deadline_includes_time_queued_for_the_blocking_pool() {
         let runtime = tokio::runtime::Builder::new_current_thread()
