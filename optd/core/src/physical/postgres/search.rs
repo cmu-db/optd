@@ -5,6 +5,7 @@ mod index;
 #[cfg(test)]
 mod tests;
 
+use self::index::ProbeRequest;
 use super::{PgPlanningMetadata, PostgresCostModel, equalities};
 use crate::physical::cost::Invocation;
 use crate::physical::properties::{Delivery, PhysicalProperties, derive_properties};
@@ -13,8 +14,8 @@ use crate::physical::{
     JoinMethod, NodeEstimate, PlanCost, ScanMethod,
 };
 use crate::{
-    AnalysisContext, AnalysisError, AvailableColumns, CardinalityEstimationV1, Execution, ExprData,
-    Gather, Join, JoinType, Operator, OperatorData, OptimizeError, OptimizeResult, Pass,
+    AnalysisContext, AnalysisError, AvailableColumns, CardinalityEstimationV1, Column, Execution,
+    ExprData, Gather, Join, JoinType, Operator, OperatorData, OptimizeError, OptimizeResult, Pass,
     PhysicalDecision, PhysicalPlanner, PhysicalSkip, QueryContext, Relation, Scan,
     expr_used_columns,
 };
@@ -201,12 +202,17 @@ impl Search<'_> {
         logical: Operator,
         operator: OperatorData,
         invocation: Invocation,
+        outer_columns: &[Column],
     ) -> SearchResult<Candidate> {
         if self.comparisons >= self.limit {
             return Err(SearchError::BudgetExhausted);
         }
         let properties = derive_properties(self.query, self.analyses, &operator)?;
-        if !properties.required_outer.is_empty() {
+        if !properties
+            .required_outer
+            .iter()
+            .all(|c| outer_columns.contains(c))
+        {
             return Err(CostError::InvalidContext(format!("unbound columns at {logical}")).into());
         }
         let mut children = Vec::new();
@@ -252,7 +258,7 @@ impl Search<'_> {
                 .expect("partial scan requested workers"),
             input: self.append(candidate),
         });
-        self.price(logical, gather, invocation)
+        self.price(logical, gather, invocation, &[])
     }
 
     fn wrapper_candidates(
@@ -264,14 +270,14 @@ impl Search<'_> {
         if let OperatorData::Selection(selection) = logical.get(self.query) {
             self.add_probes(
                 selection.input,
-                selection.predicate,
+                ProbeRequest::Literal(selection.predicate),
                 invocation,
                 &mut inputs,
             )?;
         }
         inputs
             .into_iter()
-            .map(|input| self.implement_wrapper(logical, input))
+            .map(|input| self.implement_wrapper(logical, input, &[]))
             .collect()
     }
 
@@ -279,6 +285,7 @@ impl Search<'_> {
         &mut self,
         logical: Operator,
         candidate: Candidate,
+        outer_columns: &[Column],
     ) -> SearchResult<Candidate> {
         let invocation = candidate.invocation;
         let execution = Execution::Physical {
@@ -304,7 +311,7 @@ impl Search<'_> {
             }
             _ => unreachable!("only unary wrappers reach this point"),
         }
-        self.price(logical, physical, invocation)
+        self.price(logical, physical, invocation, outer_columns)
     }
 
     fn scans(
@@ -331,6 +338,7 @@ impl Search<'_> {
                     logical,
                     physical,
                     workers.map_or(invocation, |n| invocation.in_workers(n)),
+                    &[],
                 )
             })
             .collect()
@@ -356,7 +364,7 @@ impl Search<'_> {
             inner,
             ..join.clone()
         });
-        self.price(logical, physical, invocation)
+        self.price(logical, physical, invocation, &[])
     }
 
     fn join_methods(&mut self, join: &Join) -> SearchResult<[JoinMethod; 2]> {

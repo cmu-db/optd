@@ -1,5 +1,7 @@
 //! Planning-only PostgreSQL advisor. No SQL or provider scans are executed.
 
+mod heap_pages;
+
 use std::{collections::BTreeSet, ops::ControlFlow, sync::Arc, time::Duration};
 
 pub use crate::postgres_physical::PhysicalAdvice;
@@ -341,7 +343,8 @@ async fn plan_request(
     ];
     check_deadline(deadline)?;
     let mut manager = default_pass_manager();
-    if let Some(planner) = planner {
+    if let Some(mut planner) = planner {
+        heap_pages::bind(&mut planner.metadata, &validator.bindings)?;
         manager.add_pass(OperatorRewriteAdaptor::new(PushFilterThroughScanRename));
         manager.add_physical_planner(planner);
     }

@@ -13,6 +13,7 @@
 
 mod cost;
 mod metadata;
+mod probe;
 pub mod search;
 
 use crate::{BinaryOp, Expr, ExprData, NaryOp, QueryContext};

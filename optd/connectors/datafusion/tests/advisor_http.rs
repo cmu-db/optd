@@ -253,7 +253,7 @@ fn private_snapshot_is_pinned_across_workers_and_never_applies_to_synthetic_requ
 }
 
 #[test]
-fn reordered_nested_loops_keep_the_index_on_the_filtered_occurrence() {
+fn nested_loops_probe_each_occurrence_only_with_measured_height() {
     let sql = "SELECT a.x FROM t a JOIN t b ON a.x=b.x JOIN t c ON b.x=c.x WHERE c.x=42";
     let mut bundle: Value = serde_json::from_str(include_str!("advisor_http/pg19.json")).unwrap();
     for measured in [true, false] {
@@ -268,19 +268,21 @@ fn reordered_nested_loops_keep_the_index_on_the_filtered_occurrence() {
         let server = Server::with_catalog(false, Some(file.path()));
         let (status, response) = server.post(json!({"dataset_id":"private","sql":sql}));
         assert_eq!(status, 200, "{response}");
-        let scan = if measured {
-            r#"IndexScan("c" "T_x")"#
-        } else {
-            r#"SeqScan("c")"#
+        let scan = |alias: &str| {
+            if measured {
+                format!(r#"IndexScan("{alias}" "T_x")"#)
+            } else {
+                format!(r#"SeqScan("{alias}")"#)
+            }
         };
         assert_eq!(
             response["hints"],
             json!([
                 r#"Leading((("c" "b") "a"))"#,
-                scan,
-                r#"SeqScan("b")"#,
+                scan("c"),
+                scan("b"),
                 r#"NestLoop("c" "b")"#,
-                r#"SeqScan("a")"#,
+                scan("a"),
                 r#"NestLoop("c" "b" "a")"#
             ])
         );
