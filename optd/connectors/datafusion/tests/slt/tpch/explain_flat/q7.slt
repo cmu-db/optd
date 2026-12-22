@@ -92,127 +92,127 @@ order by
 50)------"inner": 5
 51)----},
 52)----{
-53)------"id": 7,
+53)------"id": 3,
 54)------"kind": "scan",
 55)------"title": "⊞ Scan",
-56)------"table_name": "nation",
+56)------"table_name": "orders",
 57)------"columns": [
-58)--------"n_nationkey(#40)",
-59)--------"n_name(#41)",
-60)--------"n_regionkey(#42)",
-61)--------"n_comment(#43)"
-62)------]
-63)----},
-64)----{
-65)------"id": 8,
-66)------"kind": "rename",
-67)------"title": "ρ Rename(n1)",
-68)------"defs": [
-69)--------"n_nationkey(#44) <- n_nationkey(#40)",
-70)--------"n_name(#45) <- n_name(#41)",
-71)--------"n_regionkey(#46) <- n_regionkey(#42)",
-72)--------"n_comment(#47) <- n_comment(#43)"
-73)------],
-74)------"input": 7
-75)----},
-76)----{
-77)------"id": 0,
-78)------"kind": "scan",
-79)------"title": "⊞ Scan",
-80)------"table_name": "supplier",
-81)------"columns": [
-82)--------"s_suppkey(#0)",
-83)--------"s_name(#1)",
-84)--------"s_address(#2)",
-85)--------"s_nationkey(#3)",
-86)--------"s_phone(#4)",
-87)--------"s_acctbal(#5)",
-88)--------"s_comment(#6)"
-89)------]
-90)----},
-91)----{
-92)------"id": 100,
-93)------"kind": "join",
-94)------"title": "⋈ InnerJoin",
-95)------"join_type": "Inner",
-96)------"condition": "(s_nationkey(#3) = n_nationkey(#44))",
-97)------"outer": 8,
-98)------"inner": 0
-99)----},
-100)----{
-101)------"id": 3,
-102)------"kind": "scan",
-103)------"title": "⊞ Scan",
-104)------"table_name": "orders",
-105)------"columns": [
-106)--------"o_orderkey(#23)",
-107)--------"o_custkey(#24)",
-108)--------"o_orderstatus(#25)",
-109)--------"o_totalprice(#26)",
-110)--------"o_orderdate(#27)",
-111)--------"o_orderpriority(#28)",
-112)--------"o_clerk(#29)",
-113)--------"o_shippriority(#30)",
-114)--------"o_comment(#31)"
+58)--------"o_orderkey(#23)",
+59)--------"o_custkey(#24)",
+60)--------"o_orderstatus(#25)",
+61)--------"o_totalprice(#26)",
+62)--------"o_orderdate(#27)",
+63)--------"o_orderpriority(#28)",
+64)--------"o_clerk(#29)",
+65)--------"o_shippriority(#30)",
+66)--------"o_comment(#31)"
+67)------]
+68)----},
+69)----{
+70)------"id": 128,
+71)------"kind": "join",
+72)------"title": "⋈ InnerJoin",
+73)------"join_type": "Inner",
+74)------"condition": "(c_custkey(#32) = o_custkey(#24))",
+75)------"outer": 110,
+76)------"inner": 3
+77)----},
+78)----{
+79)------"id": 7,
+80)------"kind": "scan",
+81)------"title": "⊞ Scan",
+82)------"table_name": "nation",
+83)------"columns": [
+84)--------"n_nationkey(#40)",
+85)--------"n_name(#41)",
+86)--------"n_regionkey(#42)",
+87)--------"n_comment(#43)"
+88)------]
+89)----},
+90)----{
+91)------"id": 8,
+92)------"kind": "rename",
+93)------"title": "ρ Rename(n1)",
+94)------"defs": [
+95)--------"n_nationkey(#44) <- n_nationkey(#40)",
+96)--------"n_name(#45) <- n_name(#41)",
+97)--------"n_regionkey(#46) <- n_regionkey(#42)",
+98)--------"n_comment(#47) <- n_comment(#43)"
+99)------],
+100)------"input": 7
+101)----},
+102)----{
+103)------"id": 0,
+104)------"kind": "scan",
+105)------"title": "⊞ Scan",
+106)------"table_name": "supplier",
+107)------"columns": [
+108)--------"s_suppkey(#0)",
+109)--------"s_name(#1)",
+110)--------"s_address(#2)",
+111)--------"s_nationkey(#3)",
+112)--------"s_phone(#4)",
+113)--------"s_acctbal(#5)",
+114)--------"s_comment(#6)"
 115)------]
 116)----},
 117)----{
-118)------"id": 1,
-119)------"kind": "scan",
-120)------"title": "⊞ Scan",
-121)------"table_name": "lineitem",
-122)------"columns": [
-123)--------"l_orderkey(#7)",
-124)--------"l_partkey(#8)",
-125)--------"l_suppkey(#9)",
-126)--------"l_linenumber(#10)",
-127)--------"l_quantity(#11)",
-128)--------"l_extendedprice(#12)",
-129)--------"l_discount(#13)",
-130)--------"l_tax(#14)",
-131)--------"l_returnflag(#15)",
-132)--------"l_linestatus(#16)",
-133)--------"l_shipdate(#17)",
-134)--------"l_commitdate(#18)",
-135)--------"l_receiptdate(#19)",
-136)--------"l_shipinstruct(#20)",
-137)--------"l_shipmode(#21)",
-138)--------"l_comment(#22)"
-139)------]
-140)----},
-141)----{
-142)------"id": 63,
-143)------"kind": "selection",
-144)------"title": "σ Selection",
-145)------"predicate": "((l_shipdate(#17) >= CAST(\"1995-01-01\" AS Date32)) AND (l_shipdate(#17) <= CAST(\"1996-12-31\" AS Date32)))",
-146)------"input": 1
-147)----},
-148)----{
-149)------"id": 91,
-150)------"kind": "join",
-151)------"title": "⋈ InnerJoin",
-152)------"join_type": "Inner",
-153)------"condition": "(o_orderkey(#23) = l_orderkey(#7))",
-154)------"outer": 3,
-155)------"inner": 63
+118)------"id": 100,
+119)------"kind": "join",
+120)------"title": "⋈ InnerJoin",
+121)------"join_type": "Inner",
+122)------"condition": "(s_nationkey(#3) = n_nationkey(#44))",
+123)------"outer": 8,
+124)------"inner": 0
+125)----},
+126)----{
+127)------"id": 1,
+128)------"kind": "scan",
+129)------"title": "⊞ Scan",
+130)------"table_name": "lineitem",
+131)------"columns": [
+132)--------"l_orderkey(#7)",
+133)--------"l_partkey(#8)",
+134)--------"l_suppkey(#9)",
+135)--------"l_linenumber(#10)",
+136)--------"l_quantity(#11)",
+137)--------"l_extendedprice(#12)",
+138)--------"l_discount(#13)",
+139)--------"l_tax(#14)",
+140)--------"l_returnflag(#15)",
+141)--------"l_linestatus(#16)",
+142)--------"l_shipdate(#17)",
+143)--------"l_commitdate(#18)",
+144)--------"l_receiptdate(#19)",
+145)--------"l_shipinstruct(#20)",
+146)--------"l_shipmode(#21)",
+147)--------"l_comment(#22)"
+148)------]
+149)----},
+150)----{
+151)------"id": 63,
+152)------"kind": "selection",
+153)------"title": "σ Selection",
+154)------"predicate": "((l_shipdate(#17) >= CAST(\"1995-01-01\" AS Date32)) AND (l_shipdate(#17) <= CAST(\"1996-12-31\" AS Date32)))",
+155)------"input": 1
 156)----},
 157)----{
-158)------"id": 105,
+158)------"id": 104,
 159)------"kind": "join",
 160)------"title": "⋈ InnerJoin",
 161)------"join_type": "Inner",
 162)------"condition": "(s_suppkey(#0) = l_suppkey(#9))",
 163)------"outer": 100,
-164)------"inner": 91
+164)------"inner": 63
 165)----},
 166)----{
-167)------"id": 131,
+167)------"id": 155,
 168)------"kind": "join",
 169)------"title": "⋈ InnerJoin",
 170)------"join_type": "Inner",
-171)------"condition": "((c_custkey(#32) = o_custkey(#24)) AND (((n_name(#45) = CAST(\"FRANCE\" AS Utf8View)) AND (n_name(#53) = CAST(\"GERMANY\" AS Utf8View))) OR ((n_name(#45) = CAST(\"GERMANY\" AS Utf8View)) AND (n_name(#53) = CAST(\"FRANCE\" AS Utf8View)))))",
-172)------"outer": 110,
-173)------"inner": 105
+171)------"condition": "((o_orderkey(#23) = l_orderkey(#7)) AND (((n_name(#45) = CAST(\"FRANCE\" AS Utf8View)) AND (n_name(#53) = CAST(\"GERMANY\" AS Utf8View))) OR ((n_name(#45) = CAST(\"GERMANY\" AS Utf8View)) AND (n_name(#53) = CAST(\"FRANCE\" AS Utf8View)))))",
+172)------"outer": 128,
+173)------"inner": 104
 174)----},
 175)----{
 176)------"id": 175,
@@ -224,7 +224,7 @@ order by
 182)--------"l_year(#58) := date_part(\"YEAR\", l_shipdate(#17))",
 183)--------"volume(#59) := (l_extendedprice(#12) * (CAST(1 AS Decimal128(20, 0)) - l_discount(#13)))"
 184)------],
-185)------"input": 131
+185)------"input": 155
 186)----},
 187)----{
 188)------"id": 176,

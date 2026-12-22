@@ -150,70 +150,70 @@ order by
 110)------"inner": 74
 111)----},
 112)----{
-113)------"id": 3,
+113)------"id": 0,
 114)------"kind": "scan",
 115)------"title": "⊞ Scan",
-116)------"table_name": "lineitem",
+116)------"table_name": "part",
 117)------"columns": [
-118)--------"l_orderkey(#16)",
-119)--------"l_partkey(#17)",
-120)--------"l_suppkey(#18)",
-121)--------"l_linenumber(#19)",
-122)--------"l_quantity(#20)",
-123)--------"l_extendedprice(#21)",
-124)--------"l_discount(#22)",
-125)--------"l_tax(#23)",
-126)--------"l_returnflag(#24)",
-127)--------"l_linestatus(#25)",
-128)--------"l_shipdate(#26)",
-129)--------"l_commitdate(#27)",
-130)--------"l_receiptdate(#28)",
-131)--------"l_shipinstruct(#29)",
-132)--------"l_shipmode(#30)",
-133)--------"l_comment(#31)"
-134)------]
+118)--------"p_partkey(#0)",
+119)--------"p_name(#1)",
+120)--------"p_mfgr(#2)",
+121)--------"p_brand(#3)",
+122)--------"p_type(#4)",
+123)--------"p_size(#5)",
+124)--------"p_container(#6)",
+125)--------"p_retailprice(#7)",
+126)--------"p_comment(#8)"
+127)------]
+128)----},
+129)----{
+130)------"id": 103,
+131)------"kind": "selection",
+132)------"title": "σ Selection",
+133)------"predicate": "(p_type(#4) = CAST(\"ECONOMY ANODIZED STEEL\" AS Utf8View))",
+134)------"input": 0
 135)----},
 136)----{
-137)------"id": 235,
-138)------"kind": "join",
-139)------"title": "⋈ InnerJoin",
-140)------"join_type": "Inner",
-141)------"condition": "(l_orderkey(#16) = o_orderkey(#32))",
-142)------"outer": 228,
-143)------"inner": 3
-144)----},
-145)----{
-146)------"id": 0,
-147)------"kind": "scan",
-148)------"title": "⊞ Scan",
-149)------"table_name": "part",
-150)------"columns": [
-151)--------"p_partkey(#0)",
-152)--------"p_name(#1)",
-153)--------"p_mfgr(#2)",
-154)--------"p_brand(#3)",
-155)--------"p_type(#4)",
-156)--------"p_size(#5)",
-157)--------"p_container(#6)",
-158)--------"p_retailprice(#7)",
-159)--------"p_comment(#8)"
-160)------]
-161)----},
-162)----{
-163)------"id": 103,
-164)------"kind": "selection",
-165)------"title": "σ Selection",
-166)------"predicate": "(p_type(#4) = CAST(\"ECONOMY ANODIZED STEEL\" AS Utf8View))",
-167)------"input": 0
+137)------"id": 3,
+138)------"kind": "scan",
+139)------"title": "⊞ Scan",
+140)------"table_name": "lineitem",
+141)------"columns": [
+142)--------"l_orderkey(#16)",
+143)--------"l_partkey(#17)",
+144)--------"l_suppkey(#18)",
+145)--------"l_linenumber(#19)",
+146)--------"l_quantity(#20)",
+147)--------"l_extendedprice(#21)",
+148)--------"l_discount(#22)",
+149)--------"l_tax(#23)",
+150)--------"l_returnflag(#24)",
+151)--------"l_linestatus(#25)",
+152)--------"l_shipdate(#26)",
+153)--------"l_commitdate(#27)",
+154)--------"l_receiptdate(#28)",
+155)--------"l_shipinstruct(#29)",
+156)--------"l_shipmode(#30)",
+157)--------"l_comment(#31)"
+158)------]
+159)----},
+160)----{
+161)------"id": 134,
+162)------"kind": "join",
+163)------"title": "⋈ InnerJoin",
+164)------"join_type": "Inner",
+165)------"condition": "(p_partkey(#0) = l_partkey(#17))",
+166)------"outer": 103,
+167)------"inner": 3
 168)----},
 169)----{
-170)------"id": 241,
+170)------"id": 237,
 171)------"kind": "join",
 172)------"title": "⋈ InnerJoin",
 173)------"join_type": "Inner",
-174)------"condition": "(p_partkey(#0) = l_partkey(#17))",
-175)------"outer": 235,
-176)------"inner": 103
+174)------"condition": "(l_orderkey(#16) = o_orderkey(#32))",
+175)------"outer": 228,
+176)------"inner": 134
 177)----},
 178)----{
 179)------"id": 12,
@@ -269,7 +269,7 @@ order by
 229)------"title": "⋈ InnerJoin",
 230)------"join_type": "Inner",
 231)------"condition": "(s_suppkey(#9) = l_suppkey(#18))",
-232)------"outer": 241,
+232)------"outer": 237,
 233)------"inner": 178
 234)----},
 235)----{

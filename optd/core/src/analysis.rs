@@ -11,8 +11,11 @@ use crate::{
     QueryContext, QueryHypergraph, Relation, ScalarValue, Scan, TableId, TableRef, UnaryOp,
 };
 
+mod comparison;
 mod distribution;
 mod logical_facts;
+
+use comparison::column_literal;
 
 pub use logical_facts::{
     BaseColumn, ConstraintSet, LogicalFacts, LogicalFactsAnalysis, ValueEquivalenceClasses,
@@ -2137,7 +2140,7 @@ fn log_filter_sketch_decision(
     let Some(frequent_values) = sketches.frequent_values.as_ref() else {
         return;
     };
-    let decision = EncodedScalarValue::from_scalar(literal)
+    let decision = EncodedScalarValue::from_scalar(&literal)
         .map(|value| frequent_values.estimate(&value).is_some())
         .map(|tracked| if tracked { "override" } else { "fallback" })
         .unwrap_or("fallback");
@@ -3727,6 +3730,7 @@ fn binary_selectivity(
                     .map(|profile| (profile, right_profile.rows.value))
             })
     {
+        let literal = literal.as_ref();
         if matches!(literal, ScalarValue::Null(_)) {
             return Estimate::exact(0.0);
         }
@@ -3893,6 +3897,7 @@ fn tighten_filter_columns(profile: &mut CardinalityProfile, predicate: Expr, ctx
     let Some(column_profile) = profile.columns.get_mut(&column) else {
         return;
     };
+    let literal = literal.as_ref();
     match oriented_op {
         BinaryOp::Eq => {
             column_profile.lower_bound = Some(literal.clone());
@@ -4016,28 +4021,6 @@ fn conjuncts(expr: Expr, ctx: &QueryContext) -> Vec<Expr> {
 fn column_ref(expr: Expr, ctx: &QueryContext) -> Option<Column> {
     match expr.get(ctx) {
         ExprData::ColumnRef(column) => Some(*column),
-        _ => None,
-    }
-}
-
-fn column_literal(
-    op: BinaryOp,
-    left: Expr,
-    right: Expr,
-    ctx: &QueryContext,
-) -> Option<(Column, &ScalarValue, BinaryOp)> {
-    match (left.get(ctx), right.get(ctx)) {
-        (ExprData::ColumnRef(column), ExprData::Literal(value)) => Some((*column, value, op)),
-        (ExprData::Literal(value), ExprData::ColumnRef(column)) => {
-            let reversed = match op {
-                BinaryOp::Lt => BinaryOp::Gt,
-                BinaryOp::LtEq => BinaryOp::GtEq,
-                BinaryOp::Gt => BinaryOp::Lt,
-                BinaryOp::GtEq => BinaryOp::LtEq,
-                _ => op,
-            };
-            Some((*column, value, reversed))
-        }
         _ => None,
     }
 }

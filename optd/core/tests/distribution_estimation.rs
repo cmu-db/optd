@@ -64,12 +64,20 @@ struct Fixture {
 
 impl Fixture {
     fn new(frequency: Option<usize>, distribution: Option<ColumnDistributionStatistics>) -> Self {
+        Self::typed(DataType::Int64, frequency, distribution)
+    }
+
+    fn typed(
+        ty: DataType,
+        frequency: Option<usize>,
+        distribution: Option<ColumnDistributionStatistics>,
+    ) -> Self {
         let catalog = Arc::new(MemoryCatalog::new("memory", "public"));
         let table = TableRef::bare("t");
         catalog
             .create_table(
                 table.clone(),
-                Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)])),
+                Arc::new(Schema::new(vec![Field::new("x", ty.clone(), true)])),
                 None,
             )
             .unwrap();
@@ -95,7 +103,7 @@ impl Fixture {
             )
             .unwrap();
         let mut query = QueryContext::new();
-        let column = ColumnData::new("x", DataType::Int64).add(&mut query);
+        let column = ColumnData::new("x", ty).add(&mut query);
         let scan = OperatorData::Scan(Scan {
             execution: Execution::Logical,
             table,
@@ -111,8 +119,12 @@ impl Fixture {
     }
 
     fn binary(&mut self, op: BinaryOp, literal: ScalarValue, flipped: bool) -> Expr {
-        let column = ExprData::ColumnRef(self.column).add(&mut self.query);
         let literal = ExprData::Literal(literal).add(&mut self.query);
+        self.comparison(op, literal, flipped)
+    }
+
+    fn comparison(&mut self, op: BinaryOp, literal: Expr, flipped: bool) -> Expr {
+        let column = ExprData::ColumnRef(self.column).add(&mut self.query);
         let (left, right) = if flipped {
             (literal, column)
         } else {
@@ -241,6 +253,104 @@ fn replay_catalog_distributions_and_baseline_against_rows() {
         );
         assert_rows(with_distribution, actual as f64);
         assert_rows(without_distribution, *baseline);
+    }
+}
+
+fn date_fixture() -> Fixture {
+    let provenance = StatisticsProvenance::Synthetic;
+    let stats = ColumnDistributionStatistics {
+        most_common_values: Some(
+            MostCommonValues::try_new(
+                vec![MostCommonValue {
+                    value: ScalarValue::Date32(11016),
+                    frequency: 500,
+                }],
+                StatisticsCompleteness::Partial,
+                provenance.clone(),
+            )
+            .unwrap(),
+        ),
+        histogram: Some(
+            Histogram::try_new(
+                vec![HistogramBucket {
+                    lower_bound: ScalarValue::Date32(11012),
+                    upper_bound: ScalarValue::Date32(11022),
+                    frequency: 400,
+                }],
+                StatisticsCompleteness::Partial,
+                provenance,
+            )
+            .unwrap(),
+        ),
+        null_count: None,
+    };
+    Fixture::typed(DataType::Date32, Some(900), Some(stats))
+}
+
+#[test]
+fn date_cast_matches_typed_comparisons_and_intersected_bounds() {
+    let mut f = date_fixture();
+    let expr = ExprData::Literal(ScalarValue::Utf8("2000-02-29".into())).add(&mut f.query);
+    let cast = ExprData::Cast {
+        expr,
+        ty: DataType::Date32,
+    }
+    .add(&mut f.query);
+    for (op, direct, reversed) in [
+        (BinaryOp::Eq, 500., 500.),
+        (BinaryOp::NotEq, 400., 400.),
+        (BinaryOp::Lt, 160., 240.),
+        (BinaryOp::LtEq, 660., 740.),
+        (BinaryOp::Gt, 240., 160.),
+        (BinaryOp::GtEq, 740., 660.),
+    ] {
+        for (flipped, expected) in [(false, direct), (true, reversed)] {
+            let typed = f.binary(op, ScalarValue::Date32(11016), flipped);
+            let converted = f.comparison(op, cast, flipped);
+            assert_rows(f.estimate_filter(typed), expected);
+            assert_rows(f.estimate_filter(converted), expected);
+        }
+    }
+    let lower = f.comparison(BinaryOp::LtEq, cast, true);
+    let upper = f.binary(BinaryOp::Lt, ScalarValue::Date32(11018), false);
+    let predicate = f.and(vec![lower, upper]);
+    assert_rows(f.estimate_filter(predicate), 540.);
+}
+
+#[test]
+fn unsupported_date_casts_keep_the_predicate_fallback() {
+    let mut f = date_fixture();
+    let null = f.binary(BinaryOp::Lt, ScalarValue::Null(DataType::Date32), false);
+    assert_rows(f.estimate_filter(null), 0.);
+    let column = ExprData::ColumnRef(f.column).add(&mut f.query);
+    let iso = ExprData::Literal(ScalarValue::Utf8("2000-02-29".into())).add(&mut f.query);
+    let null_text = ExprData::Literal(ScalarValue::Null(DataType::Utf8)).add(&mut f.query);
+    for (expr, ty) in [
+        (column, DataType::Date32),
+        (iso, DataType::Date64),
+        (null_text, DataType::Date32),
+    ] {
+        let cast = ExprData::Cast { expr, ty }.add(&mut f.query);
+        let predicate = f.comparison(BinaryOp::Lt, cast, false);
+        assert_rows(f.estimate_filter(predicate), 250.);
+    }
+    for text in [
+        "1900-02-29",
+        "2000-02-30",
+        "2000-2-29",
+        " 2000-02-29",
+        "2000-02-29T00:00:00",
+        "0000-01-01",
+        "é000-01-01",
+    ] {
+        let expr = ExprData::Literal(ScalarValue::Utf8(text.into())).add(&mut f.query);
+        let cast = ExprData::Cast {
+            expr,
+            ty: DataType::Date32,
+        }
+        .add(&mut f.query);
+        let predicate = f.comparison(BinaryOp::Lt, cast, false);
+        assert_rows(f.estimate_filter(predicate), 250.);
     }
 }
 
