@@ -1,8 +1,8 @@
 //! Visit the fixed logical tree in input order, requesting complete streams where needed.
 
-use super::{Candidate, Frontier, Invocation, JoinType, Search, SearchResult};
+use super::{Candidate, Frontier, Invocation, JoinType, ProbeRequest, Search, SearchResult};
 use crate::physical::{CostError, JoinMethod};
-use crate::{AvailableColumns, Column, Expr, Join, Operator, OperatorData};
+use crate::{AvailableColumns, Join, Operator, OperatorData};
 
 impl Search<'_> {
     pub(super) fn complete(
@@ -52,11 +52,11 @@ impl Search<'_> {
         &mut self,
         logical: Operator,
         invocation: Invocation,
-        probe: Option<(Expr, &[Column])>,
+        probe: Option<ProbeRequest<'_>>,
     ) -> SearchResult<Vec<Candidate>> {
         let mut inputs = self.complete(logical, invocation)?;
-        if let Some((predicate, outer)) = probe {
-            self.add_probes(logical, predicate, invocation, outer, &mut inputs)?;
+        if let Some(request) = probe {
+            self.add_probes(logical, request, invocation, &mut inputs)?;
         }
         let mut frontier = Frontier::default();
         for candidate in inputs {
@@ -73,7 +73,7 @@ impl Search<'_> {
     ) -> SearchResult<Vec<Candidate>> {
         let methods = self.join_methods(&join)?;
         let mut candidates = Vec::new();
-        let columns = self
+        let outer_columns = self
             .analyses
             .get::<AvailableColumns>(self.query, join.outer)?;
         for outer in self.join_inputs(join.outer, invocation, None)? {
@@ -81,8 +81,11 @@ impl Search<'_> {
             let outer = self.append(outer);
             for method in &methods {
                 let inner_invocation = invocation.for_inner(method, outer_rows);
-                let probe = matches!(method, JoinMethod::NestedLoop)
-                    .then_some((join.on, columns.as_slice()));
+                let probe =
+                    matches!(method, JoinMethod::NestedLoop).then_some(ProbeRequest::NestedLoop {
+                        on: join.on,
+                        outer_columns: &outer_columns,
+                    });
                 for inner in self.join_inputs(join.inner, inner_invocation, probe)? {
                     let inner = self.append(inner);
                     candidates

@@ -8,18 +8,31 @@ use crate::{
 use arrow_schema::DataType;
 use std::num::NonZeroUsize;
 
+pub(super) enum ProbeRequest<'a> {
+    Literal(Expr),
+    NestedLoop {
+        on: Expr,
+        outer_columns: &'a [Column],
+    },
+}
+
 impl Search<'_> {
     pub(super) fn add_probes(
         &mut self,
         input: Operator,
-        predicate: Expr,
+        request: ProbeRequest<'_>,
         invocation: Invocation,
-        outer: &[Column],
         candidates: &mut Vec<Candidate>,
     ) -> SearchResult<()> {
-        if outer.is_empty() && !matches!(input.get(self.query), OperatorData::Scan(_)) {
-            return Ok(());
-        }
+        let (predicate, outer_columns) = match request {
+            ProbeRequest::Literal(predicate) => {
+                if !matches!(input.get(self.query), OperatorData::Scan(_)) {
+                    return Ok(());
+                }
+                (predicate, &[][..])
+            }
+            ProbeRequest::NestedLoop { on, outer_columns } => (on, outer_columns),
+        };
         let Some(input) = ProbeInput::new(self.query, input) else {
             return Ok(());
         };
@@ -48,20 +61,18 @@ impl Search<'_> {
                 ) {
                     return None;
                 }
-                match value.get(self.query) {
-                    ExprData::Literal(ScalarValue::Null(_)) => None,
-                    ExprData::Literal(v) if outer.is_empty() && v.data_type() == *ty => {
-                        Some((clause, key, value, column))
+                let eligible = match (&request, value.get(self.query)) {
+                    (ProbeRequest::Literal(_), ExprData::Literal(v)) => {
+                        !matches!(v, ScalarValue::Null(_)) && v.data_type() == *ty
                     }
-                    ExprData::ColumnRef(c)
-                        if outer.contains(c)
-                            && !scan.columns.contains(c)
-                            && c.get(self.query).ty == *ty =>
-                    {
-                        Some((clause, key, value, column))
+                    (ProbeRequest::NestedLoop { .. }, ExprData::ColumnRef(binding)) => {
+                        outer_columns.contains(binding)
+                            && !scan.columns.contains(binding)
+                            && binding.get(self.query).ty == *ty
                     }
-                    _ => None,
-                }
+                    _ => false,
+                };
+                eligible.then_some((clause, key, value, column))
             })
             .collect();
         let scan = scan.clone();
@@ -116,9 +127,9 @@ impl Search<'_> {
                     },
                     ..scan.clone()
                 });
-                let mut candidate = self.price(input.scan, physical, invocation, outer)?;
+                let mut candidate = self.price(input.scan, physical, invocation, outer_columns)?;
                 for &wrapper in input.wrappers.iter().rev() {
-                    candidate = self.implement_wrapper(wrapper, candidate, outer)?;
+                    candidate = self.implement_wrapper(wrapper, candidate, outer_columns)?;
                 }
                 candidates.push(candidate);
             }

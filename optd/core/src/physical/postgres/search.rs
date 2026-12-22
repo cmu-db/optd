@@ -5,6 +5,7 @@ mod index;
 #[cfg(test)]
 mod tests;
 
+use self::index::ProbeRequest;
 use super::{PgPlanningMetadata, PostgresCostModel, equalities};
 use crate::physical::cost::Invocation;
 use crate::physical::properties::{Delivery, PhysicalProperties, derive_properties};
@@ -201,13 +202,17 @@ impl Search<'_> {
         logical: Operator,
         operator: OperatorData,
         invocation: Invocation,
-        outer: &[Column],
+        outer_columns: &[Column],
     ) -> SearchResult<Candidate> {
         if self.comparisons >= self.limit {
             return Err(SearchError::BudgetExhausted);
         }
         let properties = derive_properties(self.query, self.analyses, &operator)?;
-        if !properties.required_outer.iter().all(|c| outer.contains(c)) {
+        if !properties
+            .required_outer
+            .iter()
+            .all(|c| outer_columns.contains(c))
+        {
             return Err(CostError::InvalidContext(format!("unbound columns at {logical}")).into());
         }
         let mut children = Vec::new();
@@ -265,9 +270,8 @@ impl Search<'_> {
         if let OperatorData::Selection(selection) = logical.get(self.query) {
             self.add_probes(
                 selection.input,
-                selection.predicate,
+                ProbeRequest::Literal(selection.predicate),
                 invocation,
-                &[],
                 &mut inputs,
             )?;
         }
@@ -281,7 +285,7 @@ impl Search<'_> {
         &mut self,
         logical: Operator,
         candidate: Candidate,
-        outer: &[Column],
+        outer_columns: &[Column],
     ) -> SearchResult<Candidate> {
         let invocation = candidate.invocation;
         let execution = Execution::Physical {
@@ -307,7 +311,7 @@ impl Search<'_> {
             }
             _ => unreachable!("only unary wrappers reach this point"),
         }
-        self.price(logical, physical, invocation, outer)
+        self.price(logical, physical, invocation, outer_columns)
     }
 
     fn scans(

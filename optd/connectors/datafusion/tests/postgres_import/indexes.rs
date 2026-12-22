@@ -2,8 +2,8 @@ use super::{package, pg19_package, validate};
 use optd_core::physical::ScanMethod;
 use optd_core::physical::postgres::search::PostgresPhysicalPlanning;
 use optd_core::{
-    Execution, Operator, OperatorData, OptimizerContext, PassManager, PhysicalDecision,
-    QueryContext, Relation, TableRef,
+    BinaryOp, Execution, ExprData, Operator, OperatorData, OptimizerContext, PassManager,
+    PhysicalDecision, QueryContext, Relation, TableRef,
 };
 use optd_datafusion::postgres_advisor::{PhysicalAdvice, plan_imported_sql, plan_sql};
 use optd_datafusion::postgres_import::{PgExportBundle, validate_bundle};
@@ -259,6 +259,103 @@ fn scan_index(root: Operator, query: &QueryContext) -> Option<String> {
     let inputs = node.inputs();
     assert_eq!(inputs.len(), 1);
     scan_index(inputs[0], query)
+}
+
+#[tokio::test]
+async fn nullable_join_probe_binds_the_unindexed_outer_occurrence() {
+    let sql = "SELECT a.x FROM t a JOIN t b ON a.x=b.y JOIN t c ON b.payload=c.y WHERE c.x=42";
+    let mut value = indexed();
+    let table = &mut value["relations"][0];
+    for column in table["columns"].as_array_mut().unwrap() {
+        column["not_null"] = json!(false);
+        column["null_frac"] = json!(0.1);
+    }
+    table["indexes"][0]["measured_height"] = json!({"version":1,"fastlevel":0});
+    let output = plan_imported_sql(&validate(value.clone()), sql)
+        .await
+        .unwrap();
+    assert_eq!(
+        output.response.hints,
+        [
+            r#"Leading((("c" "b") "a"))"#,
+            r#"IndexScan("c" "T_x")"#,
+            r#"SeqScan("b")"#,
+            r#"NestLoop("c" "b")"#,
+            r#"IndexScan("a" "T_x")"#,
+            r#"NestLoop("c" "b" "a")"#,
+        ]
+    );
+    let PhysicalDecision::Selected { cost, .. } = output.physical.unwrap().decision else {
+        panic!()
+    };
+    let query = &output.plan.query;
+    let occurrence = |alias: &str| {
+        cost.nodes()
+            .keys()
+            .find_map(|op| match op.get(query) {
+                OperatorData::Rename(r) if r.alias == alias => Some(r),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (outer, _) = occurrence("b")
+        .defs
+        .iter()
+        .find(|(_, source)| source.get(query).name == "y")
+        .unwrap();
+    let mut input = occurrence("a").input;
+    while let [child] = input.get(query).inputs().as_slice() {
+        input = *child;
+    }
+    let OperatorData::Scan(scan) = input.get(query) else {
+        panic!()
+    };
+    let Execution::Physical {
+        method: ScanMethod::BTree(path),
+        ..
+    } = &scan.execution
+    else {
+        panic!()
+    };
+    let [bound] = path.bounds.as_slice() else {
+        panic!()
+    };
+    let ExprData::Binary {
+        op: BinaryOp::Eq,
+        left,
+        right,
+    } = bound.predicate.get(query)
+    else {
+        panic!()
+    };
+    let key = path.index.keys[0].order.expr.get(query);
+    let binding = ExprData::ColumnRef(*outer);
+    assert!([(key, &binding), (&binding, key)].contains(&(left.get(query), right.get(query))));
+
+    let index = &mut value["relations"][0]["indexes"][0];
+    let mut second = index["keys"][0].clone();
+    second["column"] = json!("y");
+    index["keys"].as_array_mut().unwrap().push(second);
+    index["includes"] = json!(["payload"]);
+    index["definition"] = json!(r#"CREATE UNIQUE INDEX "T_x" ON t (x, y) INCLUDE (payload)"#);
+    let composite = validate(value);
+    assert!(
+        composite
+            .planning_metadata()
+            .unwrap()
+            .unique_btrees
+            .is_empty()
+    );
+    let output = plan_imported_sql(&composite, sql).await.unwrap();
+    assert_eq!(
+        output
+            .response
+            .hints
+            .iter()
+            .filter(|h| h.starts_with("SeqScan("))
+            .count(),
+        3
+    );
 }
 
 #[tokio::test]
