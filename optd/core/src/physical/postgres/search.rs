@@ -6,10 +6,11 @@ mod index;
 mod tests;
 
 use super::{PgPlanningMetadata, PostgresCostModel, equalities};
+use crate::physical::cost::Invocation;
 use crate::physical::properties::{Delivery, PhysicalProperties, derive_properties};
 use crate::physical::{
-    AggregateMethod, AggregateStage, AggregateStrategy, CostContext, CostError, CostModel,
-    HashBuild, JoinMethod, NodeEstimate, PlanCost, ScanMethod,
+    AggregateMethod, AggregateStage, AggregateStrategy, CostError, CostModel, HashBuild,
+    JoinMethod, NodeEstimate, PlanCost, ScanMethod,
 };
 use crate::{
     AnalysisContext, AnalysisError, AvailableColumns, CardinalityEstimationV1, Execution, ExprData,
@@ -123,6 +124,7 @@ struct Candidate {
     operator: OperatorData,
     estimate: NodeEstimate,
     properties: PhysicalProperties,
+    invocation: Invocation,
 }
 
 impl Candidate {
@@ -135,6 +137,22 @@ impl Candidate {
             && x.first.total <= y.first.total
             && x.rescan.total <= y.rescan.total
             && x.first.total - x.first.startup <= y.first.total - y.first.startup
+    }
+}
+
+/// Survivors for one join input under one invocation and binding environment.
+#[derive(Default)]
+struct Frontier {
+    survivors: Vec<Candidate>,
+}
+
+impl Frontier {
+    fn insert(&mut self, candidate: Candidate) {
+        if self.survivors.iter().any(|p| p.dominates(&candidate)) {
+            return;
+        }
+        self.survivors.retain(|p| !candidate.dominates(p));
+        self.survivors.push(candidate);
     }
 }
 
@@ -151,7 +169,7 @@ struct Search<'a> {
 impl Search<'_> {
     fn select(&mut self, logical: Operator) -> SearchResult<PlanCost> {
         let winner = self
-            .complete(logical, 1.0)?
+            .complete(logical, Invocation::ROOT)?
             .into_iter()
             .min_by(|a, b| {
                 a.estimate
@@ -182,7 +200,7 @@ impl Search<'_> {
         &mut self,
         logical: Operator,
         operator: OperatorData,
-        loops: f64,
+        invocation: Invocation,
     ) -> SearchResult<Candidate> {
         if self.comparisons >= self.limit {
             return Err(SearchError::BudgetExhausted);
@@ -201,21 +219,14 @@ impl Search<'_> {
             .map(|(estimate, profile)| estimate.as_input(profile))
             .collect();
         let output = CardinalityEstimationV1::get_shared(self.query, self.analyses, logical)?;
-        let context = CostContext {
-            query: self.query,
-            catalog: self.analyses.catalog().as_ref(),
-            expected_loops: loops,
-            workers_planned: match properties.delivery {
-                Delivery::Partial => self.workers,
-                Delivery::Complete => None,
-            },
-        };
+        let context = invocation.context(self.query, self.analyses.catalog().as_ref());
         self.comparisons += 1;
         let estimate = self.model.estimate(&operator, &inputs, &output, &context)?;
         Ok(Candidate {
             operator,
             estimate,
             properties,
+            invocation,
         })
     }
 
@@ -229,30 +240,38 @@ impl Search<'_> {
         &mut self,
         logical: Operator,
         candidate: Candidate,
-        loops: f64,
+        invocation: Invocation,
     ) -> SearchResult<Candidate> {
         if candidate.properties.delivery == Delivery::Complete {
             return Ok(candidate);
         }
         let gather = OperatorData::Gather(Gather {
+            workers_planned: candidate
+                .invocation
+                .workers_planned
+                .expect("partial scan requested workers"),
             input: self.append(candidate),
-            workers_planned: self.workers.expect("partial scan requested workers"),
         });
-        self.price(logical, gather, loops)
+        self.price(logical, gather, invocation)
     }
 
     fn wrapper_candidates(
         &mut self,
         logical: Operator,
         mut inputs: Vec<Candidate>,
-        loops: f64,
+        invocation: Invocation,
     ) -> SearchResult<Vec<Candidate>> {
         if let OperatorData::Selection(selection) = logical.get(self.query) {
-            self.add_probes(selection.input, selection.predicate, loops, &mut inputs)?;
+            self.add_probes(
+                selection.input,
+                selection.predicate,
+                invocation,
+                &mut inputs,
+            )?;
         }
         inputs
             .into_iter()
-            .map(|input| self.implement_wrapper(logical, input, loops))
+            .map(|input| self.implement_wrapper(logical, input))
             .collect()
     }
 
@@ -260,8 +279,8 @@ impl Search<'_> {
         &mut self,
         logical: Operator,
         candidate: Candidate,
-        loops: f64,
     ) -> SearchResult<Candidate> {
+        let invocation = candidate.invocation;
         let execution = Execution::Physical {
             method: (),
             parallelism: candidate.properties.parallelism,
@@ -285,10 +304,15 @@ impl Search<'_> {
             }
             _ => unreachable!("only unary wrappers reach this point"),
         }
-        self.price(logical, physical, loops)
+        self.price(logical, physical, invocation)
     }
 
-    fn scans(&mut self, logical: Operator, scan: Scan, loops: f64) -> SearchResult<Vec<Candidate>> {
+    fn scans(
+        &mut self,
+        logical: Operator,
+        scan: Scan,
+        invocation: Invocation,
+    ) -> SearchResult<Vec<Candidate>> {
         let leader = usize::from(self.model.metadata().parallel_leader_participation);
         std::iter::once(None)
             .chain(self.workers.map(Some))
@@ -303,7 +327,11 @@ impl Search<'_> {
                     },
                     ..scan.clone()
                 });
-                self.price(logical, physical, loops)
+                self.price(
+                    logical,
+                    physical,
+                    workers.map_or(invocation, |n| invocation.in_workers(n)),
+                )
             })
             .collect()
     }
@@ -314,7 +342,7 @@ impl Search<'_> {
         method: &JoinMethod,
         outer: Operator,
         inner: Operator,
-        loops: f64,
+        invocation: Invocation,
     ) -> SearchResult<Candidate> {
         let OperatorData::Join(join) = logical.get(self.query) else {
             unreachable!("expected a logical join")
@@ -328,7 +356,7 @@ impl Search<'_> {
             inner,
             ..join.clone()
         });
-        self.price(logical, physical, loops)
+        self.price(logical, physical, invocation)
     }
 
     fn join_methods(&mut self, join: &Join) -> SearchResult<[JoinMethod; 2]> {

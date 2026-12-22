@@ -1,4 +1,4 @@
-use super::{Candidate, Search, SearchResult, equalities};
+use super::{Candidate, Invocation, Search, SearchResult, equalities};
 use crate::physical::{BTreeScan, IndexBound, IndexKey, IndexRef, ScanDirection, ScanMethod};
 use crate::{
     Execution, Expr, ExprData, NullOrdering, Operator, OperatorData, ScalarValue, Scan,
@@ -11,7 +11,7 @@ impl Search<'_> {
         &mut self,
         input: Operator,
         predicate: Expr,
-        loops: f64,
+        invocation: Invocation,
         candidates: &mut Vec<Candidate>,
     ) -> SearchResult<()> {
         let OperatorData::Scan(scan) = input.get(self.query) else {
@@ -24,7 +24,8 @@ impl Search<'_> {
         };
         let heap_pages = pg.relations[&scan.table].pages;
         if heap_pages < 1.0
-            || (loops > 1.0 && pg.total_table_pages.is_none_or(|pages| pages < heap_pages))
+            || (invocation.expected_loops > 1.0
+                && pg.total_table_pages.is_none_or(|pages| pages < heap_pages))
         {
             return Ok(());
         }
@@ -89,7 +90,7 @@ impl Search<'_> {
                     },
                     ..scan.clone()
                 });
-                candidates.push(self.price(input, physical, loops)?);
+                candidates.push(self.price(input, physical, invocation)?);
             }
         }
         Ok(())

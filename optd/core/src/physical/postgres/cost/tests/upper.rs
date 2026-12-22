@@ -150,6 +150,17 @@ fn pg19_grouped_sum_prices_partial_states_before_final_groups() {
         workers_planned: Some(workers_planned),
         ..context
     };
+    check_delivery(
+        &query,
+        &[
+            &single,
+            partial.get(&query),
+            sort.get(&query),
+            gather.get(&query),
+            &merge,
+            &final_stage,
+        ],
+    );
     let orders = CardinalityProfile::unknown_for_columns(113115.0, [region, amount]);
     let states = CardinalityProfile::unknown_for_columns(16.0, [region, state.column()]);
     let groups = CardinalityProfile::unknown_for_columns(16.0, [region, total]);

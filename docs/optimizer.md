@@ -113,7 +113,15 @@ children in logical order. For each outer candidate plan and join method, it req
 candidates with the expected invocation count. Search and
 [standalone costing](../optd/core/src/physical/plan_cost.rs) use the same rule:
 nested loops multiply the incoming count by the outer row estimate, while
-hash joins pass the count through. The traversals remain independent.
+hash joins pass the count through. The traversals remain independent. Standalone costing
+enters the requested worker region below Gather. Search carries that request from a worker
+scan through row-local wrappers and prices Gather in the enclosing region. Stream delivery
+and participant count do not determine the worker request.
+
+Search prunes complete alternatives separately for each join input request. With identical
+properties, rows and width, a candidate dominates another if it costs no more on first execution,
+rescan and first execution excluding startup. The earlier candidate wins exact ties. Root
+selection compares first-execution totals without this pruning.
 
 The candidate builders decide which scans, probes and joins to price. They do not recursively
 plan their inputs. For a selection, search prices sequential scans before eligible index probes,

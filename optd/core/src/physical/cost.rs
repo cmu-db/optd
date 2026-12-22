@@ -102,12 +102,46 @@ pub struct InputEstimate<'a> {
     pub cost: ExecutionCost,
 }
 
-impl JoinMethod {
-    /// Expected inner invocations, not a multiplier for the inner's cost.
-    pub(super) fn inner_loops(&self, loops: f64, outer_rows: f64) -> f64 {
-        match self {
-            Self::NestedLoop => loops * outer_rows,
-            Self::Hash { .. } => loops,
+/// Reuse and placement for one proposal, independent of the arena borrow.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Invocation {
+    pub(super) expected_loops: f64,
+    pub(super) workers_planned: Option<NonZeroUsize>,
+}
+
+impl Invocation {
+    pub(super) const ROOT: Self = Self {
+        expected_loops: 1.0,
+        workers_planned: None,
+    };
+
+    pub(super) fn for_inner(self, method: &JoinMethod, outer_rows: f64) -> Self {
+        match method {
+            JoinMethod::NestedLoop => Self {
+                expected_loops: self.expected_loops * outer_rows,
+                ..self
+            },
+            JoinMethod::Hash { .. } => self,
+        }
+    }
+
+    pub(super) fn in_workers(self, workers: NonZeroUsize) -> Self {
+        Self {
+            workers_planned: Some(workers),
+            ..self
+        }
+    }
+
+    pub(super) fn context<'a>(
+        self,
+        query: &'a QueryContext,
+        catalog: &'a dyn Catalog,
+    ) -> CostContext<'a> {
+        CostContext {
+            query,
+            catalog,
+            expected_loops: self.expected_loops,
+            workers_planned: self.workers_planned,
         }
     }
 }
@@ -126,12 +160,7 @@ pub struct CostContext<'a> {
 impl<'a> CostContext<'a> {
     /// Start in the serial region with one invocation.
     pub fn new(query: &'a QueryContext, catalog: &'a dyn Catalog) -> Self {
-        Self {
-            query,
-            catalog,
-            expected_loops: 1.0,
-            workers_planned: None,
-        }
+        Invocation::ROOT.context(query, catalog)
     }
 
     /// Check a proposal before a model indexes its input estimates.
