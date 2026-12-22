@@ -9,12 +9,14 @@ use std::num::NonZeroUsize;
 impl Search<'_> {
     pub(super) fn add_probes(
         &mut self,
-        leaf: Operator,
-        scan: Scan,
+        input: Operator,
         predicate: Expr,
         loops: f64,
-        paths: &mut Vec<Candidate>,
+        candidates: &mut Vec<Candidate>,
     ) -> SearchResult<()> {
+        let OperatorData::Scan(scan) = input.get(self.query) else {
+            return Ok(());
+        };
         let model = self.model;
         let pg = model.metadata();
         let Some(indexes) = pg.unique_btrees.get(&scan.table) else {
@@ -49,6 +51,7 @@ impl Search<'_> {
                 Some((clause, key, column))
             })
             .collect();
+        let scan = scan.clone();
         for (clause, key, column) in bounds {
             for (name, index) in indexes {
                 if index.tree_height.is_none()
@@ -86,7 +89,7 @@ impl Search<'_> {
                     },
                     ..scan.clone()
                 });
-                paths.push(self.price(leaf, physical, loops)?);
+                candidates.push(self.price(input, physical, loops)?);
             }
         }
         Ok(())

@@ -108,9 +108,16 @@ capped at `max_parallel_workers_per_gather`. A zero request or cap disables this
 Leader participation changes scan parallelism, not the worker request. A Gather collects filtered
 rows before a join, scalar aggregate, output marker, or the query root.
 
-The [fixed-tree driver](../optd/core/src/physical/postgres/search/fixed.rs) preserves join order
-and input sides. It requests inner paths separately for each outer path and join method.
-The candidate builders price each method using those inputs without repeating the traversal.
+The [PostgreSQL fixed-tree driver](../optd/core/src/physical/postgres/search/fixed.rs) visits
+children in logical order. For each outer candidate plan and join method, it requests inner
+candidates with the expected invocation count. Search and
+[standalone costing](../optd/core/src/physical/plan_cost.rs) use the same rule:
+nested loops multiply the incoming count by the outer row estimate, while
+hash joins pass the count through. The traversals remain independent.
+
+The candidate builders decide which scans, probes and joins to price. They do not recursively
+plan their inputs. For a selection, search prices sequential scans before eligible index probes,
+then applies the filter to every candidate.
 Search compares private hash joins on the first eligible column equality with nested loops.
 Both retain the full inner join predicate. Search also handles
 selections, projections, column-reference maps, renames, output markers, and single-stage plain
@@ -154,6 +161,13 @@ Only `ToPhysicalError::Unsupported` triggers a fallback to
 [logical conversion](../optd/connectors/datafusion/src/to_df_logical.rs). Build and execution
 errors propagate. In the CLI and SLT tests, `--logical` sets `optd.physical_planning` to false
 and selects logical conversion up front. Neither path runs the PostgreSQL planner.
+
+DataFusion supplies its own distribution and ordering requirements. The direct converter starts
+hash joins in `CollectLeft` mode, which requires a single build partition. A `Partitioned` hash join instead
+needs compatible partitions on both sets of join keys. Equal worker counts do not establish that
+property. DataFusion can repartition inputs where needed. A global `ORDER BY` needs a single
+sorted stream, for example a sort on one partition or a sort-preserving merge of locally sorted
+partitions. PostgreSQL's fixed-tree search does not plan these exchanges or sorts.
 
 ### Metadata-only PostgreSQL advice
 

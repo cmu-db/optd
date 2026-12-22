@@ -228,30 +228,45 @@ impl Search<'_> {
     fn ensure_complete(
         &mut self,
         logical: Operator,
-        path: Candidate,
+        candidate: Candidate,
         loops: f64,
     ) -> SearchResult<Candidate> {
-        if path.properties.delivery == Delivery::Complete {
-            return Ok(path);
+        if candidate.properties.delivery == Delivery::Complete {
+            return Ok(candidate);
         }
         let gather = OperatorData::Gather(Gather {
-            input: self.append(path),
+            input: self.append(candidate),
             workers_planned: self.workers.expect("partial scan requested workers"),
         });
         self.price(logical, gather, loops)
     }
 
+    fn wrapper_candidates(
+        &mut self,
+        logical: Operator,
+        mut inputs: Vec<Candidate>,
+        loops: f64,
+    ) -> SearchResult<Vec<Candidate>> {
+        if let OperatorData::Selection(selection) = logical.get(self.query) {
+            self.add_probes(selection.input, selection.predicate, loops, &mut inputs)?;
+        }
+        inputs
+            .into_iter()
+            .map(|input| self.implement_wrapper(logical, input, loops))
+            .collect()
+    }
+
     fn implement_wrapper(
         &mut self,
         logical: Operator,
-        path: Candidate,
+        candidate: Candidate,
         loops: f64,
     ) -> SearchResult<Candidate> {
         let execution = Execution::Physical {
             method: (),
-            parallelism: path.properties.parallelism,
+            parallelism: candidate.properties.parallelism,
         };
-        let input = self.append(path);
+        let input = self.append(candidate);
         let mut physical = logical.get(self.query).clone().map_inputs(|_| input);
         match &mut physical {
             OperatorData::Selection(s) => s.execution = execution,

@@ -1,5 +1,5 @@
 use super::*;
-use crate::physical::{Cost, ExecutionCost, HashBuild, InputEstimate, ScanMethod};
+use crate::physical::{Cost, ExecutionCost, HashBuild, InputEstimate, JoinMethod, ScanMethod};
 use crate::{
     BinaryOp, ColumnData, ConstScan, CrossProduct, ExprData, Gather, Join, JoinType, MemoryCatalog,
     Output, QueryContext, ScalarValue, Scan, TableRef, TableStatistics,
@@ -119,6 +119,29 @@ fn inner_probes_use_outer_rows_but_keep_per_invocation_costs() {
 }
 
 #[test]
+fn nested_inner_invocations_compose_once_per_level() {
+    let mut plan = plan();
+    let q = &mut plan.query;
+    let outer = values(q, 3);
+    let middle = values(q, 5);
+    let inner = values(q, 7);
+    let repeated = nested_loop(q, middle, inner);
+    let root = nested_loop(q, outer, repeated);
+    let model = Model::default();
+    model.cost_plan(&plan, root).unwrap();
+    assert_eq!(
+        *model.calls.borrow(),
+        [
+            (1.0, None),
+            (3.0, None),
+            (15.0, None),
+            (3.0, None),
+            (1.0, None)
+        ]
+    );
+}
+
+#[test]
 fn parallel_equijoin_divides_outer_rows_but_not_private_build() {
     let mut plan = plan();
     let query = &mut plan.query;
@@ -195,6 +218,24 @@ fn parallel_equijoin_divides_outer_rows_but_not_private_build() {
     assert_eq!(costs.get(root).unwrap().cost.first.total, 40.0);
     let worker = (1.0, Some(workers_planned));
     assert_eq!(*model.calls.borrow(), [worker, worker, worker, (1.0, None)]);
+
+    // A repeated hash join passes the enclosing count to both children.
+    let driver = values(&mut plan.query, 3);
+    let repeated = nested_loop(&mut plan.query, driver, root);
+    let model = Model::default();
+    model.cost_plan(&plan, repeated).unwrap();
+    let worker = (3.0, Some(workers_planned));
+    assert_eq!(
+        *model.calls.borrow(),
+        [
+            (1.0, None),
+            worker,
+            worker,
+            worker,
+            (3.0, None),
+            (1.0, None)
+        ]
+    );
 }
 
 #[test]

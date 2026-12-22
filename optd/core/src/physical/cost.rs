@@ -1,6 +1,6 @@
 //! Physical operator costing, independent of the logical optimizer's cost model.
 
-use super::{Execution, PlanCost, ScanMethod, plan_cost};
+use super::{Execution, JoinMethod, PlanCost, ScanMethod, plan_cost};
 use crate::{
     AnalysisError, CardinalityProfile, Catalog, Operator, OperatorData, PlannedQuery, QueryContext,
     Relation,
@@ -100,6 +100,16 @@ pub struct InputEstimate<'a> {
     pub rows: f64,
     pub width: f64,
     pub cost: ExecutionCost,
+}
+
+impl JoinMethod {
+    /// Expected inner invocations, not a multiplier for the inner's cost.
+    pub(super) fn inner_loops(&self, loops: f64, outer_rows: f64) -> f64 {
+        match self {
+            Self::NestedLoop => loops * outer_rows,
+            Self::Hash { .. } => loops,
+        }
+    }
 }
 
 /// The same query, catalog, repetition count and worker request for one proposal.

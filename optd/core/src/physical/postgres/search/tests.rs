@@ -385,6 +385,27 @@ fn add_index(pg: &mut PgPlanningMetadata, height: Option<u32>) {
 }
 
 #[test]
+fn literal_probe_does_not_cross_rename() {
+    let (mut ctx, scan, id, mut pg) = items(1024);
+    add_index(&mut pg, Some(1));
+    let (input, renamed) = alias(&mut ctx.query, scan, id, "a");
+    let predicate = equality(&mut ctx.query, renamed, ScalarValue::Int32(42));
+    let logical = filter(&mut ctx.query, input, predicate);
+    ctx.query.set_root(logical);
+
+    let (cost, comparisons) = select(&mut ctx, &pg, RequiredProperties::default());
+    assert_eq!(comparisons, 3);
+    let OperatorData::Selection(selection) = cost.root().get(&ctx.query) else {
+        panic!()
+    };
+    assert_eq!(selection.predicate, predicate);
+    assert!(matches!(
+        selection.input.get(&ctx.query),
+        OperatorData::Rename(_)
+    ));
+}
+
+#[test]
 fn literal_probe_retains_residual_and_competes_on_cost() {
     let (mut ctx, scan, id, mut pg) = items(1024);
     add_index(&mut pg, Some(1));
