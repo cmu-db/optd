@@ -757,6 +757,28 @@ fn frontier_preserves_rescan_tradeoffs_and_the_first_tie() {
     });
     frontier.insert(ordered);
     assert_eq!(frontier.survivors.len(), 5);
+
+    let mut more_rows = candidate(3.0, 0.0, 3.0);
+    more_rows.estimate.rows += 1.0;
+    frontier.insert(more_rows);
+    assert_eq!(frontier.survivors.len(), 6);
+    let mut wider = candidate(3.0, 0.0, 3.0);
+    wider.estimate.width += 1.0;
+    frontier.insert(wider);
+    assert_eq!(frontier.survivors.len(), 7);
+}
+
+fn serial_join(outer: Operator, inner: Operator, on: Expr, method: JoinMethod) -> OperatorData {
+    OperatorData::Join(Join {
+        execution: Execution::Physical {
+            method,
+            parallelism: NonZeroUsize::MIN,
+        },
+        join_type: JoinType::Inner,
+        outer,
+        inner,
+        on,
+    })
 }
 
 #[test]
@@ -794,24 +816,12 @@ fn fixed_winner_matches_all_four_serial_join_combinations() {
         q.set_root(root);
         let mut plan = crate::PlannedQuery::new(q.clone(), Arc::clone(ctx.analyses.catalog()));
         let [a, b, c] = [a, b, c].map(|op| serial_scan(&plan.query, op).add(&mut plan.query));
-        let join = |outer, inner, on, method| {
-            OperatorData::Join(Join {
-                execution: Execution::Physical {
-                    method,
-                    parallelism: NonZeroUsize::MIN,
-                },
-                join_type: JoinType::Inner,
-                outer,
-                inner,
-                on,
-            })
-        };
         let model = PostgresCostModel::new(&pg).unwrap();
         let mut totals = Vec::new();
         for first in [ab_hash, JoinMethod::NestedLoop] {
-            let prefix = join(a, b, ab, first).add(&mut plan.query);
+            let prefix = serial_join(a, b, ab, first).add(&mut plan.query);
             for second in [ac_hash.clone(), JoinMethod::NestedLoop] {
-                let root = join(prefix, c, ac, second).add(&mut plan.query);
+                let root = serial_join(prefix, c, ac, second).add(&mut plan.query);
                 let cost = model.cost_plan(&plan, root).unwrap();
                 totals.push(cost.get(root).unwrap().cost.first.total);
             }
@@ -822,6 +832,91 @@ fn fixed_winner_matches_all_four_serial_join_combinations() {
             totals.into_iter().min_by(f64::total_cmp).unwrap()
         );
     }
+}
+
+#[test]
+fn repeated_inner_prefers_reusing_a_hash_build_over_the_cheapest_first_join() {
+    let (mut ctx, a, a_id, mut pg) = items(2);
+    // B's payload makes B ⋈ C too wide to build at the root. C alone fits.
+    pg.work_mem_bytes = 65536;
+    pg.hash_mem_multiplier = 1.0;
+    let q = &mut ctx.query;
+    let b_id = ColumnData::new("id", DataType::Int32).add(q);
+    let payload = ColumnData::new("payload", DataType::FixedSizeBinary(65536)).add(q);
+    let b_scan = q.add_scan(TableRef::bare("items"), vec![b_id, payload]);
+    let predicate = equality(q, b_id, ScalarValue::Int32(1));
+    let b = filter(q, b_scan, predicate);
+    let c_id = ColumnData::new("id", DataType::Int32).add(q);
+    let c = q.add_scan(TableRef::bare("items"), vec![c_id]);
+    let [ak, bk, ck] = [a_id, b_id, c_id].map(|id| ExprData::ColumnRef(id).add(q));
+    let mut eq = |left, right| {
+        ExprData::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        }
+        .add(q)
+    };
+    let ab = eq(ak, bk);
+    let bc = eq(bk, ck);
+    let inner = joined(q, b, c, bc);
+    let root = joined(q, a, inner, ab);
+    q.set_root(root);
+
+    let mut plan = crate::PlannedQuery::new(q.clone(), Arc::clone(ctx.analyses.catalog()));
+    let [a, b_scan, c] = [a, b_scan, c].map(|op| serial_scan(&plan.query, op).add(&mut plan.query));
+    let b = OperatorData::Selection(Selection {
+        execution: Execution::Physical {
+            method: (),
+            parallelism: NonZeroUsize::MIN,
+        },
+        input: b_scan,
+        predicate,
+    })
+    .add(&mut plan.query);
+    let hash = |left, right| JoinMethod::Hash {
+        keys: vec![(left, right)],
+        build: HashBuild::Private,
+    };
+    let model = PostgresCostModel::new(&pg).unwrap();
+    let mut price = |root_method, inner_method| {
+        let inner = serial_join(b, c, bc, inner_method).add(&mut plan.query);
+        let root = serial_join(a, inner, ab, root_method).add(&mut plan.query);
+        let cost = model.cost_plan(&plan, root).unwrap();
+        (
+            cost.get(root).unwrap().cost.first.total,
+            cost.get(inner).unwrap().cost,
+        )
+    };
+    let (hash_hash, _) = price(hash(ak, bk), hash(bk, ck));
+    let (hash_loop, _) = price(hash(ak, bk), JoinMethod::NestedLoop);
+    let (loop_hash, hash_cost) = price(JoinMethod::NestedLoop, hash(bk, ck));
+    let (loop_loop, loop_cost) = price(JoinMethod::NestedLoop, JoinMethod::NestedLoop);
+    assert!(hash_cost.first.total > loop_cost.first.total);
+    assert!(hash_cost.rescan.total < loop_cost.rescan.total);
+    assert!(loop_hash < loop_loop && loop_hash < hash_loop && loop_hash < hash_hash);
+
+    let (winner, _) = select(&mut ctx, &pg, RequiredProperties::default());
+    assert_eq!(
+        winner.get(winner.root()).unwrap().cost.first.total,
+        loop_hash
+    );
+    let OperatorData::Join(root) = winner.root().get(&ctx.query) else {
+        panic!()
+    };
+    let OperatorData::Join(inner) = root.inner.get(&ctx.query) else {
+        panic!()
+    };
+    assert!(matches!(
+        root.execution,
+        Execution::Physical {
+            method: JoinMethod::NestedLoop,
+            ..
+        }
+    ));
+    assert!(
+        matches!(&inner.execution, Execution::Physical { method, .. } if *method == hash(bk, ck))
+    );
 }
 
 #[test]
