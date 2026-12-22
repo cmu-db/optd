@@ -43,10 +43,10 @@ def local_only():
         raise ValueError("run the PG19 fixture as an unprivileged user")
 
 
-def run(*args, cwd=None, sql=None, capture=False):
+def run(*args, cwd=None, sql=None, capture=False, stderr=None, timeout=None):
     return subprocess.run(
         args, cwd=cwd, input=sql, check=True, text=True,
-        stdout=subprocess.PIPE if capture else None,
+        stdout=subprocess.PIPE if capture else None, stderr=stderr, timeout=timeout,
     ).stdout
 
 
@@ -76,7 +76,7 @@ def build_source(prefix):
 def require_version(bindir):
     for name in ("postgres", "initdb", "pg_isready", "psql"):
         expected = f"{name} (PostgreSQL) 19.0"
-        if run(bindir / name, "--version", capture=True).strip() != expected:
+        if run(bindir / name, "--version", capture=True, timeout=10).strip() != expected:
             raise ValueError(f"expected {expected} in {bindir}")
 
 
@@ -145,11 +145,15 @@ def stop(server):
 
 
 @contextmanager
-def cluster(prefix, *, lifecycle=None):
+def cluster(prefix, *, lifecycle=None, client_timeout=None):
     """Yield a function that runs trusted local SQL in a new fixture session.
 
     The function takes SQL text and returns unaligned psql records. Do not pass
     advisor-submitted SQL or retain the function after the cluster closes.
+    Pass stderr=stream to the function to retain psql notices and errors.
+    client_timeout bounds each psql call in seconds, including the identity check.
+    Override it per call with timeout=. On expiry subprocess.run kills and reaps
+    only the spawned client. Leave the cluster context to stop its server.
     Pass a Lifecycle to record startup through readiness and shutdown through
     process and scratch-directory cleanup, excluding initdb and workload time.
     """
@@ -169,14 +173,15 @@ def cluster(prefix, *, lifecycle=None):
         connection = ("--host", str(sock), "--port", str(PORT), "--username", ROLE,
                       "--dbname", "postgres")
 
-        def psql(sql):
+        def psql(sql, *, stderr=None, timeout=client_timeout):
             local_only()
             if server.poll() is not None:
                 raise ValueError("the PostgreSQL fixture has closed")
             output = run(
                 bindir / "psql", *connection, "--no-psqlrc", "--no-password",
                 "--quiet", "--no-align", "--tuples-only", "--set=ON_ERROR_STOP=1",
-                "--record-separator-zero", "--file=-", sql=sql, capture=True,
+                "--record-separator-zero", "--file=-", sql=sql, capture=True, stderr=stderr,
+                timeout=timeout,
             )
             return output.removesuffix("\0").split("\0") if output else []
 

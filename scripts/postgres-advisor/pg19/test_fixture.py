@@ -193,6 +193,13 @@ class FixtureTest(unittest.TestCase):
                         self.assertGreater(lifecycle.startup_seconds, 0)
                         if fail:
                             raise RuntimeError("workload failure")
+                        pid = prefix / 'client.pid'
+                        self.executable(prefix / 'bin/psql', f'echo $$ > "{pid}"; exec sleep 30')
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            psql('SELECT 1;', timeout=0.5)
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(int(pid.read_text()), 0)
+                        self.assertIsNone(started[0][0].poll())
                     with self.assertRaisesRegex(ValueError, "fixture has closed"):
                         psql("SELECT 1;")
                 self.assert_cleanup(started)
