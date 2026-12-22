@@ -68,7 +68,7 @@ pub(super) fn base_column_conjunctions(
                 op,
                 BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
             )
-            && !matches!(literal, ScalarValue::Null(_))
+            && !matches!(literal.as_ref(), ScalarValue::Null(_))
             && let Some(profile) = base.columns.get(&column)
             && profile.distribution.is_some()
         {
@@ -86,15 +86,16 @@ pub(super) fn base_column_conjunctions(
             let mut bounds = Bounds::default();
             let mut point = None;
             let mut conflicting_points = false;
-            for &(_, literal, op) in &group {
-                if op == BinaryOp::Eq {
+            for (_, literal, op) in &group {
+                let literal = literal.as_ref();
+                if *op == BinaryOp::Eq {
                     if let Some(current) = point {
                         conflicting_points |= !compare(current, literal)?.is_eq();
                     } else {
                         point = Some(literal);
                     }
                 } else {
-                    bounds.add(op, literal)?;
+                    bounds.add(*op, literal)?;
                 }
             }
             if bounds.lower.is_none() && bounds.upper.is_none() {
