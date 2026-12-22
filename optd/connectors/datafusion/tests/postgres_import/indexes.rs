@@ -5,7 +5,7 @@ use optd_core::{
     Execution, Operator, OperatorData, OptimizerContext, PassManager, PhysicalDecision,
     QueryContext, Relation, TableRef,
 };
-use optd_datafusion::postgres_advisor::plan_sql;
+use optd_datafusion::postgres_advisor::{PhysicalAdvice, plan_imported_sql, plan_sql};
 use optd_datafusion::postgres_import::{PgExportBundle, validate_bundle};
 use serde_json::{Value, json};
 
@@ -259,6 +259,103 @@ fn scan_index(root: Operator, query: &QueryContext) -> Option<String> {
     let inputs = node.inputs();
     assert_eq!(inputs.len(), 1);
     scan_index(inputs[0], query)
+}
+
+#[tokio::test]
+async fn advisor_retains_one_priced_winner_and_both_terminal_profiles() {
+    let sql = "SELECT \"A\".y FROM public.t \"A\" WHERE \"A\".x = 42 AND \"A\".y > 2";
+    for measured in [false, true] {
+        let mut value = indexed();
+        if measured {
+            value["relations"][0]["indexes"][0]["measured_height"] =
+                json!({"version":1,"fastlevel":0});
+        }
+        let output = plan_imported_sql(&validate(value), sql).await.unwrap();
+        let result = output.physical.unwrap();
+        let PhysicalDecision::Selected { cost, comparisons } = result.decision else {
+            panic!("{:?}", result.decision)
+        };
+        assert!(result.logical_root.get(&output.plan.query).is_logical());
+        assert_eq!(output.plan.query.root(), Some(cost.root()));
+        assert_eq!(
+            scan_index(cost.root(), &output.plan.query).as_deref(),
+            measured.then_some("T_x")
+        );
+        let response = output.response;
+        let expected = if measured {
+            "IndexScan(\"A\" \"T_x\")"
+        } else {
+            "SeqScan(\"A\")"
+        };
+        assert_eq!(response.hints, [expected]);
+        assert_eq!(response.hinted_sql, format!("/*+ {expected} */\n{sql}"));
+        let Some(PhysicalAdvice::Selected {
+            comparisons: reported,
+            plan,
+        }) = response.physical
+        else {
+            panic!()
+        };
+        assert_eq!(reported, comparisons);
+        assert_eq!(
+            serde_json::to_value(plan).unwrap()["total"],
+            cost.get(cost.root()).unwrap().cost.first.total
+        );
+        let terminal = response
+            .passes
+            .iter()
+            .filter(|p| p.pass_name == "PostgresPhysicalPlanning")
+            .collect::<Vec<_>>();
+        assert_eq!(terminal.len(), 2);
+        assert_eq!(terminal[0].pass_index, terminal[1].pass_index);
+        for (i, pass) in terminal.iter().enumerate() {
+            assert_eq!(pass.iteration, Some(i + 1));
+            assert_eq!(pass.result.as_deref(), Some(["changed", "unchanged"][i]));
+            assert!(pass.duration_ms.is_some());
+            assert_eq!(
+                serde_json::to_value(&pass.root).unwrap()["total"],
+                cost.get(cost.root()).unwrap().cost.first.total
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn advisor_skips_unsupported_shapes_and_rejects_unsafe_index_comments() {
+    let mut value = indexed();
+    let index = &mut value["relations"][0]["indexes"][0];
+    index["measured_height"] = json!({"version":1,"fastlevel":1});
+    index["name"] = json!("idx*/ unsafe");
+    let import = validate(value);
+    let err = plan_imported_sql(&import, "SELECT x FROM t WHERE x = 42")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code, "unsafe_index");
+    let sql = " SELECT x FROM t ORDER BY x;\n";
+    let output = plan_imported_sql(&import, sql).await.unwrap();
+    assert_eq!(output.response.hinted_sql, sql);
+    assert!(output.response.hints.is_empty());
+    assert!(matches!(
+        output.response.physical,
+        Some(PhysicalAdvice::Unsupported { .. })
+    ));
+    assert_eq!(
+        output.plan.query.root(),
+        Some(output.physical.unwrap().logical_root)
+    );
+    let mut unknown = indexed();
+    unknown["relations"][0]["rows"] = json!(-1);
+    let error = plan_imported_sql(&validate(unknown), "SELECT x FROM t")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "optimization_failed");
+    let legacy = plan_imported_sql(&validate(package()), "SELECT x FROM t")
+        .await
+        .unwrap();
+    assert!(legacy.physical.is_none());
+    assert!(legacy.response.physical.is_none());
 }
 
 #[tokio::test]

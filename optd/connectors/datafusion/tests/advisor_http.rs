@@ -17,7 +17,17 @@ struct Server {
 
 impl Server {
     fn start(history: bool) -> Self {
+        Self::with_catalog(history, None)
+    }
+
+    fn with_catalog(history: bool, catalog: Option<&std::path::Path>) -> Self {
         let mut command = Command::new(BIN);
+        if let Some(path) = catalog {
+            command
+                .arg("--catalog")
+                .arg(path)
+                .args(["--catalog-version", "fixture-v2"]);
+        }
         command.args(["--bind", "127.0.0.1:0"]);
         if history {
             command.arg("--history");
@@ -177,6 +187,52 @@ fn enforces_body_sql_and_occurrence_limits() {
         }
     }
     assert_eq!(post(&join).1["code"], "relation_limit");
+}
+
+#[test]
+fn private_snapshot_is_pinned_across_workers_and_never_applies_to_synthetic_requests() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), include_bytes!("advisor_http/pg19.json")).unwrap();
+    let server = Server::with_catalog(true, Some(file.path()));
+    file.close().unwrap();
+    let (_, catalog) = server.request("/api/datasets", None, &server.address, "");
+    assert_eq!(
+        catalog["datasets"][2],
+        json!({"id":"private","version":"fixture-v2","physical":true})
+    );
+    assert!(!catalog.to_string().contains("private_fixture"));
+    let sql = "-- keep bytes\r\nSELECT a.x FROM t a JOIN t b ON a.x = b.x WHERE b.x = 42;  \n";
+    let (status, response) = server.post(json!({"dataset_id":"private","sql":sql}));
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["catalog_version"], "fixture-v2");
+    assert_eq!(response["physical"]["status"], "selected");
+    let hints = response["hints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(hints.contains(&"IndexScan(\"b\" \"T_x\")"), "{hints:?}");
+    assert!(hints.contains(&"SeqScan(\"a\")"));
+    assert_eq!(
+        response["hinted_sql"],
+        format!("/*+ {} */\n{sql}", hints.join(" "))
+    );
+    let sorted = "SELECT a.x FROM t a JOIN t b ON a.x = b.x ORDER BY a.x";
+    let (status, skipped) = server.post(json!({"dataset_id":"private","sql":sorted}));
+    assert_eq!(status, 200, "{skipped}");
+    assert_eq!(skipped["physical"]["status"], "unsupported");
+    assert!(skipped["physical"].get("plan").is_none());
+    assert_eq!(skipped["hints"].as_array().unwrap().len(), 1);
+    assert!(
+        skipped["hints"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("Leading((")
+    );
+    let (_, logical) = server.post(json!({"dataset_id":"people","sql":"SELECT id FROM person"}));
+    assert!(logical.get("physical").is_none());
+    assert_eq!(logical["hints"], json!([]));
 }
 
 #[test]

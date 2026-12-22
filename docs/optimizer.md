@@ -156,8 +156,8 @@ and selects logical conversion up front. Neither path runs the PostgreSQL planne
 
 [`postgres_advisor::plan_sql`](../optd/connectors/datafusion/src/postgres_advisor.rs) binds one
 PostgreSQL SELECT block to a caller-supplied `PlanningSnapshot`. The snapshot identifies one schema
-and supplies Arrow table schemas and optional optd statistics. The advisor does not contact
-PostgreSQL, scan providers, collect statistics, or run a physical planner.
+and supplies Arrow table schemas and optional optd statistics. Neither advisor entry point contacts
+PostgreSQL, scans providers, collects statistics or executes SQL. `plan_sql` stays logical.
 
 Call `plan_sql(&snapshot, sql).await` on a Tokio runtime with time enabled. The owning
 `PlanningOutput` contains the logical `PlannedQuery` and a serializable response. The response
@@ -173,6 +173,28 @@ occurrences, 1,024 expressions, and expression depth 48. Relation identifiers lo
 rather than truncated. The 60-second deadline bounds the response. It cannot preempt a synchronous
 optimizer pass already running on a blocking thread.
 
+#### Advice from an offline export
+
+Call `postgres_advisor::plan_imported_sql(&import, sql).await` with the `ValidatedImport` returned
+by `postgres_import::validate_bundle`. Format 1 stays logical. Format 2 adds two steps to the same
+pass manager after join ordering. `PushFilterThroughScanRename` moves a filter through a table
+alias using its column map, leaving the alias in place above the filter. This exposes an equality
+on a scan to the existing serial [fixed-tree search](#postgresql-fixed-tree-search). An unknown
+index height excludes that probe, not the sequential scan.
+
+`PlanningOutput.physical` retains the logical root and the terminal decision. A selected plan
+remains active. The response's `physical` field contains `status: selected`, the comparison count
+and the plan formatted with the winning estimates. The trace includes the change and the stable
+iteration, not a second search. `unsupported` and `budget_exhausted` report a reason or limit
+without a physical plan. Errors such as missing required statistics fail the request.
+
+The advisor resolves each scan's alias in the active tree against the original SQL occurrences.
+It prefixes one comment with `Leading` for joins and, on selection, `SeqScan`, named `IndexScan`,
+`HashJoin` or `NestLoop` hints. A skip keeps just `Leading` for joins and returns a single-table
+query unchanged. An unsafe hint identifier fails the request. The SQL after the prefix is unchanged.
+Hints do not enforce predicates, aggregate strategy or parallelism. Check the PostgreSQL plan
+before relying on a recommendation.
+
 #### Local HTTP advisor
 
 Run `cargo run --release -p optd-datafusion --bin optd-advisor` and use the printed loopback
@@ -181,10 +203,18 @@ matching HTTP `Origin`. It has no authentication. Use it only on a trusted machi
 
 - `GET /api/health` reports planning-only readiness.
 - `GET /api/datasets` lists synthetic, schema-only datasets, their versions and example SQL.
+  If configured, it also lists the `private` dataset, its version and physical planning capability.
 - `POST /api/optimize` accepts a JSON object with only `dataset_id` and `sql`, for example
-  `{"dataset_id":"people","sql":"SELECT id FROM person"}`. It returns the logical response
+  `{"dataset_id":"people","sql":"SELECT id FROM person"}`. It returns the selected dataset's response
   above plus a request ID and history status. Planning errors return HTTP 422 with a `code`
   and `message`. Responses may contain SQL and diagnostics. The service sets `Cache-Control: no-store`.
+
+To enable `dataset_id: private`, start the service with `--catalog /path/to/export.json
+--catalog-version fixture-v1`. Use a trusted export of at most 32 MiB and a new public label
+for each snapshot (1–128 ASCII letters, digits, dots, underscores or hyphens). The server validates
+and pins the file at startup. It sends those bytes only to private planning workers through stdin.
+Restart to change snapshots. HTTP requests cannot choose files or upload exports. Anyone with
+access to the service can learn schema and statistics through plans, diagnostics and estimates.
 
 The service allows 10 seconds to read a body of at most 64 KiB. The SQL limits above still
 apply. Each request runs in a fresh child process. Two workers can run at once. Further requests
