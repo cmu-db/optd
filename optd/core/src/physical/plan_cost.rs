@@ -1,6 +1,6 @@
 //! Estimates for a supplied physical root, stored separately from the arena.
 
-use super::{CostContext, CostError, CostModel, CostResult, Execution, JoinMethod, NodeEstimate};
+use super::{CostContext, CostError, CostModel, CostResult, Execution, NodeEstimate};
 use crate::{
     AnalysisContext, CardinalityEstimationV1, CardinalityProfile, Operator, OperatorData,
     PlannedQuery, Relation,
@@ -134,16 +134,6 @@ impl Traversal {
         if let Some(workers) = workers {
             child_context.workers_planned = Some(workers);
         }
-        let nested_loop = matches!(
-            operator,
-            OperatorData::Join(crate::Join {
-                execution: Execution::Physical {
-                    method: JoinMethod::NestedLoop,
-                    ..
-                },
-                ..
-            })
-        );
         let mut children = Vec::new();
         for child in operator.inputs() {
             let (estimate, profile) = self.visit(model, child, child_context)?;
@@ -152,8 +142,12 @@ impl Traversal {
                     "parallelism changes below {op}"
                 )));
             }
-            if nested_loop && children.is_empty() {
-                child_context.expected_loops *= estimate.rows;
+            if children.is_empty()
+                && let OperatorData::Join(join) = operator
+                && let Execution::Physical { method, .. } = &join.execution
+            {
+                child_context.expected_loops =
+                    method.inner_loops(context.expected_loops, estimate.rows);
             }
             children.push((estimate, profile));
         }
