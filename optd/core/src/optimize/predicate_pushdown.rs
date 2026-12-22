@@ -13,6 +13,45 @@ use crate::{
     optimize::{OperatorRewrite, OptimizeResult, Pass, Rewrite},
 };
 
+/// Expose a scan-local filter without dropping the SQL occurrence's qualifier.
+/// Opt in after join ordering when a planner needs Selection directly on Scan.
+pub struct PushFilterThroughScanRename;
+
+impl Pass for PushFilterThroughScanRename {
+    fn name(&self) -> &'static str {
+        "PushFilterThroughScanRename"
+    }
+}
+
+impl OperatorRewrite for PushFilterThroughScanRename {
+    fn rewrite(&mut self, op: Operator, ctx: &mut OptimizerContext) -> OptimizeResult<Rewrite> {
+        let query = &mut ctx.query;
+        let OperatorData::Selection(filter) = op.get(query) else {
+            return Ok(Rewrite::Keep);
+        };
+        let OperatorData::Rename(rename) = filter.input.get(query) else {
+            return Ok(Rewrite::Keep);
+        };
+        if !matches!(rename.input.get(query), OperatorData::Scan(_))
+            || query.subqueries(op).next().is_some()
+        {
+            return Ok(Rewrite::Keep);
+        }
+        let mut rename = rename.clone();
+        let columns = super::holistic_unnesting::ColumnRewrite {
+            repr: rename.defs.iter().copied().collect(),
+        };
+        let predicate = columns.rewrite_expr(filter.predicate, query);
+        rename.input = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            input: rename.input,
+            predicate,
+        })
+        .add(query);
+        Ok(Rewrite::Replace(OperatorData::Rename(rename).add(query)))
+    }
+}
+
 pub struct PredicatePushdown;
 
 impl Pass for PredicatePushdown {
@@ -193,6 +232,53 @@ mod tests {
         Scan, TableRef,
     };
     use arrow_schema::DataType;
+
+    #[test]
+    fn scan_filter_binds_original_columns_and_keeps_alias_outputs() {
+        let mut query = QueryContext::new();
+        let original = ColumnData::new("x", DataType::Int64).add(&mut query);
+        let alias = ColumnData::with_qualifier("x", DataType::Int64, "a").add(&mut query);
+        let scan = query.add_scan(TableRef::bare("t"), vec![original]);
+        let rename = OperatorData::Rename(crate::Rename {
+            execution: crate::Execution::Logical,
+            input: scan,
+            alias: "a".into(),
+            defs: vec![(alias, original)],
+        })
+        .add(&mut query);
+        let predicate = ExprData::Binary {
+            op: BinaryOp::Eq,
+            left: ExprData::ColumnRef(alias).add(&mut query),
+            right: ExprData::Literal(ScalarValue::Int64(42)).add(&mut query),
+        }
+        .add(&mut query);
+        let root = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            predicate,
+            input: rename,
+        })
+        .add(&mut query);
+        query.set_root(root);
+        let mut ctx = crate::test_optimizer_context(query);
+        let mut pm = PassManager::new();
+        pm.add_pass(OperatorRewriteAdaptor::new(PushFilterThroughScanRename));
+        pm.run(&mut ctx).unwrap();
+        let query = &ctx.query;
+        let OperatorData::Rename(renamed) = query.root().unwrap().get(query) else {
+            panic!()
+        };
+        assert_eq!(renamed.defs, [(alias, original)]);
+        let OperatorData::Selection(filter) = renamed.input.get(query) else {
+            panic!()
+        };
+        assert_eq!(filter.input, scan);
+        for (expr, expected) in [(filter.predicate, original), (predicate, alias)] {
+            let ExprData::Binary { left, .. } = expr.get(query) else {
+                panic!()
+            };
+            assert_eq!(*left.get(query), ExprData::ColumnRef(expected));
+        }
+    }
 
     #[test]
     fn filtered_cross_product_stays_cross_product_without_join_predicate() {
