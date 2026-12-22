@@ -1,5 +1,6 @@
 //! Opt-in PostgreSQL method selection on a fixed logical tree.
 
+mod fixed;
 mod index;
 #[cfg(test)]
 mod tests;
@@ -224,81 +225,52 @@ impl Search<'_> {
         op
     }
 
-    fn complete(&mut self, logical: Operator, loops: f64) -> SearchResult<Vec<Candidate>> {
-        self.paths(logical, loops)?
-            .into_iter()
-            .map(|path| {
-                if path.properties.delivery == Delivery::Complete {
-                    return Ok(path);
-                }
-                let gather = OperatorData::Gather(Gather {
-                    input: self.append(path),
-                    workers_planned: self.workers.expect("partial scan requested workers"),
-                });
-                self.price(logical, gather, loops)
-            })
-            .collect()
+    fn ensure_complete(
+        &mut self,
+        logical: Operator,
+        path: Candidate,
+        loops: f64,
+    ) -> SearchResult<Candidate> {
+        if path.properties.delivery == Delivery::Complete {
+            return Ok(path);
+        }
+        let gather = OperatorData::Gather(Gather {
+            input: self.append(path),
+            workers_planned: self.workers.expect("partial scan requested workers"),
+        });
+        self.price(logical, gather, loops)
     }
 
-    // Keep row-local wrappers below Gather. Output, joins and plain aggregates
-    // consume complete streams, even with one worker and no participating leader.
-    fn paths(&mut self, logical: Operator, loops: f64) -> SearchResult<Vec<Candidate>> {
-        if self.query.subqueries(logical).next().is_some() {
-            return Err(CostError::Unsupported("subquery expression".into()).into());
-        }
-        let paths = match logical.get(self.query) {
-            OperatorData::Scan(scan) => return self.scans(logical, scan.clone(), loops),
-            OperatorData::Join(join) if join.join_type == JoinType::Inner => {
-                return self.joins(logical, join.clone(), loops);
-            }
-            OperatorData::Selection(s) => {
-                let (input, predicate) = (s.input, s.predicate);
-                let mut paths = self.paths(input, loops)?;
-                if let OperatorData::Scan(scan) = input.get(self.query) {
-                    self.add_probes(input, scan.clone(), predicate, loops, &mut paths)?;
-                }
-                paths
-            }
-            OperatorData::Projection(p) => self.paths(p.input, loops)?,
-            OperatorData::Map(m) => self.paths(m.input, loops)?,
-            OperatorData::Rename(r) => self.paths(r.input, loops)?,
-            OperatorData::Output(o) => self.complete(o.input, loops)?,
-            OperatorData::Aggregation(a) if a.keys.is_empty() => self.complete(a.input, loops)?,
-            _ => {
-                return Err(
-                    CostError::Unsupported(format!("fixed-tree search at {logical}")).into(),
-                );
-            }
+    fn implement_wrapper(
+        &mut self,
+        logical: Operator,
+        path: Candidate,
+        loops: f64,
+    ) -> SearchResult<Candidate> {
+        let execution = Execution::Physical {
+            method: (),
+            parallelism: path.properties.parallelism,
         };
-        paths
-            .into_iter()
-            .map(|path| {
-                let execution = Execution::Physical {
-                    method: (),
-                    parallelism: path.properties.parallelism,
+        let input = self.append(path);
+        let mut physical = logical.get(self.query).clone().map_inputs(|_| input);
+        match &mut physical {
+            OperatorData::Selection(s) => s.execution = execution,
+            OperatorData::Projection(p) => p.execution = execution,
+            OperatorData::Map(m) => m.execution = execution,
+            OperatorData::Rename(r) => r.execution = execution,
+            OperatorData::Output(o) => o.execution = execution,
+            OperatorData::Aggregation(a) => {
+                a.execution = Execution::Physical {
+                    method: AggregateMethod {
+                        strategy: AggregateStrategy::Plain,
+                        stage: AggregateStage::Single,
+                    },
+                    parallelism: NonZeroUsize::MIN,
                 };
-                let input = self.append(path);
-                let mut physical = logical.get(self.query).clone().map_inputs(|_| input);
-                match &mut physical {
-                    OperatorData::Selection(s) => s.execution = execution,
-                    OperatorData::Projection(p) => p.execution = execution,
-                    OperatorData::Map(m) => m.execution = execution,
-                    OperatorData::Rename(r) => r.execution = execution,
-                    OperatorData::Output(o) => o.execution = execution,
-                    OperatorData::Aggregation(a) => {
-                        a.execution = Execution::Physical {
-                            method: AggregateMethod {
-                                strategy: AggregateStrategy::Plain,
-                                stage: AggregateStage::Single,
-                            },
-                            parallelism: NonZeroUsize::MIN,
-                        };
-                    }
-                    _ => unreachable!("only unary wrappers reach this point"),
-                }
-                self.price(logical, physical, loops)
-            })
-            .collect()
+            }
+            _ => unreachable!("only unary wrappers reach this point"),
+        }
+        self.price(logical, physical, loops)
     }
 
     fn scans(&mut self, logical: Operator, scan: Scan, loops: f64) -> SearchResult<Vec<Candidate>> {
@@ -321,43 +293,27 @@ impl Search<'_> {
             .collect()
     }
 
-    fn join_inputs(&mut self, logical: Operator, loops: f64) -> SearchResult<Vec<Candidate>> {
-        let mut frontier: Vec<Candidate> = Vec::new();
-        for path in self.complete(logical, loops)? {
-            if !frontier.iter().any(|p| p.dominates(&path)) {
-                frontier.retain(|p| !path.dominates(p));
-                frontier.push(path);
-            }
-        }
-        Ok(frontier)
-    }
-
-    fn joins(&mut self, logical: Operator, join: Join, loops: f64) -> SearchResult<Vec<Candidate>> {
-        let methods = self.join_methods(&join)?;
-        let mut paths = Vec::new();
-        for outer_path in self.join_inputs(join.outer, loops)? {
-            let probes = loops * outer_path.estimate.rows;
-            let outer = self.append(outer_path);
-            for method in &methods {
-                let inner_loops = match method {
-                    JoinMethod::NestedLoop => probes,
-                    JoinMethod::Hash { .. } => loops,
-                };
-                for inner_path in self.join_inputs(join.inner, inner_loops)? {
-                    let physical = OperatorData::Join(Join {
-                        execution: Execution::Physical {
-                            method: method.clone(),
-                            parallelism: NonZeroUsize::MIN,
-                        },
-                        outer,
-                        inner: self.append(inner_path),
-                        ..join.clone()
-                    });
-                    paths.push(self.price(logical, physical, loops)?);
-                }
-            }
-        }
-        Ok(paths)
+    fn implement_join(
+        &mut self,
+        logical: Operator,
+        method: &JoinMethod,
+        outer: Operator,
+        inner: Operator,
+        loops: f64,
+    ) -> SearchResult<Candidate> {
+        let OperatorData::Join(join) = logical.get(self.query) else {
+            unreachable!("expected a logical join")
+        };
+        let physical = OperatorData::Join(Join {
+            execution: Execution::Physical {
+                method: method.clone(),
+                parallelism: NonZeroUsize::MIN,
+            },
+            outer,
+            inner,
+            ..join.clone()
+        });
+        self.price(logical, physical, loops)
     }
 
     fn join_methods(&mut self, join: &Join) -> SearchResult<[JoinMethod; 2]> {

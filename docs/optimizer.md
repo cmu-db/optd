@@ -108,8 +108,11 @@ capped at `max_parallel_workers_per_gather`. A zero request or cap disables this
 Leader participation changes scan parallelism, not the worker request. A Gather collects filtered
 rows before a join, scalar aggregate, output marker, or the query root.
 
-Search preserves join order and input sides. It compares private hash joins on the first eligible
-column equality with nested loops. Both retain the full inner join predicate. Search also handles
+The [fixed-tree driver](../optd/core/src/physical/postgres/search/fixed.rs) preserves join order
+and input sides. It requests inner paths separately for each outer path and join method.
+The candidate builders price each method using those inputs without repeating the traversal.
+Search compares private hash joins on the first eligible column equality with nested loops.
+Both retain the full inner join predicate. Search also handles
 selections, projections, column-reference maps, renames, output markers, and single-stage plain
 `COUNT(*)`, `SUM`, and `MIN` calls supported by the cost model. A filter directly on a scan can
 use a serial, non-covering unique B-tree probe for an exact Boolean, Int32, Int64, or Date32
