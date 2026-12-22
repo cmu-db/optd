@@ -1,3 +1,6 @@
+#[path = "indexes/heap_pages.rs"]
+mod heap_pages;
+
 use super::{package, pg19_package, validate};
 use optd_core::physical::ScanMethod;
 use optd_core::physical::postgres::search::PostgresPhysicalPlanning;
