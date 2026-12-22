@@ -505,6 +505,8 @@ fn convert_operator_inner(
             if let Some((alias, _)) = &disambiguated_inner {
                 inner = LogicalPlanBuilder::from(inner).alias(alias)?.build()?;
             }
+            let outer = separate_join_modes(outer, false)?;
+            let inner = separate_join_modes(inner, false)?;
             Ok(LogicalPlanBuilder::from(outer).cross_join(inner)?.build()?)
         }
 
@@ -691,9 +693,9 @@ fn has_null_safe_key(condition: &DFExpr) -> bool {
         .any(|expr| matches!(expr, DFExpr::BinaryExpr(binary) if binary.op == DFOperator::IsNotDistinctFrom))
 }
 
-// DataFusion 56's EliminateCrossJoin flattens adjacent inner joins and
-// assigns the parent's null equality to every key. A subquery alias stops
-// flattening; restore the original names and qualifiers for the parent.
+// DataFusion 56's EliminateCrossJoin flattens adjacent inner joins, including
+// cross joins, and applies the parent's null equality to every key. A subquery
+// alias stops flattening; restore the original names and qualifiers for the parent.
 fn separate_join_modes(input: LogicalPlan, parent_null_safe: bool) -> ToDFResult<LogicalPlan> {
     let LogicalPlan::Join(join) = &input else {
         return Ok(input);
