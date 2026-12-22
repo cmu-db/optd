@@ -1,12 +1,12 @@
 //! Estimates for a supplied physical root, stored separately from the arena.
 
-use super::{CostContext, CostError, CostModel, CostResult, Execution, NodeEstimate};
+use super::cost::Invocation;
+use super::{CostError, CostModel, CostResult, Execution, NodeEstimate};
 use crate::{
     AnalysisContext, CardinalityEstimationV1, CardinalityProfile, Operator, OperatorData,
     PlannedQuery, Relation,
 };
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -59,14 +59,11 @@ pub(super) fn cost_plan(
     root: Operator,
 ) -> CostResult<PlanCost> {
     let mut traversal = Traversal {
+        plan,
         analyses: plan.analyze(),
         visits: HashMap::new(),
     };
-    traversal.visit(
-        model,
-        root,
-        CostContext::new(&plan.query, plan.catalog.as_ref()),
-    )?;
+    traversal.visit(model, root, Invocation::ROOT)?;
     PlanCost::from_estimates(
         root,
         traversal.visits.into_iter().map(|(op, visit)| {
@@ -80,25 +77,25 @@ pub(super) fn cost_plan(
     )
 }
 
-struct Traversal {
+struct Traversal<'a> {
+    plan: &'a PlannedQuery,
     analyses: AnalysisContext,
     visits: HashMap<Operator, Visit>,
 }
 
 struct Visit {
-    expected_loops: f64,
-    workers_planned: Option<NonZeroUsize>,
+    invocation: Invocation,
     estimate: Option<NodeEstimate>,
 }
 
-impl Traversal {
+impl Traversal<'_> {
     fn visit(
         &mut self,
         model: &(impl CostModel + ?Sized),
         op: Operator,
-        context: CostContext<'_>,
+        invocation: Invocation,
     ) -> CostResult<(NodeEstimate, Arc<CardinalityProfile>)> {
-        let query = context.query;
+        let query = &self.plan.query;
         let operator = query
             .operators
             .get(op.0)
@@ -106,9 +103,7 @@ impl Traversal {
         let degree = operator.parallelism().ok_or(CostError::LogicalOperator)?;
         if let Some(previous) = self.visits.get(&op) {
             let estimate = previous.estimate.ok_or(CostError::Cycle(op))?;
-            if previous.expected_loops != context.expected_loops
-                || previous.workers_planned != context.workers_planned
-            {
+            if previous.invocation != invocation {
                 return Err(CostError::ConflictingContext(op));
             }
             return Ok((
@@ -119,24 +114,20 @@ impl Traversal {
         self.visits.insert(
             op,
             Visit {
-                expected_loops: context.expected_loops,
-                workers_planned: context.workers_planned,
+                invocation,
                 estimate: None,
             },
         );
 
-        let mut child_context = context;
         let workers = match operator {
             OperatorData::Gather(gather) => Some(gather.workers_planned),
             OperatorData::GatherMerge(gather) => Some(gather.workers_planned),
             _ => None,
         };
-        if let Some(workers) = workers {
-            child_context.workers_planned = Some(workers);
-        }
+        let mut child_invocation = workers.map_or(invocation, |n| invocation.in_workers(n));
         let mut children = Vec::new();
         for child in operator.inputs() {
-            let (estimate, profile) = self.visit(model, child, child_context)?;
+            let (estimate, profile) = self.visit(model, child, child_invocation)?;
             if workers.is_none() && child.get(query).parallelism() != Some(degree) {
                 return Err(CostError::InvalidContext(format!(
                     "parallelism changes below {op}"
@@ -146,8 +137,7 @@ impl Traversal {
                 && let OperatorData::Join(join) = operator
                 && let Execution::Physical { method, .. } = &join.execution
             {
-                child_context.expected_loops =
-                    method.inner_loops(context.expected_loops, estimate.rows);
+                child_invocation = invocation.for_inner(method, estimate.rows);
             }
             children.push((estimate, profile));
         }
@@ -156,6 +146,7 @@ impl Traversal {
             .map(|(estimate, profile)| estimate.as_input(profile))
             .collect();
         let output = CardinalityEstimationV1::get_shared(query, &mut self.analyses, op)?;
+        let context = invocation.context(query, self.plan.catalog.as_ref());
         let estimate = model.estimate(operator, &inputs, &output, &context)?;
         self.visits.get_mut(&op).unwrap().estimate = Some(estimate);
         Ok((estimate, output))

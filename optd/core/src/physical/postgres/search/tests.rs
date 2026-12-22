@@ -693,6 +693,137 @@ fn two_joins_fit_the_budget_after_pruning_a_dominated_prefix() {
     assert_eq!(joins.count(), 2);
 }
 
+fn serial_scan(query: &QueryContext, op: Operator) -> OperatorData {
+    let OperatorData::Scan(mut scan) = op.get(query).clone() else {
+        unreachable!()
+    };
+    scan.execution = Execution::Physical {
+        method: ScanMethod::Sequential {
+            parallel_aware: false,
+        },
+        parallelism: NonZeroUsize::MIN,
+    };
+    OperatorData::Scan(scan)
+}
+
+#[test]
+fn frontier_preserves_rescan_tradeoffs_and_the_first_tie() {
+    use crate::physical::{Cost, ExecutionCost};
+
+    let (mut ctx, scan, id, _) = items(10);
+    let operator = serial_scan(&ctx.query, scan);
+    let properties = derive_properties(&ctx.query, &mut ctx.analyses, &operator).unwrap();
+    let candidate = |first, startup, rescan| Candidate {
+        operator: operator.clone(),
+        invocation: Invocation::ROOT,
+        properties: properties.clone(),
+        estimate: NodeEstimate {
+            rows: 10.0,
+            width: 4.0,
+            cost: ExecutionCost {
+                first: Cost {
+                    startup,
+                    total: first,
+                },
+                rescan: Cost {
+                    startup: 0.0,
+                    total: rescan,
+                },
+            },
+        },
+    };
+    let mut frontier = Frontier::default();
+    frontier.insert(candidate(12.0, 0.0, 4.0));
+    frontier.insert(candidate(3.0, 0.0, 3.0));
+    frontier.insert(candidate(10.0, 0.0, 1.0));
+    let mut tie = candidate(3.0, 0.0, 3.0);
+    tie.estimate.cost.rescan.startup = 1.0;
+    frontier.insert(tie);
+    let costs: Vec<_> = frontier.survivors.iter().map(|p| p.estimate.cost).collect();
+    assert_eq!(costs.len(), 2);
+    assert_eq!(costs[0].rescan.startup, 0.0);
+    assert_eq!(costs[0].first.total + 9.0 * costs[0].rescan.total, 30.0);
+    assert_eq!(costs[1].first.total + 9.0 * costs[1].rescan.total, 19.0);
+
+    frontier.insert(candidate(4.0, 3.0, 4.0));
+    let mut bound = candidate(3.0, 0.0, 3.0);
+    bound.properties.required_outer.insert(id);
+    frontier.insert(bound);
+    let mut ordered = candidate(3.0, 0.0, 3.0);
+    ordered.properties.ordering.push(crate::SortKey {
+        expr: ExprData::ColumnRef(id).add(&mut ctx.query),
+        direction: crate::SortDirection::Asc,
+        nulls: crate::NullOrdering::Last,
+    });
+    frontier.insert(ordered);
+    assert_eq!(frontier.survivors.len(), 5);
+}
+
+#[test]
+fn fixed_winner_matches_all_four_serial_join_combinations() {
+    for rows in [1, 4096] {
+        let (mut ctx, a, id, pg) = items(rows);
+        let q = &mut ctx.query;
+        let mut leaf = || {
+            let key = ColumnData::new("id", DataType::Int32).add(q);
+            (q.add_scan(TableRef::bare("items"), vec![key]), key)
+        };
+        let (b, b_id) = leaf();
+        let (c, c_id) = leaf();
+        let left = ExprData::ColumnRef(id).add(q);
+        let mut equality = |key| {
+            let right = ExprData::ColumnRef(key).add(q);
+            let on = ExprData::Binary {
+                op: BinaryOp::Eq,
+                left,
+                right,
+            }
+            .add(q);
+            (
+                on,
+                JoinMethod::Hash {
+                    keys: vec![(left, right)],
+                    build: HashBuild::Private,
+                },
+            )
+        };
+        let (ab, ab_hash) = equality(b_id);
+        let (ac, ac_hash) = equality(c_id);
+        let prefix = joined(q, a, b, ab);
+        let root = joined(q, prefix, c, ac);
+        q.set_root(root);
+        let mut plan = crate::PlannedQuery::new(q.clone(), Arc::clone(ctx.analyses.catalog()));
+        let [a, b, c] = [a, b, c].map(|op| serial_scan(&plan.query, op).add(&mut plan.query));
+        let join = |outer, inner, on, method| {
+            OperatorData::Join(Join {
+                execution: Execution::Physical {
+                    method,
+                    parallelism: NonZeroUsize::MIN,
+                },
+                join_type: JoinType::Inner,
+                outer,
+                inner,
+                on,
+            })
+        };
+        let model = PostgresCostModel::new(&pg).unwrap();
+        let mut totals = Vec::new();
+        for first in [ab_hash, JoinMethod::NestedLoop] {
+            let prefix = join(a, b, ab, first).add(&mut plan.query);
+            for second in [ac_hash.clone(), JoinMethod::NestedLoop] {
+                let root = join(prefix, c, ac, second).add(&mut plan.query);
+                let cost = model.cost_plan(&plan, root).unwrap();
+                totals.push(cost.get(root).unwrap().cost.first.total);
+            }
+        }
+        let (winner, _) = select(&mut ctx, &pg, RequiredProperties::default());
+        assert_eq!(
+            winner.get(winner.root()).unwrap().cost.first.total,
+            totals.into_iter().min_by(f64::total_cmp).unwrap()
+        );
+    }
+}
+
 #[test]
 fn unsupported_plans_skip_but_invalid_metadata_and_bindings_fail() {
     let (mut ctx, scan, _, pg) = items(100);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::physical::properties::{Delivery, derive_properties};
 use crate::physical::{HashBuild, JoinMethod, postgres::PgRelationStats};
 use crate::{
     BinaryOp, Catalog, ColumnData, ExprData, Gather, MemoryCatalog, NaryOp, PlannedQuery,
@@ -11,6 +12,19 @@ mod index;
 mod scalar;
 mod upper;
 mod validation;
+
+fn check_delivery(query: &QueryContext, operators: &[&OperatorData]) {
+    let mut analyses =
+        crate::AnalysisContext::new(Arc::new(MemoryCatalog::new("memory", "public")));
+    for operator in operators {
+        let properties = derive_properties(query, &mut analyses, operator).unwrap();
+        assert_eq!(
+            partial(operator, query),
+            properties.delivery == Delivery::Partial,
+            "{operator:?}"
+        );
+    }
+}
 
 fn assert_cost(actual: Cost, startup: f64, total: f64) {
     eprintln!(
@@ -111,6 +125,10 @@ fn pg19_orders_filtered_scan_serial_and_under_gather() {
     .add(&mut query);
     let plan = PlannedQuery::new(query, Arc::new(catalog));
     let context = CostContext::new(&plan.query, plan.catalog.as_ref());
+    check_delivery(
+        &plan.query,
+        &[serial_scan, serial, scan, partial, gather].map(|op| op.get(&plan.query)),
+    );
     let full = CardinalityProfile::unknown_for_columns(240000.0, [id, amount]);
     let selected = CardinalityProfile::unknown_for_columns(1131.0, [id, amount]);
     let filtered = |input: crate::Operator, filter: crate::Operator, workers_planned| {
@@ -397,6 +415,7 @@ fn shared_hash_combines_memory_while_private_spills_and_rebuilds() {
         workers_planned: NonZeroUsize::new(2),
         ..CostContext::new(&query, &catalog)
     };
+    check_delivery(&query, &[outer, private, shared].map(|op| op.get(&query)));
     let a = CardinalityProfile::unknown_for_columns(240.0, [left_col]);
     let mut b = CardinalityProfile::unknown_for_columns(2400.0, [right_col]);
     b.columns.get_mut(&right_col).unwrap().distinct = crate::Estimate::catalog(20.0);
@@ -435,6 +454,9 @@ fn shared_hash_combines_memory_while_private_spills_and_rebuilds() {
                 }),
             },
         ];
+        if build == HashBuild::Private || inner == shared {
+            check_delivery(&query, &[&join]);
+        }
         model.cost(&join, &inputs, &output, &context)
     };
     let fit = cost(shared, HashBuild::Shared, 1000.0, &b).unwrap();

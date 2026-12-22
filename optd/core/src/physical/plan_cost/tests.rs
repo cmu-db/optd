@@ -1,11 +1,14 @@
 use super::*;
-use crate::physical::{Cost, ExecutionCost, HashBuild, InputEstimate, JoinMethod, ScanMethod};
+use crate::physical::{
+    Cost, CostContext, ExecutionCost, HashBuild, InputEstimate, JoinMethod, ScanMethod,
+};
 use crate::{
     BinaryOp, ColumnData, ConstScan, CrossProduct, ExprData, Gather, Join, JoinType, MemoryCatalog,
     Output, QueryContext, ScalarValue, Scan, TableRef, TableStatistics,
 };
 use arrow_schema::{DataType, Field, Schema};
 use std::cell::RefCell;
+use std::num::NonZeroUsize;
 
 const ONE: NonZeroUsize = NonZeroUsize::MIN;
 const SERIAL: Execution = Execution::Physical {

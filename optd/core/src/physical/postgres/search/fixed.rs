@@ -1,6 +1,6 @@
 //! Visit the fixed logical tree in input order, requesting complete streams where needed.
 
-use super::{Candidate, JoinType, Search, SearchResult};
+use super::{Candidate, Frontier, Invocation, JoinType, Search, SearchResult};
 use crate::physical::CostError;
 use crate::{Join, Operator, OperatorData};
 
@@ -8,62 +8,75 @@ impl Search<'_> {
     pub(super) fn complete(
         &mut self,
         logical: Operator,
-        loops: f64,
+        invocation: Invocation,
     ) -> SearchResult<Vec<Candidate>> {
-        self.candidates(logical, loops)?
+        self.candidates(logical, invocation)?
             .into_iter()
-            .map(|candidate| self.ensure_complete(logical, candidate, loops))
+            .map(|candidate| self.ensure_complete(logical, candidate, invocation))
             .collect()
     }
 
     // Keep row-local wrappers below Gather. Output, joins and plain aggregates
     // consume complete streams, even with one worker and no participating leader.
-    fn candidates(&mut self, logical: Operator, loops: f64) -> SearchResult<Vec<Candidate>> {
+    fn candidates(
+        &mut self,
+        logical: Operator,
+        invocation: Invocation,
+    ) -> SearchResult<Vec<Candidate>> {
         if self.query.subqueries(logical).next().is_some() {
             return Err(CostError::Unsupported("subquery expression".into()).into());
         }
         let inputs = match logical.get(self.query) {
-            OperatorData::Scan(scan) => return self.scans(logical, scan.clone(), loops),
+            OperatorData::Scan(scan) => return self.scans(logical, scan.clone(), invocation),
             OperatorData::Join(join) if join.join_type == JoinType::Inner => {
-                return self.joins(logical, join.clone(), loops);
+                return self.joins(logical, join.clone(), invocation);
             }
-            OperatorData::Selection(s) => self.candidates(s.input, loops)?,
-            OperatorData::Projection(p) => self.candidates(p.input, loops)?,
-            OperatorData::Map(m) => self.candidates(m.input, loops)?,
-            OperatorData::Rename(r) => self.candidates(r.input, loops)?,
-            OperatorData::Output(o) => self.complete(o.input, loops)?,
-            OperatorData::Aggregation(a) if a.keys.is_empty() => self.complete(a.input, loops)?,
+            OperatorData::Selection(s) => self.candidates(s.input, invocation)?,
+            OperatorData::Projection(p) => self.candidates(p.input, invocation)?,
+            OperatorData::Map(m) => self.candidates(m.input, invocation)?,
+            OperatorData::Rename(r) => self.candidates(r.input, invocation)?,
+            OperatorData::Output(o) => self.complete(o.input, invocation)?,
+            OperatorData::Aggregation(a) if a.keys.is_empty() => {
+                self.complete(a.input, invocation)?
+            }
             _ => {
                 return Err(
                     CostError::Unsupported(format!("fixed-tree search at {logical}")).into(),
                 );
             }
         };
-        self.wrapper_candidates(logical, inputs, loops)
+        self.wrapper_candidates(logical, inputs, invocation)
     }
 
-    fn join_inputs(&mut self, logical: Operator, loops: f64) -> SearchResult<Vec<Candidate>> {
-        let mut frontier: Vec<Candidate> = Vec::new();
-        for candidate in self.complete(logical, loops)? {
-            if !frontier.iter().any(|p| p.dominates(&candidate)) {
-                frontier.retain(|p| !candidate.dominates(p));
-                frontier.push(candidate);
-            }
+    fn join_inputs(
+        &mut self,
+        logical: Operator,
+        invocation: Invocation,
+    ) -> SearchResult<Vec<Candidate>> {
+        let mut frontier = Frontier::default();
+        for candidate in self.complete(logical, invocation)? {
+            frontier.insert(candidate);
         }
-        Ok(frontier)
+        Ok(frontier.survivors)
     }
 
-    fn joins(&mut self, logical: Operator, join: Join, loops: f64) -> SearchResult<Vec<Candidate>> {
+    fn joins(
+        &mut self,
+        logical: Operator,
+        join: Join,
+        invocation: Invocation,
+    ) -> SearchResult<Vec<Candidate>> {
         let methods = self.join_methods(&join)?;
         let mut candidates = Vec::new();
-        for outer in self.join_inputs(join.outer, loops)? {
+        for outer in self.join_inputs(join.outer, invocation)? {
             let outer_rows = outer.estimate.rows;
             let outer = self.append(outer);
             for method in &methods {
-                let inner_loops = method.inner_loops(loops, outer_rows);
-                for inner in self.join_inputs(join.inner, inner_loops)? {
+                let inner_invocation = invocation.for_inner(method, outer_rows);
+                for inner in self.join_inputs(join.inner, inner_invocation)? {
                     let inner = self.append(inner);
-                    candidates.push(self.implement_join(logical, method, outer, inner, loops)?);
+                    candidates
+                        .push(self.implement_join(logical, method, outer, inner, invocation)?);
                 }
             }
         }
