@@ -338,7 +338,8 @@ pub struct ColumnStatistics {
     pub frequency: Option<usize>,
     /// Number of distinct non-null values, when known.
     pub distinct: Option<usize>,
-    /// Optional bounded distribution statistics. Existing estimators do not consume this field.
+    /// Optional bounded base-population distributions consumed by equality/range estimation.
+    /// These estimates never become semantic min/max facts or actual measurements.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")

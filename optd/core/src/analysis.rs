@@ -11,6 +11,7 @@ use crate::{
     QueryContext, QueryHypergraph, Relation, ScalarValue, Scan, TableId, TableRef, UnaryOp,
 };
 
+mod distribution;
 mod logical_facts;
 
 pub use logical_facts::{
@@ -290,6 +291,13 @@ pub struct ColumnProfile {
     /// Base-population sketches. Operators that change the represented population invalidate this
     /// field unless they can derive a sound replacement.
     pub sketches: Option<Arc<ColumnSketches>>,
+    /// Base-population distribution. Population-changing operators invalidate it;
+    /// histogram endpoints never become logical min/max facts.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub distribution: Option<Arc<crate::ColumnDistributionStatistics>>,
 }
 
 impl ColumnProfile {
@@ -305,11 +313,13 @@ impl ColumnProfile {
             distinct: Estimate::derived(rows.value.min(ndv_cap), Some(0.0), rows.upper),
             value: None,
             sketches: None,
+            distribution: None,
         }
     }
 
     fn scale_frequency(&self, factor: f64, rows: &Estimate) -> Self {
         let mut profile = self.clone();
+        profile.distribution = None;
         profile.frequency = profile.frequency.scale(factor, EstimateSource::Derived);
         profile.frequency = profile.frequency.cap(rows.value, EstimateSource::Derived);
         profile.distinct = profile
@@ -338,6 +348,7 @@ impl ColumnProfile {
             .distinct
             .cap(self.frequency.value, EstimateSource::Derived);
         self.sketches = None;
+        self.distribution = None;
     }
 }
 
@@ -1717,7 +1728,14 @@ fn scan_profile(
             None => analyses.column_sketches(&scan.table, column_name)?,
         };
         let profile = catalog_column
-            .map(|stats| column_profile_from_stats(stats, &row_estimate, sketches.clone()))
+            .map(|stats| {
+                column_profile_from_stats(
+                    stats,
+                    &row_estimate,
+                    catalog_stats.as_ref().and_then(|stats| stats.row_count),
+                    sketches.clone(),
+                )
+            })
             .unwrap_or_else(|| {
                 default_scan_column_profile(&row_estimate, config, sketches.clone())
             });
@@ -1770,12 +1788,32 @@ fn log_scan_sketch_decision(
 fn column_profile_from_stats(
     stats: &ColumnStatistics,
     rows: &Estimate,
+    row_count: Option<usize>,
     sketches: Option<Arc<ColumnSketches>>,
 ) -> ColumnProfile {
-    let frequency = stats
-        .frequency
-        .map(|value| Estimate::catalog(value as f64))
-        .unwrap_or_else(|| Estimate::default(rows.value));
+    let mut frequency = stats.frequency.map(|value| Estimate::catalog(value as f64));
+    let distribution = stats.distribution.as_ref().filter(|distribution| {
+        let Some(row_count) = row_count else {
+            return false;
+        };
+        if let Some(nulls) = &distribution.null_count {
+            let Some(non_null) = row_count.checked_sub(nulls.count) else {
+                return false;
+            };
+            let complete = nulls.completeness == crate::StatisticsCompleteness::Complete;
+            if stats.frequency.is_some_and(|frequency| {
+                frequency > non_null || (complete && frequency != non_null)
+            }) {
+                return false;
+            }
+            frequency.get_or_insert_with(|| Estimate {
+                lower: Some(if complete { non_null as f64 } else { 0.0 }),
+                ..Estimate::catalog(non_null as f64)
+            });
+        }
+        true
+    });
+    let frequency = frequency.unwrap_or_else(|| Estimate::default(rows.value));
     let sketch_distinct = sketches
         .as_ref()
         .and_then(|sketches| sketches.distinct_values.as_ref())
@@ -1797,6 +1835,7 @@ fn column_profile_from_stats(
         distinct,
         value: None,
         sketches,
+        distribution: distribution.cloned().map(Arc::new),
     }
 }
 
@@ -1822,6 +1861,7 @@ fn default_scan_column_profile(
         distinct,
         value: None,
         sketches,
+        distribution: None,
     }
 }
 
@@ -1848,6 +1888,7 @@ fn const_scan_profile(data: &crate::ConstScan, ctx: &QueryContext) -> Cardinalit
                 distinct: Estimate::exact(distinct),
                 value: None,
                 sketches: None,
+                distribution: None,
             },
         );
     }
@@ -1977,6 +2018,7 @@ fn aggregation_profile(
                 distinct: group_rows.cap(group_rows.value, EstimateSource::Derived),
                 value: None,
                 sketches: None,
+                distribution: None,
             },
             AggregateExpr::Func {
                 func: AggregateFunction::Count,
@@ -1991,6 +2033,7 @@ fn aggregation_profile(
                 distinct: group_rows.cap(group_rows.value, EstimateSource::Derived),
                 value: None,
                 sketches: None,
+                distribution: None,
             },
             _ => {
                 let mut profile =
@@ -2022,9 +2065,37 @@ fn apply_selection_profile(
     ctx: &QueryContext,
     config: &CardinalityEstimationConfig,
 ) -> CardinalityProfile {
+    let conjuncts = conjuncts(predicate, ctx);
+    let base_groups = distribution::base_column_conjunctions(&profile, &conjuncts, ctx, config);
+    let mut charged = HashSet::new();
+    for group in base_groups {
+        let before = facts.constraints.clone();
+        for &predicate in &group.predicates {
+            facts.apply_predicate(predicate, ctx);
+        }
+        let selectivity = if facts.constraints == before {
+            1.0
+        } else if facts.constraints.contradictory {
+            0.0
+        } else {
+            group.selectivity
+        };
+        profile = scale_profile(
+            profile,
+            selectivity,
+            Some((group.column, group.restriction)),
+        );
+        for predicate in group.predicates {
+            tighten_filter_columns(&mut profile, predicate, ctx);
+            charged.insert(predicate);
+        }
+    }
     // Charge only information newly introduced by each conjunct. This handles both predicates
     // repeated across stacked selections and redundant equalities inside one conjunction.
-    for conjunct in conjuncts(predicate, ctx) {
+    for conjunct in conjuncts {
+        if charged.contains(&conjunct) {
+            continue;
+        }
         let before = facts.constraints.clone();
         facts.apply_predicate(conjunct, ctx);
         let selectivity = if facts.constraints == before {
@@ -2191,6 +2262,7 @@ pub(crate) fn cross_product_profile(
             .distinct
             .cap(output.frequency.value, EstimateSource::Derived);
         output.sketches = None;
+        output.distribution = None;
         columns.insert(column, output);
     }
     for (&column, profile) in &right.columns {
@@ -2203,6 +2275,7 @@ pub(crate) fn cross_product_profile(
             .distinct
             .cap(output.frequency.value, EstimateSource::Derived);
         output.sketches = None;
+        output.distribution = None;
         columns.insert(column, output);
     }
     CardinalityProfile {
@@ -2387,6 +2460,7 @@ fn join_profile_with_selectivity_and_classes(
                     ),
                     value: None,
                     sketches: None,
+                    distribution: None,
                 },
             );
             profile
@@ -2429,6 +2503,7 @@ fn single_join_profile(
             .distinct
             .cap(output.frequency.value, EstimateSource::Derived);
         output.sketches = None;
+        output.distribution = None;
         columns.insert(column, output);
     }
     CardinalityProfile {
@@ -2597,6 +2672,7 @@ fn derive_join_side_columns(
                 .distinct
                 .cap(output.frequency.value, EstimateSource::Derived);
             output.sketches = None;
+            output.distribution = None;
             (column, output)
         })
         .collect()
@@ -3659,18 +3735,28 @@ fn binary_selectivity(
         } else {
             (profile.frequency.value / population_rows).clamp(0.0, 1.0)
         };
-        let equality_selectivity = frequent_value_selectivity(profile, literal)
-            .unwrap_or_else(|| non_null_fraction / profile.distinct.value.max(1.0));
         return match normalized_op {
-            BinaryOp::Eq => Estimate::derived(equality_selectivity, Some(0.0), Some(1.0)),
-            BinaryOp::NotEq => Estimate::derived(
-                (non_null_fraction - equality_selectivity).max(0.0),
-                Some(0.0),
-                Some(1.0),
-            ),
+            BinaryOp::Eq | BinaryOp::NotEq => {
+                let equality = literal_equality_from_stats(profile, literal, population_rows)
+                    .unwrap_or_else(|| uniform_literal_equality(profile, population_rows));
+                let selectivity = if normalized_op == BinaryOp::Eq {
+                    equality
+                } else {
+                    (non_null_fraction - equality).max(0.0)
+                };
+                Estimate::derived(selectivity, Some(0.0), Some(1.0))
+            }
             BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
                 let conditional = range_selectivity(profile, literal, normalized_op, config).value;
-                Estimate::derived(conditional * non_null_fraction, Some(0.0), Some(1.0))
+                let selectivity = distribution::range(
+                    profile,
+                    literal,
+                    normalized_op,
+                    population_rows,
+                    conditional,
+                )
+                .unwrap_or(conditional * non_null_fraction);
+                Estimate::derived(selectivity, Some(0.0), Some(1.0))
             }
             _ => Estimate::derived(config.default_predicate_selectivity, Some(0.0), Some(1.0)),
         };
@@ -3730,6 +3816,23 @@ fn binary_selectivity(
         );
     }
     Estimate::derived(config.default_predicate_selectivity, Some(0.0), Some(1.0))
+}
+
+fn literal_equality_from_stats(
+    profile: &ColumnProfile,
+    literal: &ScalarValue,
+    population_rows: f64,
+) -> Option<f64> {
+    distribution::equality(profile, literal, population_rows)
+        .or_else(|| frequent_value_selectivity(profile, literal))
+}
+
+fn uniform_literal_equality(profile: &ColumnProfile, population_rows: f64) -> f64 {
+    if population_rows <= 0.0 {
+        return 0.0;
+    }
+    let non_null_fraction = (profile.frequency.value / population_rows).clamp(0.0, 1.0);
+    non_null_fraction / profile.distinct.value.max(1.0)
 }
 
 fn frequent_value_selectivity(profile: &ColumnProfile, literal: &ScalarValue) -> Option<f64> {
@@ -6873,6 +6976,7 @@ mod tests {
             distinct: Estimate::exact(100.0),
             value: None,
             sketches: None,
+            distribution: None,
         };
         let left = CardinalityProfile::new(
             rows.clone(),
@@ -7167,7 +7271,12 @@ mod tests {
                 rows.clone(),
                 [(
                     column,
-                    column_profile_from_stats(&statistics.column_statistics["key"], &rows, None),
+                    column_profile_from_stats(
+                        &statistics.column_statistics["key"],
+                        &rows,
+                        statistics.row_count,
+                        None,
+                    ),
                 )]
                 .into_iter()
                 .collect(),
@@ -7237,7 +7346,12 @@ mod tests {
             rows.clone(),
             [(
                 column,
-                column_profile_from_stats(&statistics.column_statistics["key"], &rows, None),
+                column_profile_from_stats(
+                    &statistics.column_statistics["key"],
+                    &rows,
+                    statistics.row_count,
+                    None,
+                ),
             )]
             .into_iter()
             .collect(),
@@ -7330,6 +7444,7 @@ mod tests {
                     distinct: Estimate::exact(100.0),
                     value: None,
                     sketches: None,
+                    distribution: None,
                 },
             )]
             .into_iter()
@@ -7407,6 +7522,7 @@ mod tests {
                         frequency: Estimate::exact(100.0),
                         distinct: Estimate::exact(100.0),
                         value: None,
+                        distribution: None,
                         sketches: Some(Arc::new(ColumnSketches {
                             encoding_version: crate::SKETCH_VALUE_ENCODING_VERSION,
                             population_rows: 100,
@@ -8134,6 +8250,7 @@ mod tests {
                         frequency: Estimate::exact(1_000.0),
                         distinct: Estimate::exact(distinct),
                         value: None,
+                        distribution: None,
                         sketches: Some(Arc::new(ColumnSketches {
                             encoding_version: crate::SKETCH_VALUE_ENCODING_VERSION,
                             population_rows: 1_000,
@@ -8478,6 +8595,7 @@ mod tests {
             distinct: Estimate::exact(distinct),
             value: None,
             sketches: None,
+            distribution: None,
         }
     }
 }
