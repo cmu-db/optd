@@ -254,7 +254,7 @@ fn estimate_range(
     Some((matching + remaining * unknown_fraction) / rows)
 }
 
-fn unrepresented(profile: &ColumnProfile, represented: f64, rows: f64) -> Option<f64> {
+pub(super) fn unrepresented(profile: &ColumnProfile, represented: f64, rows: f64) -> Option<f64> {
     let non_null = profile.frequency.value;
     (rows > 0.0 && represented <= non_null && non_null <= rows).then_some(non_null - represented)
 }

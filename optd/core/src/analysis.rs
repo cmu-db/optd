@@ -13,6 +13,7 @@ use crate::{
 
 mod comparison;
 mod distribution;
+mod like;
 mod logical_facts;
 
 use comparison::column_literal;
@@ -2070,7 +2071,7 @@ fn apply_selection_profile(
 ) -> CardinalityProfile {
     let conjuncts = conjuncts(predicate, ctx);
     let base_groups = distribution::base_column_conjunctions(&profile, &conjuncts, ctx, config);
-    let mut charged = HashSet::new();
+    let (like_filters, mut charged) = like::prepare(&profile, &facts, &conjuncts, ctx, config);
     for group in base_groups {
         let before = facts.constraints.clone();
         for &predicate in &group.predicates {
@@ -2113,7 +2114,7 @@ fn apply_selection_profile(
         profile = scale_profile(profile, selectivity, value_restriction);
         tighten_filter_columns(&mut profile, conjunct, ctx);
     }
-    profile
+    like::apply(profile, like_filters)
 }
 
 fn log_filter_sketch_decision(

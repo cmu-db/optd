@@ -256,9 +256,9 @@ fn replay_catalog_distributions_and_baseline_against_rows() {
     }
 }
 
-fn date_fixture() -> Fixture {
+fn date_distribution() -> ColumnDistributionStatistics {
     let provenance = StatisticsProvenance::Synthetic;
-    let stats = ColumnDistributionStatistics {
+    ColumnDistributionStatistics {
         most_common_values: Some(
             MostCommonValues::try_new(
                 vec![MostCommonValue {
@@ -283,8 +283,120 @@ fn date_fixture() -> Fixture {
             .unwrap(),
         ),
         null_count: None,
+    }
+}
+
+fn date_fixture() -> Fixture {
+    Fixture::typed(DataType::Date32, Some(900), Some(date_distribution()))
+}
+
+#[test]
+fn mixed_date_pattern_order() {
+    let catalog = Arc::new(MemoryCatalog::new("memory", "public"));
+    let table = TableRef::bare("mixed");
+    let fields = vec![
+        Field::new("d", DataType::Date32, true),
+        Field::new("s", DataType::Utf8, true),
+    ];
+    catalog
+        .create_table(table.clone(), Arc::new(Schema::new(fields)), None)
+        .unwrap();
+    let entries = [("ab", 400), ("ax", 200), ("cb", 200)]
+        .into_iter()
+        .map(|(value, frequency)| MostCommonValue {
+            value: ScalarValue::Utf8(value.into()),
+            frequency,
+        })
+        .collect();
+    let text = ColumnDistributionStatistics {
+        most_common_values: Some(
+            MostCommonValues::try_new(
+                entries,
+                StatisticsCompleteness::Complete,
+                StatisticsProvenance::Synthetic,
+            )
+            .unwrap(),
+        ),
+        ..Default::default()
     };
-    Fixture::typed(DataType::Date32, Some(900), Some(stats))
+    let stats = |frequency, distinct, distribution| ColumnStatistics {
+        lower_bound: None,
+        upper_bound: None,
+        frequency: Some(frequency),
+        distinct: Some(distinct),
+        distribution: Some(distribution),
+        sketches: None,
+    };
+    catalog
+        .set_table_statistics(
+            table.clone(),
+            TableStatistics {
+                row_count: Some(1000),
+                size_bytes: None,
+                column_statistics: BTreeMap::from([
+                    ("d".into(), stats(900, 11, date_distribution())),
+                    ("s".into(), stats(800, 3, text)),
+                ]),
+                constraints: Default::default(),
+            },
+        )
+        .unwrap();
+    let mut query = QueryContext::new();
+    let column = ColumnData::new("d", DataType::Date32).add(&mut query);
+    let s = ColumnData::new("s", DataType::Utf8).add(&mut query);
+    let scan = OperatorData::Scan(Scan {
+        execution: Execution::Logical,
+        table,
+        columns: vec![column, s],
+    })
+    .add(&mut query);
+    let mut f = Fixture {
+        analyses: AnalysisContext::new(catalog),
+        query,
+        scan,
+        column,
+    };
+    let iso = ExprData::Literal(ScalarValue::Utf8("2000-02-29".into())).add(&mut f.query);
+    let cast = ExprData::Cast {
+        expr: iso,
+        ty: DataType::Date32,
+    }
+    .add(&mut f.query);
+    let dates = [
+        f.comparison(BinaryOp::Lt, cast, false),
+        f.comparison(BinaryOp::Gt, cast, true),
+        f.binary(BinaryOp::Lt, ScalarValue::Date32(11016), false),
+    ];
+    let expr = ExprData::ColumnRef(s).add(&mut f.query);
+    let pattern = ExprData::Literal(ScalarValue::Utf8("a%".into())).add(&mut f.query);
+    let value = ExprData::Literal(ScalarValue::Utf8("ab".into())).add(&mut f.query);
+    let equality = ExprData::Binary {
+        op: BinaryOp::Eq,
+        left: expr,
+        right: value,
+    }
+    .add(&mut f.query);
+    for (negated, standalone, mixed, fixed) in [(false, 600., 96., 400.), (true, 200., 32., 0.)] {
+        let like = ExprData::Like {
+            negated,
+            expr,
+            pattern,
+            case_insensitive: false,
+        }
+        .add(&mut f.query);
+        assert_rows(f.estimate_filter(like), standalone);
+        for date in dates {
+            assert_rows(f.estimate_filter(date), 160.);
+            for terms in [vec![date, like], vec![like, date]] {
+                let predicate = f.and(terms);
+                assert_rows(f.estimate_filter(predicate), mixed);
+            }
+        }
+        for terms in [vec![equality, like], vec![like, equality]] {
+            let predicate = f.and(terms);
+            assert_rows(f.estimate_filter(predicate), fixed);
+        }
+    }
 }
 
 #[test]

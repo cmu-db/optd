@@ -53,6 +53,41 @@ NDV propagation remain estimator policy rather than logical facts. See
 [`statistics_architecture.md`](statistics_architecture.md) for the ownership and propagation
 contracts.
 
+### LIKE filters
+
+For a selection, V1 groups case-sensitive `LIKE` and `NOT LIKE` predicates on the same
+UTF-8 column, including `AND`, `OR`, and `NOT` over those predicates. It evaluates the
+whole expression once per most-common value (MCV). NULL inputs never pass. If `M`
+tracked rows match, `T` rows are tracked, and `F` are non-null, the estimate is
+`M + (F - T) * p`, bounded by `M` and `M + F - T`. These bounds refer to catalog
+estimates, not guarantees about the data.
+
+For the untracked rows only, `%` matches all and a literal without wildcards uses
+uniform remaining NDV unless it was already tracked. Other patterns use the configured
+LIKE prior. With MCVs, divide that prior by the number of literal characters (at least
+one) to discount longer patterns without assuming independent characters. This is a
+heuristic, not a substring statistic. Negation complements the non-null probability.
+After removing duplicates and direct complements, use the midpoint of the possible
+intersection `[max(0, 1 - sum(1 - p_i)), min(p_i)]` for `AND` and its dual for `OR`.
+This avoids multiplying small probabilities for correlated substrings. The midpoint
+can still overestimate disjoint patterns or underestimate highly overlapping ones.
+
+V1 pushes negation to leaves and flattens adjacent identical Boolean operators before
+estimating overlap. When an equality fixes the input column, V1 tests that literal
+against the pattern group and leaves the equality estimate unchanged or multiplies
+it by zero. Other direct comparisons on that column already reject NULL, so V1 uses
+the conditional non-null LIKE fraction. It does not model correlation with their ranges.
+These adjustments affect estimates only, not logical constraints or execution.
+
+To bound planning work, V1 falls back to generic predicate estimation if parsing a
+selection visits more than 128 nodes or reads more than 16 KiB of pattern text. For
+each column group, it also caps matching at 1,048,576 estimated token-by-byte steps
+across all tested values. A group over budget contributes no partial MCV estimate.
+
+`_` matches one Unicode scalar and `%` matches any sequence. Backslash can quote `%`,
+`_`, or itself. The IR has no custom escape field. Ambiguous backslashes, dynamic
+patterns, `ILIKE`, and mixed-column disjunctions retain the generic fallback.
+
 ## Future: Indexed Representation
 
 The original design considered a link-cut tree for incremental updates to a tree-shaped plan.
