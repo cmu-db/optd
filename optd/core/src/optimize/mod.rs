@@ -1,3 +1,4 @@
+pub mod column_pruning;
 pub mod expr_simplify;
 pub mod holistic_unnesting;
 pub mod join_ordering;
@@ -9,6 +10,7 @@ pub mod projection_elimination;
 mod subquery_safety;
 pub mod subquery_to_join;
 pub mod unnesting;
+pub use column_pruning::ColumnPruning;
 pub use expr_simplify::ExprSimplify;
 pub use holistic_unnesting::HolisticUnnesting;
 pub use join_ordering::JoinOrdering;

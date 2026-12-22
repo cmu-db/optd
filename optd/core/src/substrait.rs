@@ -1,6 +1,6 @@
 #![allow(deprecated)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -30,6 +30,8 @@ pub fn from_plan(plan: &Plan) -> Result<QueryContext, SubstraitError> {
 }
 
 /// Converts a Substrait plan using `catalog` to resolve named table reads when possible.
+/// For resolved reads, a flat `base_schema` determines field order by name;
+/// the catalog supplies source types and nullability.
 pub fn from_plan_with_catalog(
     plan: &Plan,
     catalog: Arc<dyn Catalog>,
@@ -40,16 +42,16 @@ pub fn from_plan_with_catalog(
 /// Converts a single Substrait relation tree into this crate's relational IR.
 pub fn from_rel(rel: &Rel) -> Result<QueryContext, SubstraitError> {
     let empty = Plan::default();
-    Converter::new(&empty).convert_standalone_rel(rel)
+    Converter::new(&empty).convert_root(rel, &[])
 }
 
-/// Converts a single Substrait relation tree using `catalog` to resolve named table reads.
+/// Converts one relation tree with the same catalog binding as [`from_plan_with_catalog`].
 pub fn from_rel_with_catalog(
     rel: &Rel,
     catalog: Arc<dyn Catalog>,
 ) -> Result<QueryContext, SubstraitError> {
     let empty = Plan::default();
-    Converter::with_catalog(&empty, catalog).convert_standalone_rel(rel)
+    Converter::with_catalog(&empty, catalog).convert_root(rel, &[])
 }
 
 /// Converts the logical root into a Substrait protobuf plan. Physical nodes
@@ -139,7 +141,8 @@ struct Relation {
 struct Converter {
     ctx: QueryContext,
     functions: HashMap<u32, String>,
-    next_computed_column: usize,
+    source_names: HashSet<String>,
+    synthetic_columns: Vec<Column>,
     catalog: Option<Arc<dyn Catalog>>,
 }
 
@@ -204,7 +207,10 @@ impl<'a> Exporter<'a> {
             _ if !data.is_logical() => Err(SubstraitError::UnsupportedRel("physical operator")),
             OperatorData::Output(output) => self.export_operator(output.input),
             OperatorData::Scan(scan) => self.export_scan(scan),
-            OperatorData::Projection(projection) => self.export_projection(projection),
+            OperatorData::Projection(projection) => {
+                let input = self.export_operator(projection.input)?;
+                Self::export_projection(input, projection.columns.clone())
+            }
             OperatorData::Selection(selection) => self.export_selection(selection),
             OperatorData::Map(map) => self.export_map(map),
             OperatorData::TableFunction(table_function) => {
@@ -215,7 +221,15 @@ impl<'a> Exporter<'a> {
             OperatorData::Sort(sort) => self.export_sort(sort),
             OperatorData::Limit(limit) => self.export_limit(limit),
             OperatorData::Aggregation(aggregation) => self.export_aggregation(aggregation),
-            OperatorData::Rename(r) => self.export_operator(r.input),
+            OperatorData::Rename(rename) => {
+                let mut input = self.export_operator(rename.input)?;
+                let (outputs, sources): (Vec<_>, Vec<_>) = rename.defs.iter().copied().unzip();
+                if input.columns != sources {
+                    input = Self::export_projection(input, sources)?;
+                }
+                input.columns = outputs;
+                Ok(input)
+            }
             OperatorData::ConstScan(_) => Err(SubstraitError::UnsupportedRel("ConstScan")),
         }
     }
@@ -240,12 +254,10 @@ impl<'a> Exporter<'a> {
     }
 
     fn export_projection(
-        &mut self,
-        projection: &Projection,
+        input: ExportedRelation,
+        columns: Vec<Column>,
     ) -> Result<ExportedRelation, SubstraitError> {
-        let input = self.export_operator(projection.input)?;
-        let output_mapping = projection
-            .columns
+        let output_mapping = columns
             .iter()
             .map(|column| {
                 input
@@ -267,10 +279,7 @@ impl<'a> Exporter<'a> {
                 advanced_extension: None,
             }))),
         };
-        Ok(ExportedRelation {
-            rel,
-            columns: projection.columns.clone(),
-        })
+        Ok(ExportedRelation { rel, columns })
     }
 
     fn export_selection(
@@ -1114,45 +1123,44 @@ impl Converter {
         Self {
             ctx: QueryContext::new(),
             functions: collect_function_anchors(plan),
-            next_computed_column: 0,
+            source_names: HashSet::new(),
+            synthetic_columns: Vec::new(),
             catalog: None,
         }
     }
 
     fn with_catalog(plan: &Plan, catalog: Arc<dyn Catalog>) -> Self {
         Self {
-            ctx: QueryContext::new(),
-            functions: collect_function_anchors(plan),
-            next_computed_column: 0,
             catalog: Some(catalog),
+            ..Self::new(plan)
         }
     }
 
-    fn convert_plan(mut self, plan: &Plan) -> Result<QueryContext, SubstraitError> {
+    fn convert_plan(self, plan: &Plan) -> Result<QueryContext, SubstraitError> {
         let roots = plan
             .relations
             .iter()
-            .filter(|relation| relation.rel_type.is_some())
+            .filter_map(|relation| relation.rel_type.as_ref())
             .collect::<Vec<_>>();
 
-        match roots.len() {
-            0 => Err(SubstraitError::EmptyPlan),
-            1 => {
-                let relation = self.convert_plan_rel(roots[0])?;
-                let output = OperatorData::Output(Output {
-                    execution: crate::Execution::Logical,
-                    input: relation.operator,
-                })
-                .add(&mut self.ctx);
-                self.ctx.set_root(output);
-                Ok(self.ctx)
+        match roots.as_slice() {
+            [] => Err(SubstraitError::EmptyPlan),
+            [plan_rel::RelType::Rel(rel)] => self.convert_root(rel, &[]),
+            [plan_rel::RelType::Root(root)] => {
+                let input = root
+                    .input
+                    .as_ref()
+                    .ok_or(SubstraitError::MissingField("RelRoot.input"))?;
+                self.convert_root(input, &root.names)
             }
-            count => Err(SubstraitError::MultipleRoots(count)),
+            _ => Err(SubstraitError::MultipleRoots(roots.len())),
         }
     }
 
-    fn convert_standalone_rel(mut self, rel: &Rel) -> Result<QueryContext, SubstraitError> {
-        let relation = self.convert_rel(rel)?;
+    fn convert_root(mut self, rel: &Rel, names: &[String]) -> Result<QueryContext, SubstraitError> {
+        let mut relation = self.convert_rel(rel)?;
+        self.assign_synthetic_names();
+        self.apply_root_names(&mut relation, names);
         let output = OperatorData::Output(Output {
             execution: crate::Execution::Logical,
             input: relation.operator,
@@ -1160,25 +1168,6 @@ impl Converter {
         .add(&mut self.ctx);
         self.ctx.set_root(output);
         Ok(self.ctx)
-    }
-
-    fn convert_plan_rel(&mut self, plan_rel: &PlanRel) -> Result<Relation, SubstraitError> {
-        match plan_rel
-            .rel_type
-            .as_ref()
-            .ok_or(SubstraitError::MissingField("PlanRel.rel_type"))?
-        {
-            plan_rel::RelType::Rel(rel) => self.convert_rel(rel),
-            plan_rel::RelType::Root(root) => {
-                let input = root
-                    .input
-                    .as_ref()
-                    .ok_or(SubstraitError::MissingField("RelRoot.input"))?;
-                let mut relation = self.convert_rel(input)?;
-                self.apply_root_names(&mut relation, &root.names);
-                Ok(relation)
-            }
-        }
     }
 
     fn convert_rel(&mut self, rel: &Rel) -> Result<Relation, SubstraitError> {
@@ -1352,10 +1341,56 @@ impl Converter {
             let OperatorData::Scan(scan) = operator.get(&self.ctx) else {
                 unreachable!("add_scan_from_catalog always creates a scan")
             };
-            return Ok(Relation {
-                operator,
-                columns: scan.columns.clone(),
-            });
+            self.source_names.extend(
+                scan.columns
+                    .iter()
+                    .map(|c| self.ctx.column(*c).name.clone()),
+            );
+            let Some(schema) = base_schema else {
+                return Ok(Relation {
+                    operator,
+                    columns: scan.columns.clone(),
+                });
+            };
+            let fields = schema
+                .r#struct
+                .as_ref()
+                .ok_or(SubstraitError::MissingField("NamedStruct.struct"))?;
+            if schema.names.len() != fields.types.len() {
+                return Err(SubstraitError::UnsupportedRead(
+                    "ReadRel.base_schema must name each catalog field in a flat layout",
+                ));
+            }
+            // Bind serialized ordinals before any read filter, mask, or emit.
+            let mut bindings = HashMap::new();
+            for &column in &scan.columns {
+                bindings
+                    .entry(self.ctx.column(column).name.as_str())
+                    .and_modify(|binding| *binding = None)
+                    .or_insert(Some(column));
+            }
+            let columns = schema
+                .names
+                .iter()
+                .map(|name| {
+                    bindings
+                        .remove(name.as_str())
+                        .flatten()
+                        .ok_or(SubstraitError::UnsupportedRead(
+                            "ReadRel.base_schema field has no unique catalog binding",
+                        ))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if columns == scan.columns {
+                return Ok(Relation { operator, columns });
+            }
+            let operator = OperatorData::Projection(Projection {
+                execution: crate::Execution::Logical,
+                columns: columns.clone(),
+                input: operator,
+            })
+            .add(&mut self.ctx);
+            return Ok(Relation { operator, columns });
         }
 
         let columns = self.convert_named_struct(base_schema)?;
@@ -1385,8 +1420,12 @@ impl Converter {
             .enumerate()
             .map(|(index, expr)| {
                 let value = self.convert_expr(expr, &relation.columns)?;
-                let column =
-                    self.add_computed_column(format!("expr_{index}"), self.expr_output_type(expr)?);
+                let ty = match value.get(&self.ctx) {
+                    ExprData::ColumnRef(source) => Some(self.ctx.column(*source).ty.clone()),
+                    _ => self.expr_output_type(expr)?,
+                };
+                let column = self
+                    .add_synthetic_column(format!("expr_{index}"), ty.unwrap_or(DataType::Null));
                 Ok((column, value))
             })
             .collect::<Result<Vec<_>, SubstraitError>>()?;
@@ -1737,14 +1776,13 @@ impl Converter {
             }
         };
 
-        let column = self.add_computed_column(
-            format!("agg_{index}"),
-            function
-                .output_type
-                .as_ref()
-                .map(substrait_type_to_arrow)
-                .transpose()?,
-        );
+        let ty = function
+            .output_type
+            .as_ref()
+            .map(substrait_type_to_arrow)
+            .transpose()?
+            .unwrap_or(DataType::Null);
+        let column = self.add_synthetic_column(format!("agg_{index}"), ty);
         Ok((column, aggregate))
     }
 
@@ -1964,18 +2002,17 @@ impl Converter {
             .as_ref()
             .ok_or(SubstraitError::MissingField("NamedStruct.struct"))?;
 
+        self.source_names.extend(schema.names.iter().cloned());
         fields
             .types
             .iter()
             .enumerate()
             .map(|(index, ty)| {
                 let (data_type, _nullable) = substrait_type_to_column_type(ty)?;
-                let name = schema
-                    .names
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_else(|| format!("field_{index}"));
-                Ok(ColumnData::new(name, data_type).add(&mut self.ctx))
+                Ok(match schema.names.get(index) {
+                    Some(name) => ColumnData::new(name, data_type).add(&mut self.ctx),
+                    None => self.add_synthetic_column(format!("field_{index}"), data_type),
+                })
             })
             .collect()
     }
@@ -2075,9 +2112,31 @@ impl Converter {
     }
 
     fn apply_root_names(&mut self, relation: &mut Relation, names: &[String]) {
-        for (column, name) in relation.columns.iter().zip(names) {
-            self.ctx.columns[column.0].name = name.clone();
+        if relation
+            .columns
+            .iter()
+            .zip(names)
+            .all(|(column, name)| self.ctx.column(*column).name == *name)
+        {
+            return;
         }
+        // Bind all names simultaneously: a swap must never expose both the
+        // original and the renamed fields in the same intermediate schema.
+        let mut defs = Vec::with_capacity(relation.columns.len());
+        for (i, column) in relation.columns.iter_mut().enumerate() {
+            let source = self.ctx.column(*column);
+            let name = names.get(i).unwrap_or(&source.name);
+            let output = ColumnData::new(name, source.ty.clone()).add(&mut self.ctx);
+            defs.push((output, *column));
+            *column = output;
+        }
+        relation.operator = OperatorData::Rename(crate::Rename {
+            execution: crate::Execution::Logical,
+            alias: String::new(),
+            defs,
+            input: relation.operator,
+        })
+        .add(&mut self.ctx);
     }
 
     fn expr_output_type(&self, expr: &Expression) -> Result<Option<DataType>, SubstraitError> {
@@ -2115,9 +2174,27 @@ impl Converter {
         }
     }
 
-    fn add_computed_column(&mut self, name: String, ty: Option<DataType>) -> Column {
-        self.next_computed_column += 1;
-        ColumnData::new(name, ty.unwrap_or(DataType::Null)).add(&mut self.ctx)
+    fn add_synthetic_column(&mut self, base: String, ty: DataType) -> Column {
+        let column = ColumnData::new(base, ty).add(&mut self.ctx);
+        self.synthetic_columns.push(column);
+        column
+    }
+
+    fn assign_synthetic_names(&mut self) {
+        // Bind ordinals by handle first so source fields on later siblings can
+        // reserve their names before we finalize any synthetic column names.
+        let mut used = std::mem::take(&mut self.source_names);
+        let mut suffix = 0;
+        for &column in &self.synthetic_columns {
+            let data = &mut self.ctx.columns[column.0];
+            let base = &data.name;
+            let mut name = base.clone();
+            while !used.insert(name.clone()) {
+                name = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            data.name = name;
+        }
     }
 
     fn function_name(&self, reference: u32) -> String {
@@ -2793,6 +2870,191 @@ mod tests {
                 })),
             }))),
         }
+    }
+
+    fn two_column_catalog() -> Arc<MemoryCatalog> {
+        let catalog = Arc::new(MemoryCatalog::new("memory", "public"));
+        catalog
+            .create_table(
+                TableRef::bare("t"),
+                Arc::new(Schema::new(vec![
+                    Field::new("a", DataType::Int32, false),
+                    Field::new("b", DataType::Int64, true),
+                ])),
+                None,
+            )
+            .unwrap();
+        catalog
+    }
+
+    #[test]
+    fn catalog_read_rejects_unbound_or_repeated_base_schema_fields() {
+        for names in [&["missing"][..], &["b", "b"]] {
+            let error =
+                from_rel_with_catalog(&named_read("t", names), two_column_catalog()).unwrap_err();
+            assert_eq!(
+                error,
+                SubstraitError::UnsupportedRead(
+                    "ReadRel.base_schema field has no unique catalog binding",
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn pruned_scan_round_trip_keeps_second_catalog_ordinal() {
+        let catalog = two_column_catalog();
+        let mut q = QueryContext::new();
+        let a = ColumnData::new("a", DataType::Int32).add(&mut q);
+        let b = ColumnData::new("b", DataType::Int64).add(&mut q);
+        let input = q.add_repeatable_scan(TableRef::bare("t"), vec![a, b]);
+        let root = OperatorData::Projection(Projection {
+            execution: crate::Execution::Logical,
+            input,
+            columns: vec![b],
+        })
+        .add(&mut q);
+        q.set_root(root);
+        let mut ctx = crate::OptimizerContext::new(q, catalog.clone());
+        let mut pm = crate::PassManager::with_max_iterations(2);
+        pm.add_pass(crate::ColumnPruning);
+        pm.run(&mut ctx).unwrap();
+        let plan = to_plan(&ctx.query).unwrap();
+        let q = from_plan_with_catalog(&plan, catalog.clone()).unwrap();
+        let mut analyses = crate::AnalysisContext::new(catalog);
+        let root = q.root().unwrap();
+        let columns = analyses.get::<crate::AvailableColumns>(&q, root).unwrap();
+        assert_eq!(columns.len(), 1);
+        assert_eq!(q.column(columns[0]).ty, DataType::Int64);
+        assert_eq!(q.column(columns[0]).name, "b");
+        assert_eq!(columns[0], q.scans().next().unwrap().columns[1]);
+        assert_eq!(
+            analyses.get::<crate::ColumnNullability>(&q, root).unwrap(),
+            [(columns[0], true)]
+        );
+    }
+
+    #[test]
+    fn root_name_swap_never_exposes_colliding_source_and_output_fields() {
+        use crate::{AvailableColumns, ColumnNullability, Relation as _};
+        let catalog = two_column_catalog();
+        let mut q = QueryContext::new();
+        let scan = q
+            .add_scan_from_catalog(catalog.as_ref(), TableRef::bare("t"))
+            .unwrap();
+        q.set_root(scan);
+        let mut plan = to_plan(&q).unwrap();
+        let Some(plan_rel::RelType::Root(root)) = plan.relations[0].rel_type.as_mut() else {
+            panic!()
+        };
+        root.names = vec!["b".into(), "a".into()];
+        for _ in 0..2 {
+            let q = from_plan_with_catalog(&plan, catalog.clone()).unwrap();
+            let mut analyses = q.analyze(catalog.clone());
+            let root = q.root().unwrap();
+            let out = analyses.get::<AvailableColumns>(&q, root).unwrap();
+            assert_eq!(out.len(), 2);
+            assert_eq!(
+                out.iter()
+                    .map(|&c| q.column(c).name.as_str())
+                    .collect::<Vec<_>>(),
+                ["b", "a"]
+            );
+            assert_eq!(q.column(out[0]).ty, DataType::Int32);
+            assert_eq!(q.column(out[1]).ty, DataType::Int64);
+            assert_eq!(
+                analyses.get::<ColumnNullability>(&q, root).unwrap(),
+                [(out[0], false), (out[1], true)]
+            );
+            let mut pending = vec![root];
+            while let Some(op) = pending.pop() {
+                let columns = analyses.get::<AvailableColumns>(&q, op).unwrap();
+                let names = columns
+                    .iter()
+                    .map(|&c| q.column(c).name.as_str())
+                    .collect::<std::collections::HashSet<_>>();
+                assert_eq!(
+                    names.len(),
+                    columns.len(),
+                    "colliding fields at {:?}",
+                    op.get(&q)
+                );
+                pending.extend(op.get(&q).inputs());
+            }
+            plan = to_plan(&q).unwrap();
+        }
+    }
+
+    #[test]
+    fn narrowed_rename_exports_the_original_field_ordinal() {
+        let catalog = two_column_catalog();
+        let mut q = QueryContext::new();
+        let input = q
+            .add_scan_from_catalog(catalog.as_ref(), TableRef::bare("t"))
+            .unwrap();
+        let b = q.scans().next().unwrap().columns[1];
+        let alias = ColumnData::new("a", DataType::Int64).add(&mut q);
+        let root = OperatorData::Rename(crate::Rename {
+            execution: crate::Execution::Logical,
+            alias: "r".into(),
+            defs: vec![(alias, b)],
+            input,
+        })
+        .add(&mut q);
+        q.set_root(root);
+        let imported = from_plan_with_catalog(&to_plan(&q).unwrap(), catalog.clone()).unwrap();
+        let mut analyses = imported.analyze(catalog);
+        let root = imported.root().unwrap();
+        let out = analyses
+            .get::<crate::AvailableColumns>(&imported, root)
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(imported.column(out[0]).name, "a");
+        assert_eq!(imported.column(out[0]).ty, DataType::Int64);
+    }
+
+    #[test]
+    fn root_alias_does_not_bind_nullable_b_to_nonnullable_sibling_a() {
+        let catalog = two_column_catalog();
+        let project = ProjectRel {
+            common: Some(emit_common(vec![1])),
+            input: Some(Box::new(named_read("t", &["a", "b"]))),
+            ..Default::default()
+        };
+        let plan = Plan {
+            relations: vec![PlanRel {
+                rel_type: Some(plan_rel::RelType::Root(proto::RelRoot {
+                    input: Some(Rel {
+                        rel_type: Some(rel::RelType::Project(Box::new(project))),
+                    }),
+                    names: vec!["a".into()],
+                })),
+            }],
+            ..Default::default()
+        };
+        let q = from_plan_with_catalog(&plan, catalog.clone()).unwrap();
+        let mut analyses = crate::AnalysisContext::new(catalog);
+        let root = q.root().unwrap();
+        let columns = analyses.get::<crate::AvailableColumns>(&q, root).unwrap();
+        assert_eq!(columns.len(), 1);
+        assert_eq!(q.column(columns[0]).name, "a");
+        assert_eq!(q.column(columns[0]).ty, DataType::Int64);
+        assert_eq!(
+            analyses.get::<crate::ColumnNullability>(&q, root).unwrap(),
+            [(columns[0], true)]
+        );
+        let scan = q.scans().next().unwrap();
+        assert_eq!(q.column(scan.columns[1]).name, "b");
+        let q = from_plan_with_catalog(&to_plan(&q).unwrap(), two_column_catalog()).unwrap();
+        let mut analyses = q.analyze(two_column_catalog());
+        let root = q.root().unwrap();
+        let columns = analyses.get::<crate::AvailableColumns>(&q, root).unwrap();
+        assert_eq!(q.column(columns[0]).ty, DataType::Int64);
+        assert_eq!(q.column(columns[0]).name, "a");
+        assert_eq!(
+            analyses.get::<crate::ColumnNullability>(&q, root).unwrap(),
+            [(columns[0], true)]
+        );
     }
 
     #[test]
@@ -3647,13 +3909,16 @@ mod tests {
         let OperatorData::Output(output) = ctx.operator(root) else {
             panic!("root should be output")
         };
-        let OperatorData::Scan(scan) = ctx.operator(output.input) else {
-            panic!("output should read from scan")
+        let OperatorData::Rename(rename) = ctx.operator(output.input) else {
+            panic!("expected a root rename")
         };
-
+        let scan = ctx.scans().next().unwrap();
         assert_eq!(scan.table, TableRef::bare("users"));
-        assert_eq!(ctx.column(scan.columns[0]).name, "user_id");
-        assert_eq!(ctx.column(scan.columns[0]).ty, DataType::Int64);
+        let (alias, source) = rename.defs[0];
+        assert_eq!(source, scan.columns[0]);
+        assert_eq!(ctx.column(source).name, "id");
+        assert_eq!(ctx.column(alias).name, "user_id");
+        assert_eq!(ctx.column(alias).ty, DataType::Int64);
     }
 
     #[test]
@@ -3771,6 +4036,68 @@ mod tests {
         assert_eq!(sort.keys.len(), 1);
         assert_eq!(sort.keys[0].direction, SortDirection::Desc);
         assert_eq!(sort.keys[0].nulls, NullOrdering::Last);
+    }
+
+    #[test]
+    fn project_synthetic_names_skip_sources_and_sibling_computations() {
+        let project = Rel {
+            rel_type: Some(rel::RelType::Project(Box::new(ProjectRel {
+                input: Some(Box::new(named_read("t", &["expr_0", "expr_2"]))),
+                expressions: vec![field_ref(0), field_ref(1)],
+                ..Default::default()
+            }))),
+        };
+        let q = from_rel(&project).unwrap();
+        let mut analyses = q.analyze(Arc::new(MemoryCatalog::new("memory", "public")));
+        let cols = analyses
+            .get::<crate::AvailableColumns>(&q, q.root().unwrap())
+            .unwrap();
+        let names = cols
+            .iter()
+            .map(|c| q.column(*c).name.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(names.len(), 4, "{names:?}");
+    }
+
+    #[test]
+    fn aggregate_synthetic_names_skip_group_keys() {
+        let mut q = QueryContext::new();
+        let key = ColumnData::new("agg_0", DataType::Int64).add(&mut q);
+        let n = ColumnData::new("n", DataType::Int64).add(&mut q);
+        let input = q.add_scan(TableRef::bare("t"), vec![key]);
+        let root = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
+            input,
+            keys: vec![ExprData::ColumnRef(key).add(&mut q)],
+            aggregates: vec![(n, AggregateExpr::CountStar)],
+        })
+        .add(&mut q);
+        q.set_root(root);
+        let mut plan = to_plan(&q).unwrap();
+        let Some(plan_rel::RelType::Root(root)) = plan.relations[0].rel_type.as_mut() else {
+            panic!()
+        };
+        root.names.clear();
+        let q = from_plan(&plan).unwrap();
+        let mut analyses = q.analyze(Arc::new(MemoryCatalog::new("memory", "public")));
+        let cols = analyses
+            .get::<crate::AvailableColumns>(&q, q.root().unwrap())
+            .unwrap();
+        assert_eq!(q.column(cols[0]).name, "agg_0");
+        assert_ne!(q.column(cols[1]).name, "agg_0");
+    }
+
+    #[test]
+    fn read_synthetic_names_skip_explicit_fields() {
+        let mut read = named_read("t", &["field_1", "b"]);
+        let Some(rel::RelType::Read(r)) = read.rel_type.as_mut() else {
+            panic!()
+        };
+        r.base_schema.as_mut().unwrap().names.truncate(1);
+        let q = from_rel(&read).unwrap();
+        let scan = q.scans().next().unwrap();
+        assert_eq!(q.column(scan.columns[0]).name, "field_1");
+        assert_ne!(q.column(scan.columns[1]).name, "field_1");
     }
 
     #[test]
