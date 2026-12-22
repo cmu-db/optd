@@ -173,6 +173,36 @@ occurrences, 1,024 expressions, and expression depth 48. Relation identifiers lo
 rather than truncated. The 60-second deadline bounds the response. It cannot preempt a synchronous
 optimizer pass already running on a blocking thread.
 
+#### Local HTTP advisor
+
+Run `cargo run --release -p optd-datafusion --bin optd-advisor` and use the printed loopback
+address (default `127.0.0.1:7432`). The service requires that exact `Host` and, if present, the
+matching HTTP `Origin`. It has no authentication. Use it only on a trusted machine.
+
+- `GET /api/health` reports planning-only readiness.
+- `GET /api/datasets` lists synthetic, schema-only datasets, their versions and example SQL.
+- `POST /api/optimize` accepts a JSON object with only `dataset_id` and `sql`, for example
+  `{"dataset_id":"people","sql":"SELECT id FROM person"}`. It returns the logical response
+  above plus a request ID and history status. Planning errors return HTTP 422 with a `code`
+  and `message`. Responses may contain SQL and diagnostics. The service sets `Cache-Control: no-store`.
+
+The service allows 10 seconds to read a body of at most 64 KiB. The SQL limits above still
+apply. Each request runs in a fresh child process. Two workers can run at once. Further requests
+receive HTTP 503 `busy`. The supervisor limits worker output to 4 MiB and gives the worker eight
+seconds, then kills it and waits up to five seconds for exit, even after a client disconnects.
+A timeout returns HTTP 503 `worker_timeout` only after reaping. Unconfirmed termination returns
+`worker_cleanup_failed` and permanently removes that slot from service. Restart the server to
+restore capacity after checking for lingering processes.
+
+History is off by default. `--history` records up to 1,000 attempts per server in an in-memory
+SQLite `QueryHistoryStore`. It keeps request IDs, dataset versions, optimizer and build metadata,
+status and timing. It stores no SQL, templates, parameters, plans or error messages. There is no
+history endpoint. A history write has a 300 ms limit. Failures appear in `history.issue` without
+replacing or retrying the planning result. Ctrl-C stops acceptance of new connections and lets
+active workers finish within their deadlines. Shutdown waits up to 30 seconds in total for
+connections and workers, including disconnected requests. It exits with an error if a slot
+never returns or a connection fails to drain.
+
 ## Adding or Changing a Pass
 
 For a logical pass in the DataFusion pipeline:
