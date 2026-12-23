@@ -22,6 +22,63 @@ The output contains the fixture SQL, PostgreSQL version, planner settings, nativ
 
 `lifecycle.json` records monotonic seconds for server launch through verified readiness, and shutdown through scratch cleanup. It excludes `initdb` and the workload. An incomplete phase is `null`.
 
+## Replay HTTP upload advice
+
+Use the pinned PostgreSQL install above and run this check locally with trusted fixtures. The
+check starts its own loopback advisor and socket-only PostgreSQL clusters. It does not accept an
+existing database or execute queries supplied on the command line.
+
+1. Build `optd-advisor` from the checkout you want to verify. Use a dedicated Cargo target directory.
+2. Build `pg_hint_plan` `REL19_1_9_0` against the pinned install. Verify the
+   [release archive checksum](../benchmark.md#prepare-a-live-run-only-after-approval) first.
+3. Build `contrib/pageinspect` from the pinned PostgreSQL checkout. Keep both shared libraries
+   outside the install. The check loads them only in fixture sessions.
+4. Verify the [pinned JOB Parquet files](../../../docs/data_generation.md). The check loads only
+   the five tables used by JOB 1a and checks each file before starting a cluster.
+
+```sh
+umask 077
+fixture=scripts/postgres-advisor/pg19
+pg_source="$HOME/.cache/optd/postgres-19.0"
+prefix="$work/toolchain/install"  # Created by fixture.py build above.
+mkdir "$work/replay-hint" "$work/replay-pageinspect"
+tar -xzf "$hint_archive" -C "$work/replay-hint" --strip-components=1
+cp -R "$pg_source/contrib/pageinspect/." "$work/replay-pageinspect"
+make -j4 -C "$work/replay-hint" with_llvm=no PG_CONFIG="$prefix/bin/pg_config"
+make -j4 -C "$work/replay-pageinspect" USE_PGXS=1 with_llvm=no PG_CONFIG="$prefix/bin/pg_config"
+CARGO_TARGET_DIR="$work/target" cargo build --locked --release -j8 -p optd-datafusion --bin optd-advisor
+python3 -B "$fixture/../web_check.py" \
+    --prefix "$prefix" --advisor "$work/target/release/optd-advisor" \
+    --library "$work/replay-hint/pg_hint_plan.so" \
+    --pageinspect "$work/replay-pageinspect/pageinspect.so" \
+    --cache "$(git rev-parse --path-format=absolute --git-common-dir)/optd-test-data" \
+    --output "$work/http-replay"
+```
+
+Set `hint_archive` to the verified release archive before running these commands. The replay needs
+`curl` and the same DuckDB CLI as the [JOB benchmark](../benchmark.md). Choose `--case probe` to
+skip DuckDB and JOB data. Use `--case job` to skip `pageinspect`.
+
+The check posts the export and one SELECT as JSON to `/api/optimize/upload` on a fresh advisor.
+It verifies the returned comment and exact SELECT bytes before executing the returned SQL
+unchanged. It compares result multisets against the original and fixture expectations, including
+duplicates, SQL NULLs, and an empty string. It checks the directed join tree, scan and join methods,
+index names, and actual parallelism in `EXPLAIN ANALYZE` JSON. The repeated-key case checks the
+outer-key `Index Cond` and the number of inner index loops. The same case runs with hints disabled
+to show that PostgreSQL can choose a different plan. The `ORDER BY` case must return explicit
+`unsupported` status and only a `Leading` hint. No timing comparisons run.
+
+Keep the output directory private and outside Git. It contains the export, original SQL, complete
+hinted SQL, response, and plan evidence for each case. JOB uses the raw export. The repeated-key
+case adds the measured B-tree `fastlevel` from the same fixture because the exporter does not read
+index metapages. The replay uses read-only query sessions with a 30-second statement deadline and
+40-second `psql` deadline. JOB loading has separate bounded deadlines. The cleanup records must
+report successful PostgreSQL shutdown and scratch removal.
+
+To replay a browser copy, use the same export and SELECT. Compare the copied file to the saved
+`hinted.sql`. Recreate the trusted fixture in a fresh socket-only cluster. Load the pinned
+`pg_hint_plan` library in the fixture session and run the copied file unchanged.
+
 ## Repeat native planning time on an idle host
 
 ```sh

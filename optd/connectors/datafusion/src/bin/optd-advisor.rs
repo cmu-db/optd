@@ -1,6 +1,8 @@
 //! Local, planning-only HTTP adapter. Each submitted query gets a fresh process.
 #[path = "optd-advisor/private_catalogs.rs"]
 mod private_catalogs;
+#[path = "optd-advisor/upload.rs"]
+mod upload;
 use private_catalogs::PrivateCatalog;
 use std::{
     net::SocketAddr,
@@ -30,7 +32,7 @@ use optd_catalog::{
     },
 };
 use optd_datafusion::postgres_advisor::{
-    PlanningSnapshot, PlanningTable, plan_imported_sql, plan_sql,
+    AdvisorError, PlanningOutput, PlanningSnapshot, PlanningTable, plan_imported_sql, plan_sql,
 };
 use sea_orm::Database;
 use serde::{Deserialize, Serialize};
@@ -66,8 +68,13 @@ struct Args {
     /// Public immutable version label for --catalog.
     #[arg(long, requires = "catalog")]
     catalog_version: Option<String>,
-    #[arg(long, hide = true)]
+    /// Accept request-local PostgreSQL 19 JSON exports at /api/optimize/upload.
+    #[arg(long)]
+    allow_catalog_upload: bool,
+    #[arg(long, hide = true, conflicts_with = "upload_worker")]
     worker: bool,
+    #[arg(long, hide = true)]
+    upload_worker: bool,
 }
 
 #[derive(Serialize)]
@@ -226,6 +233,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.worker {
         return worker().await;
     }
+    if args.upload_worker {
+        return upload::worker().await;
+    }
     if !args.bind.ip().is_loopback() {
         return Err("only loopback binding is supported".into());
     }
@@ -248,7 +258,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         slots: slots.clone(),
         history,
     });
-    let app = Router::new()
+    let app = if args.allow_catalog_upload {
+        Router::new().merge(upload::routes())
+    } else {
+        Router::new()
+    };
+    let app = app
         .route(
             "/api/health",
             get(|| async { Json(json!({"status":"ready","planning_only":true})) }),
@@ -270,8 +285,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }))
             }),
         )
-        .route("/api/optimize", post(optimize))
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .route(
+            "/api/optimize",
+            post(optimize).layer(DefaultBodyLimit::max(BODY_LIMIT)),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), local_only))
         .with_state(state);
     eprintln!("planning-only advisor listening on http://{authority}");
@@ -397,6 +414,16 @@ async fn run_worker(
     if let Some(catalog) = private {
         bytes.extend_from_slice(&catalog.bytes);
     }
+    let body = launch_worker("--worker", &bytes, deadline).await?;
+    let status = if body.get("code").is_some() {
+        StatusCode::UNPROCESSABLE_ENTITY
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(body)))
+}
+
+async fn launch_worker(mode: &str, bytes: &[u8], deadline: Instant) -> Result<Value, &'static str> {
     let exe = std::env::current_exe().map_err(|_| "worker_failed")?;
     let mut command = Command::new(exe);
     // Terminal Ctrl-C belongs to the supervisor. Admitted workers drain normally.
@@ -405,20 +432,14 @@ async fn run_worker(
     #[cfg(windows)]
     command.creation_flags(0x00000200); // CREATE_NEW_PROCESS_GROUP
     let child = command
-        .arg("--worker")
+        .arg(mode)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| "worker_failed")?;
-    let body = supervise(child, &bytes, deadline).await?;
-    let status = if body.get("code").is_some() {
-        StatusCode::UNPROCESSABLE_ENTITY
-    } else {
-        StatusCode::OK
-    };
-    Ok((status, Json(body)))
+    supervise(child, bytes, deadline).await
 }
 
 async fn supervise(
@@ -463,9 +484,8 @@ async fn supervise(
     }
 }
 
-async fn worker() -> Result<(), Box<dyn std::error::Error>> {
+async fn read_worker_input(limit: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut bytes = Vec::new();
-    let limit = BODY_LIMIT + 256 + private_catalogs::MAX_BYTES;
     tokio::io::stdin()
         .take((limit + 1) as u64)
         .read_to_end(&mut bytes)
@@ -473,6 +493,11 @@ async fn worker() -> Result<(), Box<dyn std::error::Error>> {
     if bytes.len() > limit {
         return Err("worker input limit".into());
     }
+    Ok(bytes)
+}
+
+async fn worker() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = read_worker_input(BODY_LIMIT + 256 + private_catalogs::MAX_BYTES).await?;
     let mut parts = bytes.splitn(2, |byte| *byte == b'\n');
     let (input, version): (Submission, Option<String>) =
         serde_json::from_slice(parts.next().unwrap())?;
@@ -483,14 +508,21 @@ async fn worker() -> Result<(), Box<dyn std::error::Error>> {
         let dataset = input.dataset().ok_or("unknown dataset")?;
         plan_sql(&dataset.snapshot(), &input.sql).await
     };
-    let bytes = match result {
-        Ok(output) => serde_json::to_vec(&output.response)?,
-        Err(err) => serde_json::to_vec(&json!({"code":err.code,"message":err.message}))?,
-    };
-    let mut stdout = tokio::io::stdout();
-    stdout.write_all(&bytes).await?;
-    stdout.flush().await?;
+    write_worker_output(&plan_json(result)?).await?;
     Ok(())
+}
+
+fn plan_json(result: Result<PlanningOutput, AdvisorError>) -> serde_json::Result<Vec<u8>> {
+    match result {
+        Ok(output) => serde_json::to_vec(&output.response),
+        Err(err) => serde_json::to_vec(&json!({"code":err.code,"message":err.message})),
+    }
+}
+
+async fn write_worker_output(bytes: &[u8]) -> std::io::Result<()> {
+    let mut stdout = tokio::io::stdout();
+    stdout.write_all(bytes).await?;
+    stdout.flush().await
 }
 
 #[cfg(test)]
