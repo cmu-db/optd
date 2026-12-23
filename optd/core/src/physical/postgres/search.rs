@@ -10,8 +10,8 @@ use super::{PgPlanningMetadata, PostgresCostModel, equalities};
 use crate::physical::cost::Invocation;
 use crate::physical::properties::{Delivery, PhysicalProperties, derive_properties};
 use crate::physical::{
-    AggregateMethod, AggregateStage, AggregateStrategy, CostError, CostModel, HashBuild,
-    JoinMethod, NodeEstimate, PlanCost, ScanMethod,
+    AggregateMethod, AggregateStage, AggregateStrategy, CostError, CostModel, CostResult,
+    HashBuild, JoinMethod, NodeEstimate, PlanCost, ScanMethod,
 };
 use crate::{
     AnalysisContext, AnalysisError, AvailableColumns, CardinalityEstimationV1, Column, Execution,
@@ -66,11 +66,55 @@ impl PhysicalPlanner for PostgresPhysicalPlanning {
         analyses: &mut AnalysisContext,
         logical_root: Operator,
     ) -> OptimizeResult<PhysicalDecision> {
+        self.plan_with_model(
+            PostgresCostModel::new(&self.metadata),
+            query,
+            analyses,
+            logical_root,
+        )
+    }
+}
+
+struct EstimatedHeights(PostgresPhysicalPlanning);
+
+impl Pass for EstimatedHeights {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+}
+
+impl PhysicalPlanner for EstimatedHeights {
+    fn plan(
+        &mut self,
+        query: &mut QueryContext,
+        analyses: &mut AnalysisContext,
+        logical_root: Operator,
+    ) -> OptimizeResult<PhysicalDecision> {
+        let model =
+            PostgresCostModel::new(&self.0.metadata).map(PostgresCostModel::with_estimated_heights);
+        self.0.plan_with_model(model, query, analyses, logical_root)
+    }
+}
+
+impl PostgresPhysicalPlanning {
+    /// Permit page-based estimates for missing unique B-tree heights. For
+    /// recosting, also enable [`PostgresCostModel::with_estimated_heights`].
+    pub fn with_estimated_heights(self) -> impl PhysicalPlanner {
+        EstimatedHeights(self)
+    }
+
+    fn plan_with_model(
+        &self,
+        model: CostResult<PostgresCostModel<'_>>,
+        query: &mut QueryContext,
+        analyses: &mut AnalysisContext,
+        logical_root: Operator,
+    ) -> OptimizeResult<PhysicalDecision> {
         let invalid = |error: CostError| OptimizeError::PassError {
             pass: self.name(),
             message: error.to_string(),
         };
-        let model = PostgresCostModel::new(&self.metadata).map_err(invalid)?;
+        let model = model.map_err(invalid)?;
         let workers = self.required.workers_planned.and_then(|n| {
             NonZeroUsize::new(n.get().min(self.metadata.max_parallel_workers_per_gather))
         });

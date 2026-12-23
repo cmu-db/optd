@@ -20,6 +20,13 @@ pub struct PgUniqueBTree {
     pub tree_height: Option<u32>,
 }
 
+/// Source of a probe's descent cost. Estimates never replace catalog data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgTreeHeight {
+    Measured(u32),
+    Estimated(u32),
+}
+
 /// Planner inputs for a PostgreSQL 19 snapshot. Defaults are server defaults,
 /// with no relations. Scans require an explicit entry for their table.
 #[derive(Debug, Clone)]
@@ -69,6 +76,30 @@ impl Default for PgPlanningMetadata {
             parallel_setup_cost: 1000.0,
             parallel_tuple_cost: 0.1,
         }
+    }
+}
+
+impl PgUniqueBTree {
+    pub(super) fn estimated_height(&self, block_size_bytes: u64) -> Option<u32> {
+        if !self.rows.is_finite()
+            || self.rows < 1.0
+            || !(2.0..=f64::from(u32::MAX)).contains(&self.pages)
+            || self.pages.fract() != 0.0
+        {
+            return None;
+        }
+        // Approximate internal fanout at 70% occupancy: 40 bytes of page
+        // overhead and 20 per pivot (tuple header, aligned key, line pointer).
+        let fanout = (block_size_bytes - 40) * 7 / (10 * 20);
+        let mut capacity = 1;
+        let mut height = 0;
+        // Exclude the metapage. Each additional level adds a new root over
+        // fanout subtrees of the previous capacity.
+        while capacity < self.pages as u64 - 1 {
+            capacity = 1 + fanout * capacity;
+            height += 1;
+        }
+        Some(height)
     }
 }
 
@@ -140,6 +171,41 @@ impl PgPlanningMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn height_estimation_requires_whole_pages_and_preserves_measurements() {
+        use PgTreeHeight::{Estimated, Measured};
+        let pg = PgPlanningMetadata::default();
+        let model = super::super::PostgresCostModel::new(&pg).unwrap();
+        let mut index = PgUniqueBTree {
+            column: "id".into(),
+            pages: 16.0,
+            rows: 1024.0,
+            tree_height: None,
+        };
+        assert_eq!(model.probe_height(&index), None);
+        let model = model.with_estimated_heights();
+        for (pages, expected) in [
+            (1.0, None),
+            (1.5, None),
+            (2.0, Some(Estimated(0))),
+            (2.5, None),
+            (287.0, Some(Estimated(1))),
+            (288.0, Some(Estimated(2))),
+            (f64::INFINITY, None),
+        ] {
+            index.pages = pages;
+            assert_eq!(model.probe_height(&index), expected);
+        }
+        index.pages = 16.0;
+        index.rows = 0.0;
+        assert_eq!(model.probe_height(&index), None);
+        index.rows = 1024.0;
+        for height in [0, 3] {
+            index.tree_height = Some(height);
+            assert_eq!(model.probe_height(&index), Some(Measured(height)));
+        }
+    }
 
     #[test]
     fn leader_contribution_disappears_at_four_workers() {

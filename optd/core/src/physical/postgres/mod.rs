@@ -18,7 +18,7 @@ pub mod search;
 
 use crate::{BinaryOp, Expr, ExprData, NaryOp, QueryContext};
 pub use cost::PostgresCostModel;
-pub use metadata::{PgPlanningMetadata, PgRelationStats, PgUniqueBTree};
+pub use metadata::{PgPlanningMetadata, PgRelationStats, PgTreeHeight, PgUniqueBTree};
 
 /// Only equality conjuncts can serve as a hash key. Preserve the original
 /// predicate handle so costing can exclude that one comparison from residuals.
