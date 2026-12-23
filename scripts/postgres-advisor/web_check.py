@@ -204,6 +204,9 @@ def exercise(psql, address, folder, case, catalog, library):
     parallel = check_plan(plan, shape_hints, case.bindings)
     if case.sql != FALLBACK:
         require(not any(parallel.values()), "the serial advisor plan executed with parallelism")
+    if case.sql == SORTED_PROBE:
+        require(plan["Node Type"] == "Sort" and len(plan["Plans"]) == 1, "expected a sort over the probe")
+        check_probe(plan["Plans"][0])
     if case.sql == PROBE:
         check_probe(plan)
         control, enabled_plan, enabled_notes = execute(psql, folder, "contrary-enabled", hinted, library,

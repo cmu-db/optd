@@ -1,7 +1,10 @@
 """Offline checks of the PG19 web probe's upload contract."""
 
 from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import web_check as web
 
@@ -30,6 +33,30 @@ class WebProbeTest(unittest.TestCase):
     def test_sorted_probe_rejects_full_plan_claim(self):
         with self.assertRaisesRegex(ValueError, 'scope'):
             web.checked_hints(self.sorted, dict(physical=FULL, hints=HINTS))
+
+    def exercise_sorted(self, condition, loops):
+        outer = {'Node Type': 'Seq Scan', 'Alias': 'e', 'Relation Name': 'probe_event',
+                 'Parent Relationship': 'Outer', 'Actual Rows': 8, 'Actual Loops': 1}
+        inner = {'Node Type': 'Index Scan', 'Alias': 'l', 'Relation Name': 'probe_lookup',
+                 'Parent Relationship': 'Inner', 'Index Name': 'probe_lookup_pkey',
+                 'Index Cond': condition, 'Actual Loops': loops}
+        join = {'Node Type': 'Nested Loop', 'Plans': [outer, inner]}
+        plan = {'Node Type': 'Sort', 'Plans': [join]}
+        for node in web.walk(plan):
+            node['Parallel Aware'] = False
+        hinted = '/*+ ' + ' '.join(HINTS) + ' */\n' + web.SORTED_PROBE
+        reply = dict(physical=SUBTREE, hints=HINTS, hinted_sql=hinted)
+        with TemporaryDirectory() as tmp, patch('web_check.submit', return_value=reply), \
+                patch('web_check.used_hints', return_value=True), \
+                patch('web_check.execute', return_value=(web.PROBE_ROWS, plan, '')) as execute:
+            web.exercise(None, '', Path(tmp) / 'sorted', replace(self.sorted, expected=web.PROBE_ROWS), b'{}', None)
+            self.assertEqual(execute.call_count, 2)
+
+    def test_sorted_probe_checks_parameterized_index_loops(self):
+        self.exercise_sorted('(l.id = e.lookup_id)', 8)
+        for condition, loops in [('(l.id = 10)', 8), ('(l.id = e.lookup_id)', 1)]:
+            with self.subTest(condition=condition, loops=loops), self.assertRaisesRegex(ValueError, 'outer-key'):
+                self.exercise_sorted(condition, loops)
 
     def test_mismatched_advice(self):
         for case, physical, hints in [
