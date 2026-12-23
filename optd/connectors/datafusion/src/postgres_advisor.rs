@@ -4,7 +4,7 @@ mod heap_pages;
 
 use std::{collections::BTreeSet, ops::ControlFlow, sync::Arc, time::Duration};
 
-pub use crate::postgres_physical::PhysicalAdvice;
+pub use crate::postgres_physical::{PhysicalAdvice, PhysicalAdviceScope};
 use crate::{
     postgres_import::ValidatedImport,
     postgres_physical::{join_hint, scan_hint},
@@ -30,7 +30,7 @@ use datafusion::{
 };
 use optd_core::{
     AnalysisContext, Catalog, JoinType, MemoryCatalog, Operator, OperatorData,
-    OperatorRewriteAdaptor, OptimizerVisualizerNode, OptimizerVisualizerPass,
+    OperatorRewriteAdaptor, OptimizerVisualizerNode, OptimizerVisualizerPass, PhysicalDecision,
     PhysicalPlanningResult, PlannedQuery, QueryContext, Relation, TableRef, TableStatistics,
     optimize::predicate_pushdown::PushFilterThroughScanRename,
     physical::postgres::search::PostgresPhysicalPlanning,
@@ -117,7 +117,8 @@ pub struct PlanningResponse {
     pub warnings: Vec<String>,
 }
 
-/// Owns the optimized IR and its recommendation. A selected physical root stays active.
+/// Owns the optimized IR and its recommendation. A full physical winner stays
+/// active. A join-subtree winner is retained separately from the active logical root.
 pub struct PlanningOutput {
     pub plan: PlannedQuery,
     /// Logical root and terminal decision in the same arena as `plan`.
@@ -346,7 +347,7 @@ async fn plan_request(
     if let Some(mut planner) = planner {
         heap_pages::bind(&mut planner.metadata, &validator.bindings)?;
         manager.add_pass(OperatorRewriteAdaptor::new(PushFilterThroughScanRename));
-        manager.add_physical_planner(planner);
+        manager.add_physical_planner(planner.with_join_subtree_fallback());
     }
     let traces = manager
         .run_with_trace(&mut optimizer)
@@ -360,7 +361,11 @@ async fn plan_request(
         check_deadline(deadline)?;
         let profile = trace.profile;
         // Only the two terminal snapshots share the selected root in this append-only arena.
-        let pass = if let Some(PhysicalAdvice::Selected { plan, .. }) = &advice
+        let pass = if let Some(PhysicalAdvice::Selected {
+            plan,
+            scope: PhysicalAdviceScope::Full,
+            ..
+        }) = &advice
             && trace.query.root() == optimizer.query.root()
         {
             OptimizerVisualizerPass::new(
@@ -387,15 +392,21 @@ async fn plan_request(
         .query
         .root()
         .ok_or_else(|| AdvisorError::new("empty_plan", "optimizer produced no root"))?;
-    warnings.insert(0, if matches!(advice, Some(PhysicalAdvice::Selected { .. })) {
-        "Serial estimates are not timings. Hints request scan and join methods, not exact index conditions, parallelism, aggregate strategy or executor details. Verify the actual PostgreSQL plan.".into()
-    } else {
-        "Only join order is recommended. PostgreSQL chooses access paths and join methods. optd costs do not measure PostgreSQL work or time.".into()
+    warnings.insert(0, match &advice {
+        Some(PhysicalAdvice::Selected { scope: PhysicalAdviceScope::Full, .. }) =>
+            "Serial estimates are not timings. Hints request scan and join methods, not exact index conditions, parallelism, aggregate strategy or executor details. Verify the actual PostgreSQL plan.".into(),
+        Some(PhysicalAdvice::Selected { scope: PhysicalAdviceScope::JoinSubtree { .. }, .. }) =>
+            "Serial estimates cover only the join subtree, not the full query or demand from a LIMIT. PostgreSQL plans the omitted operators. Verify the actual PostgreSQL plan.".into(),
+        _ => "Only join order is recommended. PostgreSQL chooses access paths and join methods. optd costs do not measure PostgreSQL work or time.".into(),
     });
+    let hint_root = match physical.as_ref().map(|result| &result.decision) {
+        Some(PhysicalDecision::SelectedJoinSubtree { cost, .. }) => cost.root(),
+        _ => root,
+    };
     let mut seen = BTreeSet::new();
     let mut hints = Vec::new();
     let join_tree = recover_tree(
-        root,
+        hint_root,
         &optimizer.query,
         None,
         &validator.bindings,

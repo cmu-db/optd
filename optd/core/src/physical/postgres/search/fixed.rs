@@ -1,10 +1,37 @@
 //! Visit the fixed logical tree in input order, requesting complete streams where needed.
 
-use super::{Candidate, Frontier, Invocation, JoinType, ProbeRequest, Search, SearchResult};
+use super::{
+    Candidate, Frontier, Invocation, JoinType, ProbeRequest, Search, SearchError, SearchResult,
+};
 use crate::physical::{CostError, JoinMethod};
 use crate::{AvailableColumns, Join, Operator, OperatorData};
 
 impl Search<'_> {
+    // Only omit an output prefix, never a filter, alias boundary or join input.
+    // The wrapper that caused the full search to fail must be in that prefix.
+    pub(super) fn join_below(&self, mut root: Operator, failed: Operator) -> Option<Operator> {
+        let mut omitted_failure = false;
+        loop {
+            if self.query.subqueries(root).next().is_some() {
+                return None;
+            }
+            let input = match root.get(self.query) {
+                OperatorData::Output(op) => op.input,
+                OperatorData::Projection(op) => op.input,
+                OperatorData::Map(op) => op.input,
+                OperatorData::Aggregation(op) => op.input,
+                OperatorData::Sort(op) => op.input,
+                OperatorData::Limit(op) => op.input,
+                OperatorData::Join(op) if op.join_type == JoinType::Inner && omitted_failure => {
+                    return Some(root);
+                }
+                _ => return None,
+            };
+            omitted_failure |= root == failed;
+            root = input;
+        }
+    }
+
     pub(super) fn complete(
         &mut self,
         logical: Operator,
@@ -39,6 +66,12 @@ impl Search<'_> {
             OperatorData::Aggregation(a) if a.keys.is_empty() => {
                 self.complete(a.input, invocation)?
             }
+            OperatorData::Aggregation(_) | OperatorData::Sort(_) | OperatorData::Limit(_) => {
+                return Err(SearchError::UnsupportedWrapper {
+                    at: logical,
+                    reason: format!("fixed-tree search at {logical}"),
+                });
+            }
             _ => {
                 return Err(
                     CostError::Unsupported(format!("fixed-tree search at {logical}")).into(),
@@ -46,6 +79,15 @@ impl Search<'_> {
             }
         };
         self.wrapper_candidates(logical, inputs, invocation)
+            .map_err(|error| match error {
+                SearchError::Cost(CostError::Unsupported(reason)) => {
+                    SearchError::UnsupportedWrapper {
+                        at: logical,
+                        reason,
+                    }
+                }
+                other => other,
+            })
     }
 
     fn join_inputs(

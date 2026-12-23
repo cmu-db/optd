@@ -82,9 +82,10 @@ The default pipeline stays logical.
 The planner must preserve query semantics, price candidates before pruning, and return the winning
 `PlanCost` and comparison count. It must not change the active root. The manager checks arena
 references, exact estimate coverage, and physical stream properties. These checks cannot prove
-logical equivalence. The manager installs `cost.root()` directly, without adding a logical rewrite
-or pricing the winner again. The next iteration reports `Unchanged` without repeating the search.
-Both iterations appear in profiles and, when tracing, in snapshots.
+logical equivalence. For a full winner, the manager installs `cost.root()` without adding a
+logical rewrite or pricing the winner again. The next iteration reports `Unchanged` without
+repeating the search. Both iterations appear in profiles and trace snapshots. For a join-subtree
+winner, the manager validates its estimates and properties but leaves the full logical root active.
 
 `OptimizerContext::physical_planning()` borrows the logical root and decision.
 `take_physical_planning()` moves the result out before you consume the context. A skip records
@@ -129,8 +130,9 @@ then applies the filter to every candidate.
 Search compares private hash joins on the first eligible column equality with nested loops.
 Both retain the full inner join predicate. Search also handles
 selections, projections, column-reference maps, renames, output markers, and single-stage plain
-`COUNT(*)`, `SUM`, and `MIN` calls supported by the cost model. A filter directly on a scan can
-use a serial, non-covering unique B-tree probe for an exact Boolean, Int32, Int64, or Date32
+`COUNT(*)`, `SUM`, and `MIN` calls supported by the cost model. Filter costing treats a valid
+ISO date string cast to `Date32` as a typed literal without changing the expression. A filter
+directly on a scan can use a serial, non-covering unique B-tree probe for an exact Boolean, Int32, Int64, or Date32
 literal equality conjunct. Search keeps the filter and ignores probes under `OR`, probes without
 a resolved tree height, and repeated probes without sufficient total heap pages. If the heap page,
 index page, or index row estimate is below one, search skips that probe and keeps sequential
@@ -145,8 +147,15 @@ Only the nested loop can supply these bindings. Search does not swap join sides 
 One comparison is one node estimate, including child alternatives and repeated inner searches.
 `comparison_budget` defaults to 2,000,000 and cannot raise that cap. Search stops before the next
 estimate would exceed the limit. It selects the lowest first-execution total, breaking ties by
-enumeration order. Unsupported plans and exhausted budgets yield `PhysicalSkip`, never a partial
-winner. Invalid settings, missing required statistics, and malformed inputs fail the pass.
+enumeration order. By default, an unsupported plan or an exhausted budget yields `PhysicalSkip`.
+Invalid settings, missing required statistics, and malformed inputs fail the pass.
+
+`with_join_subtree_fallback()` opts into advice when an unsupported output wrapper prevents full
+search. Search tries the first inner join under output, projection, map, aggregation, sort, and
+limit operators. The wrapper that failed must be among those omitted. Search does not descend
+through aliases, filters, subqueries, or join inputs to find a smaller winner. Both attempts share
+one comparison budget. `SelectedJoinSubtree` retains the join estimates and the full-root
+unsupported reason, but leaves the full logical root active.
 
 ## DataFusion Pipeline
 
@@ -227,18 +236,23 @@ pages do not contribute. Missing statistics leave the total unknown, not zero or
 The sum belongs to the request: `ValidatedImport::planning_metadata()` still returns no query
 total. For standalone recosting, set `total_table_pages` to the same occurrence sum.
 
-`PlanningOutput.physical` retains the logical root and the terminal decision. A selected plan
-remains active. The response's `physical` field contains `status: selected`, the comparison count
-and the plan formatted with the winning estimates. The trace includes the change and the stable
-iteration, not a second search. `unsupported` and `budget_exhausted` report a reason or limit
-without a physical plan. Errors such as missing required statistics fail the request.
+`PlanningOutput.physical` retains the logical root and the terminal decision. For `status: selected`
+and `scope: full`, the winning physical root stays active. The response includes the comparison
+count and the winning estimates. The trace includes the change and the stable iteration.
 
-The advisor resolves each scan's alias in the active tree against the original SQL occurrences.
-It prefixes one comment with `Leading` for joins and, on selection, `SeqScan`, named `IndexScan`,
-`HashJoin` or `NestLoop` hints. A skip keeps just `Leading` for joins and returns a single-table
-query unchanged. An unsafe hint identifier fails the request. The SQL after the prefix is unchanged.
-Hints do not enforce predicates, aggregate strategy or parallelism. Check the PostgreSQL plan
-before relying on a recommendation.
+The format 2 advisor enables the join-subtree fallback. For `status: selected` and
+`scope: join_subtree`, `physical.plan` and all its costs describe only the retained join subtree.
+They do not price omitted operators or reflect demand from a limit. `root_unsupported_reason`
+explains why the full query was not planned. The active tree and trace remain logical.
+`unsupported` and `budget_exhausted` report a reason or limit without a physical plan. Errors
+such as missing required statistics fail the request.
+
+The advisor resolves each scan against the original SQL occurrences. A retained winner must map
+every occurrence to emit hints. The advisor prefixes one comment with `Leading` for joins and,
+on selection, `SeqScan`, named `IndexScan`, `HashJoin` or `NestLoop` hints. A skip keeps just
+`Leading` for joins and returns a single-table query unchanged. An unsafe hint identifier fails
+the request. The SQL after the prefix is unchanged. The scan and join hints do not enforce
+predicates, aggregate strategy, or parallelism. Check the PostgreSQL plan before relying on them.
 
 #### Local HTTP advisor
 
@@ -291,10 +305,10 @@ The body limit is 32 MiB (33,554,432 bytes), including the JSON wrapper. The dec
 32 KiB (32,768 UTF-8 bytes). The upload shares the two worker slots and takes a slot before reading
 the body. Only the worker parses and validates the export. A non-format-2 catalog is rejected;
 `physical.status: unsupported` still means a valid PG19 request received logical advice only.
-For a selected plan, the upload also emits `Set(max_parallel_workers_per_gather 0)` so that
-`pg_hint_plan` requests serial execution. The registered route does not add this hint. Copy
-`hinted_sql` verbatim. The advisor does not execute it or promise control over every PostgreSQL
-plan node.
+For either selected scope, the upload also emits `Set(max_parallel_workers_per_gather 0)` so
+that `pg_hint_plan` requests serial execution for the statement. The registered route does not
+add this hint. Copy `hinted_sql` verbatim. The advisor does not execute it or promise control
+over every PostgreSQL plan node.
 
 Set `include_plan_dag` to `true` to add `plan_dag` to a successful response. If the advisor
 selects a physical plan, `plan_dag.status` is `selected`. `root_id` identifies the root in `nodes`.
@@ -307,6 +321,9 @@ include `index`. When available, `estimates` contains `rows`, `width` in bytes, 
 `total` in planner cost units, plus `rescan_startup` and `rescan_total` for one subsequent
 invocation. These values come from the selected plan, not a new costing run. No query ran.
 The DAG does not include predicates, expression text, or catalog statistics payloads.
+For a join-subtree winner, `plan_dag.scope` is `join_subtree`. The root and all estimates belong
+to the retained join subtree. The DAG has no nodes or cost estimates for the surrounding logical
+operators. A full winner omits `plan_dag.scope`, as in the original DAG response.
 
 If physical search skips the plan, `plan_dag` is `{"status":"logical_only"}`. Use `physical`
 for the reason and the existing join-order advice. If the graph cannot be projected within
