@@ -282,9 +282,10 @@ never returns or a connection fails to drain.
 
 Start `optd-advisor --allow-catalog-upload` to add `POST /api/optimize/upload`. A pinned
 catalog is not required. Use the same loopback `Host` and `Origin` policy as the registered
-route. Send `Content-Type: application/json` and a JSON object with exactly `sql` and `catalog`.
-`sql` is one SELECT. `catalog` is the PostgreSQL 19 format-2 export object, not a path, a
-JSON string, or a dataset ID. Forward the raw export JSON without a JavaScript number round trip.
+route. Send `Content-Type: application/json` and a JSON object with `sql`, `catalog`, and an
+optional boolean `include_plan_dag`. `sql` is one SELECT. `catalog` is the PostgreSQL 19 format-2
+export object, not a path, a JSON string, or a dataset ID. Forward the raw export JSON without a
+JavaScript number round trip.
 
 The body limit is 32 MiB (33,554,432 bytes), including the JSON wrapper. The decoded SQL limit is
 32 KiB (32,768 UTF-8 bytes). The upload shares the two worker slots and takes a slot before reading
@@ -295,9 +296,27 @@ For a selected plan, the upload also emits `Set(max_parallel_workers_per_gather 
 `hinted_sql` verbatim. The advisor does not execute it or promise control over every PostgreSQL
 plan node.
 
-The response uses the registered route's shape. `catalog_version` is `upload-` followed by the
-SHA-256 of the embedded export object's bytes. Treat responses and exports as private. The
-service does not pin or register uploads, write them to disk, or record upload history. Without
+Set `include_plan_dag` to `true` to add `plan_dag` to a successful response. If the advisor
+selects a physical plan, `plan_dag.status` is `selected`. `root_id` identifies the root in `nodes`.
+Each node has a numeric `id`, an `operator` name, and an ordered `children` array of node IDs.
+A join lists its outer input first. IDs are local to one response, range from 0 to 511, and
+refer to shared inputs by the same ID. Operator names are `output`, `projection`, `map`,
+`filter`, `rename`, `aggregate`, `seq_scan`, `index_scan`, `hash_join`, and `nested_loop`.
+Scan nodes include the SQL `alias`, or the table name for an unaliased scan. Index scans also
+include `index`. When available, `estimates` contains `rows`, `width` in bytes, `startup` and
+`total` in planner cost units, plus `rescan_startup` and `rescan_total` for one subsequent
+invocation. These values come from the selected plan, not a new costing run. No query ran.
+The DAG does not include predicates, expression text, or catalog statistics payloads.
+
+If physical search skips the plan, `plan_dag` is `{"status":"logical_only"}`. Use `physical`
+for the reason and the existing join-order advice. If the graph cannot be projected within
+512 nodes and 64 traversal levels, or has an unsupported shape, `plan_dag` is
+`{"status":"unavailable"}`. Neither status includes graph nodes. Omit `include_plan_dag` or
+set it to `false` to keep the registered route's response shape.
+
+`catalog_version` is `upload-` followed by the SHA-256 of the embedded export object's bytes.
+Treat responses and exports as private. The service does not pin or register uploads, write them
+to disk, or record upload history. Without
 `--allow-catalog-upload`, the route returns 404. See the [PG19 replay](../scripts/postgres-advisor/pg19/README.md#replay-http-upload-advice)
 for a local check against the PostgreSQL executor.
 

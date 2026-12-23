@@ -1,4 +1,6 @@
 //! Opt-in, request-local PostgreSQL exports. Only the worker parses the body.
+mod plan_dag;
+
 use std::sync::Arc;
 
 use axum::{
@@ -9,12 +11,13 @@ use axum::{
     routing::post,
 };
 use optd_catalog::query_history::QueryInstanceId;
-use optd_datafusion::postgres_advisor::{PhysicalAdvice, plan_imported_sql};
-use serde::Deserialize;
+use optd_datafusion::postgres_advisor::{PhysicalAdvice, PlanningResponse, plan_imported_sql};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, timeout};
 
+use self::plan_dag::PlanDag;
 use super::{
     App, BODY_TIMEOUT, Reply, SQL_LIMIT, WORKER_TIMEOUT, error, launch_worker, plan_json,
     private_catalogs, read_worker_input, write_worker_output,
@@ -91,6 +94,15 @@ struct Upload<'a> {
     sql: String,
     #[serde(borrow)]
     catalog: &'a RawValue,
+    #[serde(default)]
+    include_plan_dag: bool,
+}
+
+#[derive(Serialize)]
+struct UploadResponse<'a> {
+    #[serde(flatten)]
+    advice: &'a PlanningResponse,
+    plan_dag: PlanDag<'a>,
 }
 
 pub(super) async fn worker() -> Result<(), Box<dyn std::error::Error>> {
@@ -106,7 +118,12 @@ async fn plan(bytes: &[u8]) -> serde_json::Result<Vec<u8>> {
         Err(err) if err.is_syntax() || err.is_eof() => {
             return reject("invalid_json", "expected valid JSON");
         }
-        _ => return reject("invalid_request", "expected an object with sql and catalog"),
+        _ => {
+            return reject(
+                "invalid_request",
+                "expected sql, catalog, and optional include_plan_dag",
+            );
+        }
     };
     if input.sql.len() > SQL_LIMIT {
         return reject("sql_limit", "SQL exceeds 32 KiB");
@@ -144,5 +161,13 @@ async fn plan(bytes: &[u8]) -> serde_json::Result<Vec<u8>> {
             }
             output
         });
+    if input.include_plan_dag
+        && let Ok(output) = &result
+    {
+        return serde_json::to_vec(&UploadResponse {
+            advice: &output.response,
+            plan_dag: PlanDag::project(output),
+        });
+    }
     plan_json(result)
 }
