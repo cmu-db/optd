@@ -128,7 +128,16 @@ The candidate builders decide which scans, probes and joins to price. They do no
 plan their inputs. For a selection, search prices sequential scans before eligible index probes,
 then applies the filter to every candidate.
 Search compares private hash joins on the first eligible column equality with nested loops.
-Both retain the full inner join predicate. Search also handles
+Both retain the full inner join predicate. Hash sizing and batching use the full build.
+Only the estimated largest equal-key group can trigger the extra skew penalty. For scans
+through selections, projections and renames, costing uses an enforced single-column key,
+a retained PostgreSQL MCV fraction (of all rows, including nulls in the denominator), or
+PG19's histogram-without-MCV estimate of `1 / base rows`. The latter is not a uniqueness
+proof. Filters scale the expected group with the input rows. Without evidence, including
+on joined inputs, the penalty conservatively tests the whole input. These estimates do
+not change logical cardinalities.
+
+Search also handles
 selections, projections, column-reference maps, renames, output markers, and single-stage plain
 `COUNT(*)`, `SUM`, and `MIN` calls supported by the cost model. Filter costing treats a valid
 ISO date string cast to `Date32` as a typed literal without changing the expression. A filter

@@ -1,3 +1,4 @@
+mod hash_skew;
 mod parameterized;
 
 use super::*;

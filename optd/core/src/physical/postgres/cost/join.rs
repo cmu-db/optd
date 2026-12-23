@@ -1,10 +1,45 @@
+use super::super::{PgHashKeyStats, probe::ProbeInput};
 use super::{PostgresCostModel, QualCost, clamp_rows, partial, repeat, upper::aligned};
 use crate::physical::{
     Cost, CostContext, CostError, CostResult, ExecutionCost, HashBuild, InputEstimate, JoinMethod,
 };
-use crate::{CardinalityProfile, EstimateSource, Execution, ExprData, Join, JoinType};
+use crate::{
+    CardinalityProfile, EstimateSource, Execution, Expr, ExprData, Join, JoinType, Operator,
+    OperatorData, QueryContext,
+};
 
 impl PostgresCostModel<'_> {
+    fn hash_frequency(
+        &self,
+        query: &QueryContext,
+        inner: Operator,
+        key: Expr,
+        rows: f64,
+    ) -> Option<f64> {
+        let input = ProbeInput::new(query, inner)?;
+        let column = input.resolve(query, key)?;
+        let OperatorData::Scan(scan) = input.scan.get(query) else {
+            unreachable!()
+        };
+        let name = &column.get(query).name;
+        let pg = self.metadata;
+        if pg
+            .unique_btrees
+            .get(&scan.table)
+            .is_some_and(|indexes| indexes.values().any(|i| i.column == *name))
+        {
+            return Some(1.0 / rows.max(1.0));
+        }
+        match *pg.hash_keys.get(&scan.table)?.get(name)? {
+            PgHashKeyStats::Unique => Some(1.0 / rows.max(1.0)),
+            PgHashKeyStats::MostCommon(frequency) => Some(frequency),
+            PgHashKeyStats::HistogramOnly => {
+                let base_rows = pg.relations.get(&scan.table)?.rows;
+                (base_rows > 0.0).then(|| 1.0 / base_rows.max(1.0))
+            }
+        }
+    }
+
     /// Normal inner joins only. PostgreSQL's early-stop paths require separate
     /// semi/anti match estimates, which are not derivable from output rows.
     pub(super) fn join_cost(
@@ -99,8 +134,9 @@ impl PostgresCostModel<'_> {
                 };
                 let layout = pg.hash_layout(build_rows, inner.width, workers);
                 let buckets = layout.buckets * layout.batches;
-                // estimate_hash_bucket_stats uses 10% for default NDV and
-                // applies no MCV floor without distribution statistics.
+                // PG19 estimate_hash_bucket_stats floors bucket CPU at the
+                // base MCV fraction, assuming filters scale it uniformly.
+                let mcv = self.hash_frequency(query, join.inner, *inner_key, build_rows);
                 if !profile.distinct.value.is_finite() || profile.distinct.value < 0.0 {
                     return Err(CostError::InvalidContext("invalid hash key NDV".into()));
                 }
@@ -109,6 +145,7 @@ impl PostgresCostModel<'_> {
                 } else {
                     1.0 / profile.distinct.value.clamp(1.0, buckets)
                 };
+                let fraction = fraction.max(mcv.unwrap_or(0.0));
                 let comparisons = outer.rows * clamp_rows(inner.rows * fraction) * 0.5;
                 let matches = clamp_rows(clamp_rows(output.rows.value) / divisor);
                 let mut startup = residual.startup
@@ -118,7 +155,7 @@ impl PostgresCostModel<'_> {
                 // final_cost_hashjoin leaves innermcvfreq at one when no
                 // clause supplies a positive frequency. Batching cannot split
                 // a single oversize group, so PostgreSQL adds disable_cost.
-                let largest_group = clamp_rows(inner.rows);
+                let largest_group = clamp_rows(inner.rows * mcv.unwrap_or(1.0));
                 if largest_group * (24.0 + aligned(inner.width))
                     > pg.work_mem_bytes as f64 * pg.hash_mem_multiplier
                 {

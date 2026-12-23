@@ -132,6 +132,31 @@ fn pg19_cost_inputs_respect_qualification_and_unknown_populations() {
 }
 
 #[test]
+fn hash_key_evidence_distinguishes_absent_and_discarded_mcvs() {
+    use optd_core::{TableRef, physical::postgres::PgHashKeyStats};
+    let evidence = |value: &Value| {
+        let metadata = validate(value.clone()).planning_metadata().unwrap();
+        let lookup = |table| metadata.hash_keys.get(&table)?.get("x").copied();
+        let key = lookup(TableRef::bare("t"));
+        assert_eq!(key, lookup(TableRef::partial("public", "t")));
+        key
+    };
+    let mut value = pg19_package();
+    let column = &mut value["relations"][0]["columns"][0];
+    column["null_frac"] = json!(0.7);
+    column["mcv_frequencies"] = json!([0.02, 0.2001]);
+    assert_eq!(evidence(&value), Some(PgHashKeyStats::MostCommon(0.2001)));
+    value["relations"][0]["columns"][0]["mcv_frequencies"] = json!([0.0001, 0.0001]);
+    assert_eq!(evidence(&value), None);
+    let column = &mut value["relations"][0]["columns"][0];
+    column["mcv_frequencies"] = Value::Null;
+    column["mcv_values"] = Value::Null;
+    assert_eq!(evidence(&value), Some(PgHashKeyStats::HistogramOnly));
+    value["relations"][0]["columns"][0]["histogram_bounds"] = Value::Null;
+    assert_eq!(evidence(&value), None);
+}
+
+#[test]
 fn export_version_must_match_the_server_major() {
     for (format, server) in [
         (1, 190000),
