@@ -7,8 +7,11 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const BIN: &str = env!("CARGO_BIN_EXE_optd-advisor");
+const PG19: &str = include_str!("advisor_http/pg19.json");
+const UPLOAD: &str = "/api/optimize/upload";
 
 struct Server {
     process: Child,
@@ -21,7 +24,14 @@ impl Server {
     }
 
     fn with_catalog(history: bool, catalog: Option<&std::path::Path>) -> Self {
+        Self::spawn(history, catalog, false)
+    }
+
+    fn spawn(history: bool, catalog: Option<&std::path::Path>, upload: bool) -> Self {
         let mut command = Command::new(BIN);
+        if upload {
+            command.arg("--allow-catalog-upload");
+        }
         if let Some(path) = catalog {
             command
                 .arg("--catalog")
@@ -45,13 +55,20 @@ impl Server {
     }
 
     fn request(&self, path: &str, body: Option<Value>, host: &str, headers: &str) -> (u16, Value) {
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let body = body.map(|b| b.to_string()).unwrap_or_default();
+        self.raw(&format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{headers}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+    }
+
+    fn raw(&self, request: &str) -> (u16, Value) {
         let mut stream = TcpStream::connect(&self.address).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
-        let method = if body.is_some() { "POST" } else { "GET" };
-        let body = body.map(|b| b.to_string()).unwrap_or_default();
-        write!(stream, "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{headers}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
@@ -69,6 +86,11 @@ impl Server {
 
     fn post(&self, input: Value) -> (u16, Value) {
         self.request("/api/optimize", Some(input), &self.address, "")
+    }
+
+    fn upload(&self, sql: &str, catalog: &str) -> (u16, Value) {
+        let body = format!("{{\"sql\":{},\"catalog\":{}}}", json!(sql), catalog.trim());
+        self.raw(&format!("POST {UPLOAD} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", self.address, body.len()))
     }
 }
 
@@ -231,6 +253,7 @@ fn private_snapshot_is_pinned_across_workers_and_never_applies_to_synthetic_requ
         .collect::<Vec<_>>();
     assert!(hints.contains(&"IndexScan(\"b\" \"T_x\")"), "{hints:?}");
     assert!(hints.contains(&"SeqScan(\"a\")"));
+    assert!(!hints.iter().any(|hint| hint.starts_with("Set(")));
     assert_eq!(
         response["hinted_sql"],
         format!("/*+ {} */\n{sql}", hints.join(" "))
@@ -291,6 +314,162 @@ fn nested_loops_probe_each_occurrence_only_with_measured_height() {
         assert_eq!(tree["outer"]["inner"]["binding"]["occurrence"], 1);
         assert_eq!(tree["inner"]["binding"]["occurrence"], 0);
     }
+}
+
+#[test]
+fn upload_is_opt_in_and_keeps_the_local_origin_guard() {
+    let sql = "SELECT x FROM t";
+    assert_eq!(Server::start(false).upload(sql, PG19).0, 404);
+    let server = Server::spawn(false, None, true);
+    let body = json!({"sql":sql,"catalog":{}});
+    for (host, headers) in [
+        ("example.invalid", ""),
+        (server.address.as_str(), "Origin: http://127.0.0.1:1\r\n"),
+    ] {
+        assert_eq!(
+            server.request(UPLOAD, Some(body.clone()), host, headers).0,
+            403
+        );
+    }
+    let (status, datasets) = server.request("/api/datasets", None, &server.address, "");
+    assert_eq!(status, 200);
+    assert_eq!(datasets["datasets"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn upload_rejects_malformed_duplicate_and_oversized_requests() {
+    let server = Server::spawn(false, None, true);
+    let raw = |media, declared_len, body| {
+        server.raw(&format!(
+        "POST {UPLOAD} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: {media}\r\nContent-Length: {declared_len}\r\n\r\n{body}", server.address
+    ))
+    };
+    const UPLOAD_MAX: usize = 32 * 1024 * 1024;
+    assert_eq!(raw("text/plain", 2, "{}").0, 415);
+    assert_eq!(
+        raw("application/json", 1, "{"),
+        (400, json!({"code":"invalid_request"}))
+    );
+    assert_eq!(raw("application/json", UPLOAD_MAX + 1, "").0, 413);
+    let chunk = " ".repeat(UPLOAD_MAX + 1);
+    let (status, _) = server.raw(&format!(
+        "POST {UPLOAD} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{chunk}\r\n0\r\n\r\n",
+        server.address,
+        chunk.len(),
+    ));
+    assert_eq!(status, 413);
+    for body in [
+        r#"["SELECT x FROM t",{}]"#,
+        r#"{"sql":"s","sql":"t","catalog":{}}"#,
+        r#"{"sql":"s","catalog":{},"catalog":{}}"#,
+        r#"{"sql":"s","catalog":{},"path":"/tmp/catalog.json"}"#,
+    ] {
+        let (status, response) = raw("application/json", body.len(), body);
+        assert_eq!(status, 422, "{response}");
+        assert_eq!(response["code"], "invalid_request");
+    }
+    let duplicate = PG19.replacen(
+        "\"seq_page_cost\": 1",
+        "\"seq_page_cost\": 1, \"seq_page_cost\": 2",
+        1,
+    );
+    for catalog in ["[]", "{}", duplicate.as_str()] {
+        let (status, response) = server.upload("SELECT x FROM t", catalog);
+        assert_eq!(status, 422, "{response}");
+        assert_eq!(response["code"], "invalid_catalog");
+        assert!(response.get("hinted_sql").is_none());
+        assert!(!response.to_string().contains("private_fixture"));
+    }
+    let mut format1: Value = serde_json::from_str(PG19).unwrap();
+    format1["format_version"] = json!(1);
+    format1["source"]["postgres_version"] = json!(170000);
+    format1["settings"]["physical"] = Value::Null;
+    format1["relations"][0]["parallel_workers"] = Value::Null;
+    let index = &mut format1["relations"][0]["indexes"][0];
+    for key in ["immediate", "check_xmin", "measured_height", "size_bytes"] {
+        index[key] = Value::Null;
+    }
+    let (status, response) = server.upload("SELECT x FROM t", &format1.to_string());
+    assert_eq!(status, 422, "{response}");
+    assert_eq!(response["code"], "physical_catalog_required");
+    assert!(response.get("physical").is_none());
+    assert_eq!(server.upload(&"é".repeat(16 * 1024 + 1), PG19).0, 413);
+    // The opt-in does not raise the registered route's 64 KiB cap.
+    let (status, _) = server.post(json!({"dataset_id":"people","sql":"x".repeat(65536)}));
+    assert_eq!(status, 413);
+}
+
+#[test]
+fn uploads_preserve_snapshot_bytes_and_never_register_or_record_them() {
+    let server = Server::spawn(true, None, true);
+    let sql = "-- keep bytes\r\nSELECT a.x FROM t a JOIN t b ON a.x = b.x WHERE b.x = 42;  \n";
+    let (status, result) = server.upload(sql, PG19);
+    assert_eq!(status, 200, "{result}");
+    let version = format!("upload-{:x}", Sha256::digest(PG19.trim().as_bytes()));
+    assert_eq!(result["catalog_version"], version);
+    assert_eq!(result["physical"]["status"], "selected");
+    let hints = result["hints"].as_array().unwrap();
+    assert!(
+        hints
+            .iter()
+            .any(|h| h.as_str().unwrap().starts_with("IndexScan("))
+    );
+    assert_eq!(
+        hints.last().unwrap(),
+        "Set(max_parallel_workers_per_gather 0)"
+    );
+    assert_eq!(
+        result["history"],
+        json!({"enabled":false,"begin_acknowledged":false,"issue":null})
+    );
+    assert_eq!(result["original_sql"], sql);
+    let hints = hints
+        .iter()
+        .map(|h| h.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(result["hinted_sql"], format!("/*+ {hints} */\n{sql}"));
+
+    // Rounding this value through a f64 would incorrectly make it block-aligned.
+    let index_bytes = PG19.rsplit_once("\"size_bytes\":").unwrap();
+    let number_start = index_bytes.1.trim_start();
+    let number_end = number_start.find(|c: char| !c.is_ascii_digit()).unwrap();
+    let unaligned = format!(
+        "{}\"size_bytes\":9007199254740993{}",
+        index_bytes.0,
+        &number_start[number_end..]
+    );
+    assert_eq!(server.upload(sql, &unaligned).1["code"], "invalid_catalog");
+    let aligned = unaligned.replace("9007199254740993", "9007199254740992");
+    assert_eq!(server.upload(sql, &aligned).0, 200);
+
+    let other = PG19.replace("\"t\"", "\"other\"").replacen(
+        '{',
+        &format!("{{{}", " ".repeat(64 * 1024)),
+        1,
+    );
+    let (status, rejected) = server.upload(sql, &other);
+    assert_eq!(status, 422, "{rejected}");
+    assert!(rejected.get("hinted_sql").is_none());
+    let (status, other) = server.upload("SELECT x FROM other", &other);
+    assert_eq!(status, 200, "{other}");
+    assert_ne!(other["catalog_version"], version);
+    let (status, skipped) =
+        server.upload("SELECT a.x FROM t a JOIN t b ON a.x=b.x ORDER BY a.x", PG19);
+    assert_eq!(status, 200, "{skipped}");
+    assert_eq!(skipped["catalog_version"], version);
+    assert_eq!(skipped["physical"]["status"], "unsupported");
+    assert!(skipped["physical"].get("plan").is_none());
+    let [hint] = skipped["hints"].as_array().unwrap().as_slice() else {
+        panic!("{skipped}");
+    };
+    assert!(hint.as_str().unwrap().starts_with("Leading(("));
+    assert_eq!(
+        server.post(json!({"dataset_id":"private","sql":sql})).0,
+        404
+    );
+    let (_, synthetic) = server.post(json!({"dataset_id":"people","sql":"SELECT id FROM person"}));
+    assert_eq!(synthetic["history"]["begin_acknowledged"], true);
 }
 
 #[test]

@@ -261,9 +261,9 @@ and pins the file at startup. It sends those bytes only to private planning work
 Restart to change snapshots. HTTP requests cannot choose files or upload exports. Anyone with
 access to the service can learn schema and statistics through plans, diagnostics and estimates.
 
-The service allows 10 seconds to read a body of at most 64 KiB. The SQL limits above still
-apply. Each request runs in a fresh child process. Two workers can run at once. Further requests
-receive HTTP 503 `busy`. The supervisor limits worker output to 4 MiB and gives the worker eight
+The registered dataset route allows 10 seconds to read a body of at most 64 KiB. The SQL limits
+above still apply. Each request runs in a fresh child process. Two workers can run at once.
+Further requests receive HTTP 503 `busy`. The supervisor limits worker output to 4 MiB and gives the worker eight
 seconds, then kills it and waits up to five seconds for exit, even after a client disconnects.
 A timeout returns HTTP 503 `worker_timeout` only after reaping. Unconfirmed termination returns
 `worker_cleanup_failed` and permanently removes that slot from service. Restart the server to
@@ -277,6 +277,29 @@ replacing or retrying the planning result. Ctrl-C stops acceptance of new connec
 active workers finish within their deadlines. Shutdown waits up to 30 seconds in total for
 connections and workers, including disconnected requests. It exits with an error if a slot
 never returns or a connection fails to drain.
+
+#### Request-local PostgreSQL uploads
+
+Start `optd-advisor --allow-catalog-upload` to add `POST /api/optimize/upload`. A pinned
+catalog is not required. Use the same loopback `Host` and `Origin` policy as the registered
+route. Send `Content-Type: application/json` and a JSON object with exactly `sql` and `catalog`.
+`sql` is one SELECT. `catalog` is the PostgreSQL 19 format-2 export object, not a path, a
+JSON string, or a dataset ID. Forward the raw export JSON without a JavaScript number round trip.
+
+The body limit is 32 MiB (33,554,432 bytes), including the JSON wrapper. The decoded SQL limit is
+32 KiB (32,768 UTF-8 bytes). The upload shares the two worker slots and takes a slot before reading
+the body. Only the worker parses and validates the export. A non-format-2 catalog is rejected;
+`physical.status: unsupported` still means a valid PG19 request received logical advice only.
+For a selected plan, the upload also emits `Set(max_parallel_workers_per_gather 0)` so that
+`pg_hint_plan` requests serial execution. The registered route does not add this hint. Copy
+`hinted_sql` verbatim. The advisor does not execute it or promise control over every PostgreSQL
+plan node.
+
+The response uses the registered route's shape. `catalog_version` is `upload-` followed by the
+SHA-256 of the embedded export object's bytes. Treat responses and exports as private. The
+service does not pin or register uploads, write them to disk, or record upload history. Without
+`--allow-catalog-upload`, the route returns 404. See the [PG19 replay](../scripts/postgres-advisor/pg19/README.md#replay-http-upload-advice)
+for a local check against the PostgreSQL executor.
 
 ## Adding or Changing a Pass
 
