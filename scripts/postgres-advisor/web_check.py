@@ -20,6 +20,9 @@ from pg19 import fixture
 PROBE = "SELECT e.lookup_id, e.payload FROM probe_event e JOIN probe_lookup l " \
         "ON e.lookup_id = l.id WHERE e.batch = 7;"
 PROBE_ROWS = ["10|[SQL NULL]", "10|[SQL NULL]", "10|", "20|twice", "20|twice", "30|once"]
+SORTED_PROBE = PROBE.removesuffix(";") + " ORDER BY e.lookup_id, e.payload;"
+FALLBACK = "SELECT e.lookup_id, e.payload FROM probe_event e JOIN probe_lookup l " \
+           "ON e.lookup_id < l.id WHERE e.batch = 7 AND l.id <= 11 ORDER BY e.lookup_id, e.payload;"
 BINDINGS = {"e": "probe_event", "l": "probe_lookup"}
 SERIAL_HINT = "Set(max_parallel_workers_per_gather 0)"
 EXPLAIN = "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, VERBOSE, SETTINGS, FORMAT JSON) "
@@ -153,25 +156,43 @@ def check_probe(plan):
             "expected a direct outer-key index condition and one inner loop per outer row")
 
 
-def exercise(psql, address, folder, case, catalog, library, *, fallback=False, probe=False):
+def checked_hints(case, reply):
+    hints, physical = reply["hints"], reply["physical"]
+    if case.sql == FALLBACK:
+        arms = variants(case, reply)
+        require(arms["leading"] == hints and arms["fixed"] is None
+                and physical["status"] == "unsupported" and physical.get("reason")
+                and not {"scope", "plan", "root_unsupported_reason"}.intersection(physical),
+                "expected an explicit Leading-only fallback")
+        return hints
+    scope = "join_subtree" if case.sql == SORTED_PROBE else "full"
+    require(physical["status"] == "selected" and physical.get("scope") == scope
+            and physical.get("plan"), f"expected selected advice with scope {scope}")
+    if scope == "join_subtree":
+        reason = physical.get("root_unsupported_reason")
+        require(isinstance(reason, str) and reason and physical["plan"]["kind"] == "join",
+                "expected a retained join and an unsupported root reason")
+    else:
+        require("root_unsupported_reason" not in physical, "unexpected unsupported root")
+    require(hints and hints[-1] == SERIAL_HINT, "selected advice must request serial execution")
+    shape_hints = hints[:-1]
+    if case.sql in (PROBE, SORTED_PROBE):
+        require(shape_hints == ['Leading(("e" "l"))', 'SeqScan("e")',
+                                'IndexScan("l" "probe_lookup_pkey")', 'NestLoop("e" "l")'],
+                "unexpected repeated-key probe hints")
+    else:
+        arms = variants(case, dict(reply, hints=shape_hints))
+        require(arms["fixed"] == shape_hints, "expected complete physical advice")
+    return shape_hints
+
+
+def exercise(psql, address, folder, case, catalog, library):
     folder.mkdir(mode=0o700)
     (folder / "catalog.json").write_bytes(catalog)
     (folder / "original.sql").write_bytes(case.sql.encode())
     reply = submit(address, folder, case.sql, catalog)
+    shape_hints = checked_hints(case, reply)
     hints = reply["hints"]
-    if fallback:
-        shape_hints = hints
-        arms = variants(case, reply)
-        require(arms["leading"] == hints and arms["fixed"] is None
-                and reply["physical"]["status"] == "unsupported"
-                and reply["physical"].get("reason") and "plan" not in reply["physical"],
-                "expected an explicit Leading-only fallback")
-    else:
-        require(hints and hints[-1] == SERIAL_HINT, "selected advice must request serial execution")
-        shape_hints = hints[:-1]
-        arms = variants(case, dict(reply, hints=shape_hints))
-        require(arms["fixed"] == shape_hints and reply["physical"]["plan"],
-                "expected complete physical advice")
     hinted = reply["hinted_sql"]
     require(hinted == "/*+ " + " ".join(hints) + " */\n" + case.sql,
             "returned SQL is not the trusted SELECT plus its allowlisted hint block")
@@ -181,9 +202,9 @@ def exercise(psql, address, folder, case, catalog, library, *, fallback=False, p
     require(Counter(actual) == Counter(baseline) == Counter(case.expected), "result multiset differs")
     require(used_hints(notices, hints), "pg_hint_plan did not report all hints used")
     parallel = check_plan(plan, shape_hints, case.bindings)
-    if not fallback:
+    if case.sql != FALLBACK:
         require(not any(parallel.values()), "the serial advisor plan executed with parallelism")
-    if probe:
+    if case.sql == PROBE:
         check_probe(plan)
         control, enabled_plan, enabled_notes = execute(psql, folder, "contrary-enabled", hinted, library,
                                                        settings=CONTRARY)
@@ -197,7 +218,7 @@ def exercise(psql, address, folder, case, catalog, library, *, fallback=False, p
                 and inspect(ignored_plan, shape_hints, case.bindings)[0],
                 "negative control did not distinguish applied advice from ignored advice")
     save(folder / "verified.json", {"physical": reply["physical"]["status"], "rows": len(actual),
-                                    "parallel": parallel})
+                                    "scope": reply["physical"].get("scope"), "parallel": parallel})
     print(f"Verified {folder.name}", flush=True)
 
 
@@ -236,9 +257,12 @@ def run(args):
                     else:
                         catalog = probe_catalog(psql, output, args.pageinspect)
                         probe = replace(job, sql=PROBE, expected=PROBE_ROWS, bindings=BINDINGS)
-                        exercise(psql, address, output / "probe", probe, catalog, args.library, probe=True)
-                        fallback = replace(probe, sql=PROBE.removesuffix(";") + " ORDER BY e.lookup_id, e.payload;")
-                        exercise(psql, address, output / "fallback", fallback, catalog, args.library, fallback=True)
+                        exercise(psql, address, output / "probe", probe, catalog, args.library)
+                        sorted_probe = replace(probe, sql=SORTED_PROBE)
+                        exercise(psql, address, output / "sorted", sorted_probe, catalog, args.library)
+                        # Only lookup id 11 matches the three events with key 10.
+                        fallback = replace(probe, sql=FALLBACK, expected=["10|[SQL NULL]", "10|[SQL NULL]", "10|"])
+                        exercise(psql, address, output / "fallback", fallback, catalog, args.library)
             finally:
                 save(output / f"{name}-cleanup.json", {"postgres_stopped_and_scratch_removed":
                                                       lifecycle.shutdown_seconds is not None})
