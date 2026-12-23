@@ -22,6 +22,7 @@ SOURCE_RECORD = "optd-fixture-source.json"
 REVISION = "5c839a2a08b9b87a349be97371fac6c5a2873b10"
 PORT = 5432  # This is only the filename suffix in the private socket directory.
 ROLE = "optd_fixture"
+DEFAULT_SCRATCH = Path('/tmp')
 
 
 @dataclass
@@ -145,23 +146,28 @@ def stop(server):
 
 
 @contextmanager
-def cluster(prefix, *, lifecycle=None, client_timeout=None):
+def cluster(prefix, *, lifecycle=None, client_timeout=None, scratch_dir=None):
     """Yield a function that runs trusted local SQL in a new fixture session.
 
     The function takes SQL text and returns unaligned psql records. Do not pass
     advisor-submitted SQL or retain the function after the cluster closes.
     Pass stderr=stream to the function to retain psql notices and errors.
     client_timeout bounds each psql call in seconds, including the identity check.
-    Override it per call with timeout=. On expiry subprocess.run kills and reaps
+    Override it per call with timeout=. Set scratch_dir to a local directory
+    with enough space and a short path for the private Unix socket.
+    On expiry subprocess.run kills and reaps
     only the spawned client. Leave the cluster context to stop its server.
     Pass a Lifecycle to record startup through readiness and shutdown through
     process and scratch-directory cleanup, excluding initdb and workload time.
     """
     local_only()
+    scratch = DEFAULT_SCRATCH.resolve(strict=True) if scratch_dir is None else scratch_dir
+    scratch = external_path(scratch)
+    if ',' in str(scratch):
+        raise ValueError('scratch path must not contain a comma (PostgreSQL socket list separator)')
     bindir = prefix.resolve(strict=True) / "bin"
     require_version(bindir)
-    # Keep the Unix socket path short. Resolve /tmp aliases before checking PGDATA.
-    root = Path(tempfile.mkdtemp(prefix="optd-pg19-", dir="/tmp")).resolve()
+    root = Path(tempfile.mkdtemp(prefix="optd-pg19-", dir=scratch)).resolve()
     server = None
     try:
         data = root / "data"
@@ -169,7 +175,7 @@ def cluster(prefix, *, lifecycle=None, client_timeout=None):
         sock.mkdir(mode=0o700)
         run(bindir / "initdb", "-D", data, "--username", ROLE, "--no-locale",
             "--encoding=UTF8", "--auth-local=trust", "--auth-host=reject",
-            "--no-sync", capture=True)
+            "--no-sync", capture=True, timeout=60)
         connection = ("--host", str(sock), "--port", str(PORT), "--username", ROLE,
                       "--dbname", "postgres")
 

@@ -37,6 +37,37 @@ class FixtureTest(unittest.TestCase):
                         external_path(link / "work")
                     link.unlink()
 
+    def test_default_tmp_alias_resolves_but_explicit_alias_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            alias = root / 'tmp-alias'
+            alias.symlink_to(root, target_is_directory=True)
+            with patch.dict(os.environ, clear=True), patch('fixture.require_version'), \
+                 patch('fixture.DEFAULT_SCRATCH', alias), patch('fixture.tempfile.mkdtemp') as mkdtemp:
+                mkdtemp.side_effect = RuntimeError('reached scratch creation')
+                with self.assertRaisesRegex(RuntimeError, 'reached scratch creation'):
+                    with cluster(root):
+                        self.fail('fixture started')
+                self.assertEqual(mkdtemp.call_args.kwargs['dir'], root.resolve())
+                mkdtemp.reset_mock()
+                with self.assertRaisesRegex(ValueError, 'must not be a symlink'):
+                    with cluster(root, scratch_dir=alias):
+                        self.fail('fixture started')
+                mkdtemp.assert_not_called()
+
+    def test_refuse_comma_in_socket_path_before_creating_scratch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scratch = root / 'not,one,socket'
+            scratch.mkdir()
+            with patch.dict(os.environ, clear=True), patch('fixture.require_version') as version, \
+                 patch('fixture.tempfile.mkdtemp') as mkdtemp:
+                with self.assertRaisesRegex(ValueError, 'must not contain a comma'):
+                    with cluster(root, scratch_dir=scratch):
+                        self.fail('fixture started')
+                version.assert_not_called()
+                mkdtemp.assert_not_called()
+
     def test_cli_rejects_external_host_and_data_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output"
