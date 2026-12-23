@@ -89,6 +89,21 @@ def hint_blocks(notes):
     return blocks
 
 
+def verify_diagnostics(folder, arm, *, hints=None):
+    checksums = {}
+    for name, statement in [('results', 'SELECT'), ('plan', 'EXPLAIN')]:
+        path = folder / f'{arm}.{name}.stderr'
+        raw = path.read_bytes()
+        notes = raw.decode()
+        blocks = hint_blocks(notes)
+        if hints is None:
+            require(not any(blocks), f'disabled control applied hints during {statement}')
+        elif blocks or statement == 'EXPLAIN':
+            require(used_hints(notes, hints), f'upload {statement} did not report the exact applied hints')
+        checksums[path.name] = sha256(raw).hexdigest()
+    return checksums
+
+
 def check_execution(plan):
     for node in walk(plan):
         if node['Node Type'].endswith(' Scan') or node['Node Type'] in JOINS:
@@ -98,14 +113,13 @@ def check_execution(plan):
             require(node.get('Workers Launched') == node['Workers Planned'], 'parallel worker shortfall')
 
 
-def check_directed(plan, shape_hints, hints, notes, bindings):
+def check_directed(plan, shape_hints, hints, bindings):
     missing, _ = inspect(plan, shape_hints, bindings)
     require(not missing, f'executed plan does not match directed hints: {missing}')
     nodes = list(walk(plan))
     aliases = Counter(n['Alias'] for n in nodes if 'Alias' in n)
     require(aliases == Counter(bindings.keys()) and
             all(n.get('Schema') == 'public' for n in nodes if 'Alias' in n), 'unexpected scan bindings')
-    require(hint_blocks(notes) and used_hints(notes, hints), 'pg_hint_plan did not report the exact applied hints')
     if SERIAL_HINT in hints:
         require(not any(n.get('Parallel Aware') or 'Workers Planned' in n or
                         n['Node Type'] in ('Gather', 'Gather Merge') for n in nodes), 'advertised serial plan ran parallel')
@@ -155,7 +169,7 @@ def run_arm(psql, folder, arm, query, library=None, *, enabled=True):
     explain, = json.loads(raw)
     plan = explain['Plan']
     check_execution(plan)
-    return results, plan, notes.read_text()
+    return results, plan
 
 
 def compare(psql, folder, address, verified, evidence):
@@ -177,12 +191,13 @@ def compare(psql, folder, address, verified, evidence):
                     physical_reason=reply['physical'].get('reason'), catalog_version=reply['catalog_version'])
     write_bytes(folder / 'hinted.sql', hinted.encode())
     library = verified.tools['hint_library']
-    native, native_plan, _ = run_arm(psql, folder, 'native', query)
-    uploaded, upload_plan, notes = run_arm(psql, folder, 'upload', hinted, library)
-    check_directed(upload_plan, shape_hints, hints, notes, verified.case.bindings)
-    disabled, disabled_plan, notes = run_arm(psql, folder, 'disabled', hinted, library, enabled=False)
+    native, native_plan = run_arm(psql, folder, 'native', query)
+    uploaded, upload_plan = run_arm(psql, folder, 'upload', hinted, library)
+    evidence['upload']['diagnostics_sha256'] = verify_diagnostics(folder, 'upload', hints=hints)
+    check_directed(upload_plan, shape_hints, hints, verified.case.bindings)
+    disabled, disabled_plan = run_arm(psql, folder, 'disabled', hinted, library, enabled=False)
+    disabled_diagnostics = verify_diagnostics(folder, 'disabled')
     ordered = verified.record['case_id'] == 'q3'
-    require(not any(hint_blocks(notes)), 'disabled control applied hints')
     require(same_results(native, uploaded, ordered=ordered), 'upload typed results differ from native')
     require(same_results(native, disabled, ordered=ordered), 'disabled typed results differ from native')
     columns, rows = native
@@ -191,4 +206,5 @@ def compare(psql, folder, address, verified, evidence):
     evidence['plans'] = {arm: digest(folder / f'{arm}.plan.json') for arm in ('native', 'upload', 'disabled')}
     evidence['upload_shape_matches_native'] = shape(upload_plan) == shape(native_plan)
     evidence['disabled_control'] = {'results_equal': True, 'hints_used': False,
+                                    'diagnostics_sha256': disabled_diagnostics,
                                     'shape_matches_upload': shape(disabled_plan) == shape(upload_plan)}

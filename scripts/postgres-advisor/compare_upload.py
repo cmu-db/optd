@@ -72,11 +72,15 @@ def run(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('--pack', required=True, choices=PACKS)
-    parser.add_argument('--case', required=True, help='one exact canonical query ID in the pack')
+    parser.add_argument('--pack', required=True, choices=PACKS, action='append')
+    parser.add_argument('--case', required=True, action='append', help='one exact canonical query ID in the pack')
     parser.add_argument('--output', required=True, type=Path, help='new absolute path in a private directory')
     parser.add_argument('--execute', action='store_true', help='run replay after verifying approved inputs')
     args = parser.parse_args(argv)
+    if len(args.pack) != 1 or len(args.case) != 1:
+        parser.error('--pack and --case must each appear exactly once')
+    args.pack, = args.pack
+    args.case, = args.case
     if args.case not in QUERIES[PACKS[args.pack][0]]:
         parser.error('case must be one of the exact canonical query IDs for this pack')
 

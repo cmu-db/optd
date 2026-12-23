@@ -35,8 +35,10 @@ python3 -B scripts/postgres-advisor/compare_upload.py \
   --pack tpch-sf0.1 --case q3 --output "$work/dry-q3"
 ```
 
-Inspect `workload.json`. The dry check hashes the inputs and runs read-only Git checks. It starts neither PostgreSQL nor the advisor.
+Pass `--pack` and `--case` exactly once. Inspect `workload.json`. The dry check hashes the inputs and runs read-only Git checks. It starts neither PostgreSQL nor the advisor.
 
 After separate approval for live replay, use `--execute` and a new output path. The runner reloads the verified data into a disposable Unix-socket-only cluster. It submits the exact saved catalog and SQL to a separate loopback-only advisor. A pre-hinted upload must fail with HTTP 422. The native, advised, and disabled-hint arms must return equal column names, types, and rows. The runner preserves duplicates and NULLs, and compares Q3 in order. The executed upload plan must use the requested directed joins and scans. A requested index must use a forward condition on the approved primary key. An inner nested-loop probe must reference its outer input. An unexecuted scan or join, missing workers, or a failed control rejects the case.
 
-Keep the output private. The raw plans and HTTP bodies can contain sampled values, queries, and predicates. `evidence.json` records the result digest, plan and request digests, and verified cleanup. A failed check or catchable interruption leaves a failed or interrupted receipt. Do not treat an unfinished receipt as a pass.
+The runner checks hint notices from both the SELECT and EXPLAIN sessions. The advised EXPLAIN must report the exact hints. A SELECT log may be empty, but any hint notices it contains must agree. The disabled control rejects used hints and ambiguous notices in either session. Missing logs fail the check.
+
+Keep the output private. The raw plans and HTTP bodies can contain sampled values, queries, and predicates. `evidence.json` records result, plan, request, and diagnostic log digests, plus verified cleanup. A failed check or catchable interruption leaves a failed or interrupted receipt. Do not treat an unfinished receipt as a pass.

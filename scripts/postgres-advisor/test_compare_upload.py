@@ -76,7 +76,8 @@ class ComparisonTest(unittest.TestCase):
         else:
             parquet = self.source / case.suite / case.revision
             generator = None
-            self.counts = dict.fromkeys(case.keys, 10)
+            self.counts = (dict(zip(sorted(case.keys), TPCH_COUNTS['0.1'])) if case.suite == 'tpch'
+                           else dict.fromkeys(case.keys, 10))
         parquet.mkdir(parents=True)
         self.parquet = parquet
         for table in case.keys:
@@ -276,6 +277,7 @@ class ComparisonTest(unittest.TestCase):
         uses_library = sql.startswith('LOAD ')
         if uses_library:
             self.assertTrue(sql.startswith(f"LOAD '{self.roles_path['hint_library']}';"))
+            self.assertIn('pg_hint_plan.debug_print=on;', sql)
         arm = 'upload' if enabled else 'disabled' if uses_library else 'native'
         query = self.hinted if uses_library else self.sql
         self.assertTrue(sql.endswith(query + '\nROLLBACK;\n'))
@@ -287,7 +289,10 @@ class ComparisonTest(unittest.TestCase):
                 change = self.changes.get('plan')
                 if change:
                     change(plan)
-            if enabled or (arm == 'disabled' and self.changes.get('disabled_applied')):
+            if arm == 'disabled' and self.changes.get('missing_disabled_select'):
+                (Path(stderr.name).parent / 'disabled.results.stderr').unlink()
+            if (enabled and not self.changes.get('empty_upload_explain')) or (
+                    arm == 'disabled' and self.changes.get('disabled_applied')):
                 stderr.write(('pg_hint_plan:\nused hint:\n' + '\n'.join(h.replace('"', '') for h in self.hints)
                               + '\nnot used hint:\nduplication hint:\nerror hint:\n').encode())
             elif arm == 'disabled' and self.changes.get('disabled_bad_notice'):
@@ -295,6 +300,13 @@ class ComparisonTest(unittest.TestCase):
             return [json.dumps([{'Plan': plan}]).encode()]
         self.calls.append(arm + ' results')
         self.assertIn(query.removesuffix(';') + '\n\\gdesc\n', sql)
+        select_notice = self.changes.get(f'{arm}_select_notice')
+        if select_notice == 'matching':
+            stderr.write(('psql:<stdin>:19: NOTICE:  pg_hint_plan:\nused hint:\n'
+                          + '\n'.join(h.replace('"', '') for h in self.hints)
+                          + '\nnot used hint:\nduplication hint:\nerror hint:\n\n').encode())
+        elif select_notice:
+            stderr.write(select_notice)
         marker = re.search(r"SELECT '(columns_[0-9a-f]+)'", sql)[1].encode()
         null = re.search(r"\\pset null '(null_[0-9a-f]+)'", sql)[1].encode()
         rows = [null + b'\x1f1.00', null + b'\x1f1.0', b'\x1f2.000']
@@ -375,12 +387,43 @@ class ComparisonTest(unittest.TestCase):
                 self.rejects('unrecognized arguments', 'unused', option, status=2)
         self.assertEqual(self.calls, [])
 
+    def test_repeated_pack_or_case_does_not_reach_runner(self):
+        for selector in (('--case', 'q14'), ('--case=q3',), ('--pack', 'tpch-sf0.1'), ('--pack=tpch-sf1',)):
+            with self.subTest(selector=selector), patch('compare_upload.run', return_value=0) as run:
+                output = self.rejects('exactly once', 'repeated', '--execute', *selector, status=2)
+                run.assert_not_called()
+                self.assertFalse(output.exists())
+
+    def test_disabled_select_notice_rejects_the_case(self):
+        self.make_pack('tpch-sf0.1', 'q3')
+        for pack, query in (('tpch-sf0.1', 'q3'), ('job-imdb', '1a')):
+            with self.subTest(pack=pack):
+                if pack == 'job-imdb':
+                    self.make_pack(pack, query)
+                self.changes = {'disabled_select_notice': 'matching'}
+                name = f'disabled-select-{query}'
+                with redirect_stderr(StringIO()) as stderr:
+                    try:
+                        self.invoke(name, '--execute')
+                    except SystemExit as error:
+                        self.assertEqual(error.code, 1)
+                    else:
+                        receipt = json.loads((self.root / name / 'evidence.json').read_bytes())
+                        self.fail(f'{pack}/{query} accepted SELECT hint use: status={receipt["status"]}, '
+                                  f'hints_used={receipt["disabled_control"]["hints_used"]}')
+                self.assertIn('disabled control applied hints', stderr.getvalue())
+                output = self.root / name
+                self.assertIn('used hint:', (output / 'disabled.results.stderr').read_text())
+                self.assertEqual((output / 'disabled.plan.stderr').read_bytes(), b'')
+                self.assertEqual(json.loads((output / 'evidence.json').read_bytes())['status'], 'failed')
+
     def test_canonical_fallback_and_full_replay(self):
         for pack, query, scope in (('tpch-sf1', 'q3', 'leading_only'), ('job-imdb', '1a', 'full')):
             with self.subTest(pack=pack):
                 if query == '1a':
                     self.make_pack(pack, query)
                     self.changes['rows'] = lambda rows: rows[::-1]
+                    self.changes['upload_select_notice'] = 'matching'
                 self.calls.clear()
                 out = self.invoke(query, '--execute')
                 evidence = json.loads((out / 'evidence.json').read_bytes())
@@ -389,11 +432,34 @@ class ComparisonTest(unittest.TestCase):
                 self.assertEqual(evidence['results']['rows'], 3)
                 self.assertEqual(evidence['results']['ordered'], query == 'q3')
                 self.assertFalse(evidence['disabled_control']['hints_used'])
+                for arm, key in [('upload', 'upload'), ('disabled', 'disabled_control')]:
+                    self.assertEqual(evidence[key]['diagnostics_sha256'], {
+                        f'{arm}.{phase}.stderr': digest(out / f'{arm}.{phase}.stderr')
+                        for phase in ('results', 'plan')
+                    })
                 self.assertEqual((out / 'catalog.json').read_bytes(), self.catalog)
                 self.assertEqual((out / 'original.sql').read_bytes(), self.sql.encode())
                 self.assertLess(self.calls.index('reload counts'), self.calls.index('negative HTTP'))
                 self.assertEqual(self.calls[-2:], ['advisor stop', 'postgres stop'])
                 self.assertTrue(evidence['postgres_stopped_and_scratch_removed'] and evidence['advisor_stopped'])
+
+    def test_rejects_missing_or_contradictory_hint_diagnostics(self):
+        incomplete = b'psql:<stdin>:19: NOTICE:  pg_hint_plan:\nused hint:\n'
+        conflicting = incomplete + b'Leading((orders customer))\nnot used hint:\nduplication hint:\nerror hint:\n\n'
+        for i, (changes, reason) in enumerate([
+            ({'disabled_select_notice': incomplete}, 'ambiguous hint diagnostics'),
+            ({'missing_disabled_select': True}, 'disabled.results.stderr'),
+            ({'upload_select_notice': incomplete}, 'ambiguous hint diagnostics'),
+            ({'upload_select_notice': conflicting}, 'upload SELECT did not report the exact applied hints'),
+            ({'empty_upload_explain': True}, 'upload EXPLAIN did not report the exact applied hints'),
+        ]):
+            with self.subTest(reason=reason, changes=changes):
+                self.changes = changes
+                output = self.rejects(reason, f'bad-diagnostics-{i}', '--execute')
+                evidence = json.loads((output / 'evidence.json').read_bytes())
+                self.assertEqual(evidence['status'], 'failed')
+                self.assertNotIn('disabled_control', evidence)
+                self.assertEqual(self.calls[-2:], ['advisor stop', 'postgres stop'])
 
     def test_mock_replay_rejects_wrong_scope_sql_results_and_control(self):
         for i, (changes, message) in enumerate([
