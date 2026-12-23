@@ -8,7 +8,7 @@ mod join;
 mod tests;
 mod upper;
 
-use super::{PgPlanningMetadata, PgRelationStats};
+use super::{PgPlanningMetadata, PgRelationStats, PgTreeHeight, PgUniqueBTree};
 use crate::physical::{
     AggregateStage, Cost, CostContext, CostError, CostModel, CostResult, ExecutionCost,
     InputEstimate, ScanMethod,
@@ -23,8 +23,8 @@ use std::num::NonZeroUsize;
 /// ordinary inner nested loops and single-key inner hash joins, full sorts,
 /// `COUNT(*)`, `SUM(int2/int4)`, plain integer or text `MIN` and both gather
 /// methods. Unsupported methods return [`CostError::Unsupported`]. B-tree
-/// probes need a measured tree height. Repeated probes also need the query's
-/// total heap pages. The model does not infer either.
+/// probes require a measured height unless the caller explicitly enables
+/// estimation. Repeated probes still require the query's total heap pages.
 ///
 /// Join costs use the supplied logical cardinality, not PostgreSQL's separate
 /// semi/anti or unique-inner match statistics. A partial group count assumes
@@ -32,6 +32,7 @@ use std::num::NonZeroUsize;
 #[derive(Debug, Clone, Copy)]
 pub struct PostgresCostModel<'a> {
     metadata: &'a PgPlanningMetadata,
+    estimate_missing_heights: bool,
 }
 
 impl<'a> PostgresCostModel<'a> {
@@ -39,7 +40,31 @@ impl<'a> PostgresCostModel<'a> {
     /// Invalid settings and negative or nonfinite sizes return [`CostError::InvalidContext`].
     pub fn new(metadata: &'a PgPlanningMetadata) -> CostResult<Self> {
         metadata.validate()?;
-        Ok(Self { metadata })
+        Ok(Self {
+            metadata,
+            estimate_missing_heights: false,
+        })
+    }
+
+    /// Allow page-based estimates when a unique B-tree lacks a measured height.
+    #[must_use]
+    pub fn with_estimated_heights(mut self) -> Self {
+        self.estimate_missing_heights = true;
+        self
+    }
+
+    /// Resolve the descent height without changing the snapshot. A measured
+    /// leaf level (zero) wins even when estimates are enabled.
+    pub fn probe_height(&self, index: &PgUniqueBTree) -> Option<PgTreeHeight> {
+        if let Some(height) = index.tree_height {
+            return Some(PgTreeHeight::Measured(height));
+        }
+        if !self.estimate_missing_heights {
+            return None;
+        }
+        index
+            .estimated_height(self.metadata.block_size_bytes)
+            .map(PgTreeHeight::Estimated)
     }
 
     /// The cost parameters and relation estimates pinned for this model.

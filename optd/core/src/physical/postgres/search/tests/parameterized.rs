@@ -11,12 +11,15 @@ fn eq(q: &mut QueryContext, left: Column, right: Column) -> Expr {
 
 #[test]
 fn direct_probe_uses_the_outer_loop_count_and_only_competes_with_known_storage() {
-    for (rows, height, pages, expected) in [
-        (1, Some(0), None, true),
-        (64, Some(1), Some(2596.0), true),
-        (64, Some(1), None, false),
-        (64, Some(1), Some(1.0), false),
-        (1, None, None, false),
+    for (rows, height, pages, estimate, expected) in [
+        (1, Some(0), None, false, true),
+        (64, Some(1), Some(2596.0), false, true),
+        (64, Some(1), None, false, false),
+        (64, Some(1), Some(1.0), false, false),
+        (1, None, None, false, false),
+        (64, None, Some(2596.0), true, true),
+        (64, None, None, true, false),
+        (64, None, Some(1.0), true, false),
     ] {
         let (mut ctx, outer, left, mut pg) = items(rows);
         add_index(&mut pg, height);
@@ -27,7 +30,8 @@ fn direct_probe_uses_the_outer_loop_count_and_only_competes_with_known_storage()
         let on = eq(q, left, right);
         let root = joined(q, outer, inner, on);
         q.set_root(root);
-        let (cost, count) = select(&mut ctx, &pg, RequiredProperties::default());
+        let (cost, count) =
+            select_with_policy(&mut ctx, &pg, RequiredProperties::default(), estimate);
         assert_eq!(count, if expected { 7 } else { 5 });
         let OperatorData::Join(join) = cost.root().get(&ctx.query) else {
             panic!()

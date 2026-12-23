@@ -137,7 +137,8 @@ impl PostgresCostModel<'_> {
                 "invalid B-tree key or size".into(),
             ));
         }
-        let height = index.tree_height.ok_or_else(|| {
+        use super::super::PgTreeHeight::{Estimated, Measured};
+        let (Measured(height) | Estimated(height)) = self.probe_height(index).ok_or_else(|| {
             CostError::InvalidContext("B-tree height is not in the catalog export".into())
         })?;
         let startup =

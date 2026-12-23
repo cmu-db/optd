@@ -88,6 +88,17 @@ fn unique_probe_requires_height_and_charges_only_residual_checks() {
         price(&metadata, &context),
         Err(CostError::InvalidContext(_))
     ));
+    let estimate = |metadata: &PgPlanningMetadata, context: &CostContext<'_>| {
+        PostgresCostModel::new(metadata)?
+            .with_estimated_heights()
+            .estimate(exact.get(&query), &[], &full, context)
+    };
+    let mut unknown = metadata.clone();
+    assert_cost(
+        estimate(&unknown, &context).unwrap().cost.first,
+        0.275,
+        8.2925,
+    );
     metadata
         .unique_btrees
         .get_mut(&table)
@@ -108,6 +119,10 @@ fn unique_probe_requires_height_and_charges_only_residual_checks() {
     ));
     metadata.total_table_pages = Some(64.0);
     let cached = price(&metadata, &repeated).unwrap();
+    assert!(estimate(&unknown, &repeated).is_err());
+    unknown.total_table_pages = metadata.total_table_pages;
+    assert_eq!(estimate(&unknown, &repeated).unwrap().cost, cached.cost);
+    assert!(price(&unknown, &repeated).is_err());
     assert_cost(cached.cost.first, 0.275, 0.6125);
     assert_eq!(cached.cost.first, cached.cost.rescan);
     let model = PostgresCostModel::new(&metadata).unwrap();

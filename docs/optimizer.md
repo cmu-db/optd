@@ -132,7 +132,7 @@ selections, projections, column-reference maps, renames, output markers, and sin
 `COUNT(*)`, `SUM`, and `MIN` calls supported by the cost model. A filter directly on a scan can
 use a serial, non-covering unique B-tree probe for an exact Boolean, Int32, Int64, or Date32
 literal equality conjunct. Search keeps the filter and ignores probes under `OR`, probes without
-a measured tree height, and repeated probes without sufficient total heap pages. If the heap page,
+a resolved tree height, and repeated probes without sufficient total heap pages. If the heap page,
 index page, or index row estimate is below one, search skips that probe and keeps sequential
 scans available.
 
@@ -211,7 +211,15 @@ by `postgres_import::validate_bundle`. Format 1 stays logical. Format 2 adds two
 pass manager after join ordering. `PushFilterThroughScanRename` moves a filter through a table
 alias using its column map, leaving the alias in place above the filter. This exposes an equality
 on a scan to the existing serial [fixed-tree search](#postgresql-fixed-tree-search). An unknown
-index height excludes that probe, not the sequential scan.
+index height excludes that probe, not the sequential scan, by default.
+
+Core callers can opt in with `PostgresPhysicalPlanning::with_estimated_heights()` before
+registration. For standalone costing or recosting the selected tree, use
+`PostgresCostModel::new(&metadata)?.with_estimated_heights()`. The model's `probe_height`
+reports measured or estimated levels without changing the catalog. Measurements, including zero, always win. The estimate assumes a balanced tree,
+one metapage and 70% full internal pages with 20-byte pivots. It needs positive index rows
+and at least two whole index pages. Sparse or bloated indexes can have a different fastlevel.
+The offline advisor does not enable this option.
 
 After binding, the format 2 advisor sums heap pages once per table occurrence for repeated
 probe costing. A self-join counts both aliases. Unused tables, alternate catalog names and index

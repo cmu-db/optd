@@ -52,12 +52,26 @@ fn run(
     pg: &PgPlanningMetadata,
     required: RequiredProperties,
 ) -> OptimizeResult<PhysicalDecision> {
+    run_with_policy(ctx, pg, required, false)
+}
+
+fn run_with_policy(
+    ctx: &mut OptimizerContext,
+    pg: &PgPlanningMetadata,
+    required: RequiredProperties,
+    estimate: bool,
+) -> OptimizeResult<PhysicalDecision> {
     let logical = ctx.query.root().unwrap();
     let mut manager = PassManager::new();
-    manager.add_physical_planner(PostgresPhysicalPlanning {
+    let planner = PostgresPhysicalPlanning {
         metadata: pg.clone(),
         required,
-    });
+    };
+    if estimate {
+        manager.add_physical_planner(planner.with_estimated_heights());
+    } else {
+        manager.add_physical_planner(planner);
+    }
     let trace = manager.run_with_trace(ctx)?;
     let result = ctx.take_physical_planning().unwrap();
     assert_eq!(result.logical_root, logical);
@@ -72,10 +86,11 @@ fn run(
             assert!(trace.iter().all(|t| t.query.root() == Some(cost.root())));
             let plan =
                 crate::PlannedQuery::new(ctx.query.clone(), Arc::clone(ctx.analyses.catalog()));
-            let recost = PostgresCostModel::new(pg)
-                .unwrap()
-                .cost_plan(&plan, cost.root())
-                .unwrap();
+            let mut model = PostgresCostModel::new(pg).unwrap();
+            if estimate {
+                model = model.with_estimated_heights();
+            }
+            let recost = model.cost_plan(&plan, cost.root()).unwrap();
             assert_eq!(cost, &recost);
         }
         PhysicalDecision::Skipped(_) => {
@@ -91,7 +106,16 @@ fn select(
     pg: &PgPlanningMetadata,
     required: RequiredProperties,
 ) -> (PlanCost, usize) {
-    let decision = run(ctx, pg, required).unwrap();
+    select_with_policy(ctx, pg, required, false)
+}
+
+fn select_with_policy(
+    ctx: &mut OptimizerContext,
+    pg: &PgPlanningMetadata,
+    required: RequiredProperties,
+    estimate: bool,
+) -> (PlanCost, usize) {
+    let decision = run_with_policy(ctx, pg, required, estimate).unwrap();
     let PhysicalDecision::Selected { cost, comparisons } = decision else {
         panic!("expected a winner, got {decision:?}")
     };
@@ -383,6 +407,29 @@ fn add_index(pg: &mut PgPlanningMetadata, height: Option<u32>) {
     pg.unique_btrees.insert(
         TableRef::bare("items"),
         [("items_pkey".into(), index)].into(),
+    );
+}
+
+#[test]
+fn estimated_literal_probe_matches_measured_cost_without_changing_the_catalog() {
+    let (mut ctx, scan, id, mut pg) = items(1024);
+    let predicate = equality(&mut ctx.query, id, ScalarValue::Int32(42));
+    let root = filter(&mut ctx.query, scan, predicate);
+    ctx.query.set_root(root);
+    add_index(&mut pg, Some(1));
+    let (measured, _) = select(&mut ctx, &pg, RequiredProperties::default());
+    ctx.query.set_root(root);
+    add_index(&mut pg, None);
+    let (estimated, comparisons) =
+        select_with_policy(&mut ctx, &pg, RequiredProperties::default(), true);
+    assert_eq!(comparisons, 4);
+    assert_eq!(
+        measured.get(measured.root()).unwrap().cost,
+        estimated.get(estimated.root()).unwrap().cost
+    );
+    assert_eq!(
+        pg.unique_btrees[&TableRef::bare("items")]["items_pkey"].tree_height,
+        None
     );
 }
 

@@ -79,10 +79,10 @@ impl Search<'_> {
         for (clause, key, value, column) in bounds {
             let mut bound = None;
             for (name, index) in indexes {
-                if index.tree_height.is_none()
+                if index.column != column.get(self.query).name
                     || index.pages < 1.0
                     || index.rows < 1.0
-                    || index.column != column.get(self.query).name
+                    || model.probe_height(index).is_none()
                 {
                     continue;
                 }
