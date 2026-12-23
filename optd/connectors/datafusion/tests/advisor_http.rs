@@ -238,7 +238,7 @@ async fn registered_replay_records_actual_selection_and_leaves_upload_stateless_
             request_id(&upload),
         )
     };
-    let (later, skipped) = {
+    let (later, skipped, subtree) = {
         let server =
             Server::spawn_with_history_db(false, Some(&catalog), true, Some(&history_path));
         let (status, response) = server.post(input);
@@ -247,7 +247,11 @@ async fn registered_replay_records_actual_selection_and_leaves_upload_stateless_
             server.post(json!({"dataset_id":"private","sql":"SELECT x FROM t ORDER BY x"}));
         assert_eq!(status, 200, "{skipped}");
         assert_eq!(skipped["physical"]["status"], "unsupported");
-        (request_id(&response), request_id(&skipped))
+        let sorted = "SELECT a.x FROM t a JOIN t b ON a.x = b.x ORDER BY a.x";
+        let (status, subtree) = server.post(json!({"dataset_id":"private","sql":sorted}));
+        assert_eq!(status, 200, "{subtree}");
+        assert_eq!(subtree["physical"]["scope"], "join_subtree");
+        (request_id(&response), request_id(&skipped), subtree)
     };
     let db = reopen_history(&history_path).await;
     let store = QueryHistoryStore::new(db);
@@ -260,7 +264,7 @@ async fn registered_replay_records_actual_selection_and_leaves_upload_stateless_
             .iter()
             .map(|row| row.instance_id)
             .collect::<Vec<_>>(),
-        [id, rejected, later, skipped]
+        [id, rejected, later, skipped, request_id(&subtree)]
     );
     assert!(
         instances
@@ -346,6 +350,29 @@ async fn registered_replay_records_actual_selection_and_leaves_upload_stateless_
             }
         }
     ));
+    let finish = store
+        .list_events(request_id(&subtree), Some(0), 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let WorkloadEventKind::Finish {
+        outcome: WorkloadOutcome::Planned { plan, .. },
+    } = finish.event
+    else {
+        panic!("missing subtree summary")
+    };
+    assert_eq!(
+        plan.physical,
+        PhysicalSummary::SelectedJoinSubtree {
+            comparisons: subtree["physical"]["comparisons"].as_u64().unwrap() as usize,
+            methods: vec![
+                PlanMethod::HashJoin,
+                PlanMethod::SequentialScan,
+                PlanMethod::SequentialScan
+            ],
+        }
+    );
     let stored = std::fs::read(&history_path).unwrap();
     let stored = String::from_utf8_lossy(&stored);
     for sensitive in [

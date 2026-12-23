@@ -220,6 +220,11 @@ pub(super) fn summarize(result: &Result<PlanningOutput, AdvisorError>) -> Worklo
             };
         }
     };
+    let methods = |root| {
+        let mut methods = Vec::new();
+        collect_methods(&output.plan.query, root, &mut methods);
+        methods
+    };
     let physical = match output.physical.as_ref().map(|physical| &physical.decision) {
         None => PhysicalSummary::NotRequested,
         Some(PhysicalDecision::Skipped(PhysicalSkip::BudgetExhausted { limit })) => {
@@ -228,14 +233,16 @@ pub(super) fn summarize(result: &Result<PlanningOutput, AdvisorError>) -> Worklo
         Some(PhysicalDecision::Skipped(PhysicalSkip::Unsupported(_))) => {
             PhysicalSummary::Unsupported
         }
-        Some(PhysicalDecision::Selected { cost, comparisons }) => {
-            let mut methods = Vec::new();
-            collect_methods(&output.plan.query, cost.root(), &mut methods);
-            PhysicalSummary::Selected {
-                comparisons: *comparisons,
-                methods,
-            }
-        }
+        Some(PhysicalDecision::Selected { cost, comparisons }) => PhysicalSummary::Selected {
+            comparisons: *comparisons,
+            methods: methods(cost.root()),
+        },
+        Some(PhysicalDecision::SelectedJoinSubtree {
+            cost, comparisons, ..
+        }) => PhysicalSummary::SelectedJoinSubtree {
+            comparisons: *comparisons,
+            methods: methods(cost.root()),
+        },
     };
     WorkloadOutcome::Planned {
         plan: PlanSummary {

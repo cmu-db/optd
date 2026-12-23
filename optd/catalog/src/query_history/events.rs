@@ -141,6 +141,11 @@ pub enum PhysicalSummary {
         comparisons: usize,
         methods: Vec<PlanMethod>,
     },
+    /// Only the retained join subtree was selected, not the full plan.
+    SelectedJoinSubtree {
+        comparisons: usize,
+        methods: Vec<PlanMethod>,
+    },
     Unsupported,
     BudgetExhausted {
         limit: usize,

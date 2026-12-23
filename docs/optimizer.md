@@ -315,7 +315,9 @@ file. Restart with the same file to keep prior records. Send the known query to 
 with `dataset_id: private`, and keep its `request_id` to find the typed events. The `begin` event
 identifies the exact pinned export by SHA-256, independent of the catalog label. A `finish` event
 records the planning outcome and, for a returned plan, pass decisions and a summary without
-names or expressions. There is no SQL, query digest, catalog payload, hint text, or free-form error
+names or expressions. `selected_join_subtree` records the comparison count and methods in
+preorder for the selected subtree only. `selected` denotes a full plan. There is no SQL,
+query digest, catalog payload, hint text, or free-form error
 message in durable history. A `begin` without a `finish` is incomplete. Delete or archive the
 SQLite file while the advisor is stopped according to your retention policy; the durable mode
 has no automatic eviction.
