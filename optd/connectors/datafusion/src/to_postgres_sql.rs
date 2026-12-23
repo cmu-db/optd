@@ -18,7 +18,8 @@ use optd_core::PlannedQuery;
 /// preserve PostgreSQL `numeric` literals, enable `datafusion.sql_parser.parse_float_as_decimal`
 /// when parsing the input. This demo path does not change execution or advice and is not a
 /// general PostgreSQL round-trip guarantee. Validate the candidate in PostgreSQL before use.
-/// Mark joins and outer-join inputs that cannot be scoped with one unambiguous alias are unsupported.
+/// Mark joins, outer-join inputs without one unambiguous alias, and ambiguous output
+/// names are unsupported.
 pub async fn to_postgres_sql(
     planned: &PlannedQuery,
     session: &SessionContext,
@@ -82,6 +83,11 @@ fn unparse(plan: LogicalPlan, output_names: &[String]) -> Result<String> {
         if columns.len() != output_names.len() {
             return datafusion::common::plan_err!("optimized SQL output width changed");
         }
+        if let Some(name) = duplicate_name(output_names.iter().map(String::as_str)) {
+            return datafusion::common::not_impl_err!(
+                "PostgreSQL output label {name:?} is repeated"
+            );
+        }
         if matches!(input, LogicalPlan::Projection(_))
             && columns
                 .iter()
@@ -89,6 +95,12 @@ fn unparse(plan: LogicalPlan, output_names: &[String]) -> Result<String> {
                 .all(|(col, name)| &col.name == name)
         {
             return Ok(input);
+        }
+        // DataFusion cannot rebind repeated names across a derived projection.
+        if let Some(name) = duplicate_name(columns.iter().map(|col| col.name.as_str())) {
+            return datafusion::common::not_impl_err!(
+                "PostgreSQL output projection cannot bind repeated source name {name:?}"
+            );
         }
         let exprs = columns.into_iter().zip(output_names).map(|(col, name)| {
             if &col.name == name {
@@ -130,17 +142,23 @@ fn scope_outer_input(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
             "PostgreSQL outer-join input needs one bare alias"
         );
     };
-    let mut names = HashSet::new();
-    if !plan
-        .schema()
-        .fields()
-        .iter()
-        .all(|field| names.insert(field.name()))
+    if duplicate_name(
+        plan.schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str()),
+    )
+    .is_some()
         || !plan.all_out_ref_exprs().is_empty()
     {
         return datafusion::common::not_impl_err!("PostgreSQL cannot scope this outer-join input");
     }
     derived_scope(plan.clone(), alias).map(Some)
+}
+
+fn duplicate_name<'a>(mut names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut seen = HashSet::new();
+    names.find(|name| !seen.insert(*name))
 }
 
 fn sole_qualifier(plan: &LogicalPlan) -> Option<TableReference> {

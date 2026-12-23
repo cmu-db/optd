@@ -196,6 +196,112 @@ async fn postgres_unparser_rejects_unscopable_nested_outer_join_input() {
     );
 }
 
+#[tokio::test]
+async fn postgres_unparser_rejects_ambiguous_result_bindings() {
+    let (session, catalog) = tpch_session().await;
+    let cases = [
+        (
+            "selfminimal",
+            "SELECT a.o_orderkey AS x,b.o_orderkey AS y FROM orders a LEFT JOIN orders b ON a.o_orderkey=b.o_orderkey ORDER BY 1,2",
+        ),
+        (
+            "selfreverse",
+            r#"SELECT "b side".o_orderkey AS "Right key","A side".o_orderkey AS "Left key" FROM orders "A side" LEFT JOIN orders "b side" ON "A side".o_orderkey="b side".o_orderkey ORDER BY 1,2"#,
+        ),
+        (
+            "selfsingle",
+            "SELECT a.o_orderkey AS x,b.o_orderkey FROM orders a LEFT JOIN orders b ON a.o_orderkey=b.o_orderkey ORDER BY 1,2",
+        ),
+        (
+            "selfinner",
+            "SELECT a.o_orderkey AS x,b.o_orderkey AS y FROM orders a JOIN orders b ON a.o_orderkey=b.o_orderkey ORDER BY 1,2",
+        ),
+        (
+            "selfnoalias",
+            "SELECT a.o_orderkey,b.o_orderkey FROM orders a LEFT JOIN orders b ON a.o_orderkey=b.o_orderkey ORDER BY 1,2",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, sql) in cases {
+        let original = session.state().create_logical_plan(sql).await.unwrap();
+        let planned = optimize(&original, catalog.clone());
+        println!("{name}.original.sql: {sql}");
+        match to_postgres_sql(&planned, &session, original.schema()).await {
+            Err(DataFusionError::NotImplemented(reason)) => {
+                println!("{name}.unsupported: {reason}")
+            }
+            Ok(emitted) => {
+                println!("{name}.generated.sql: {emitted}");
+                failures.push(format!(
+                    "{name}: emitted SQL instead of rejecting ambiguous output"
+                ));
+            }
+            Err(error) => failures.push(format!(
+                "{name}: expected explicit unsupported, got {error}"
+            )),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn postgres_unparser_preserves_reversed_output_bindings() {
+    let (session, catalog) = tpch_session().await;
+    for sql in [
+        "INSERT INTO orders (o_orderkey) VALUES (1),(2),(8)",
+        "INSERT INTO lineitem (l_orderkey,l_linenumber) VALUES (1,1),(1,2),(1,3),(1,4),(2,1),(2,2),(2,3),(8,1)",
+    ] {
+        session.sql(sql).await.unwrap().collect().await.unwrap();
+    }
+    let cases = [
+        (
+            "bindquoted",
+            r#"SELECT "Line Item".l_linenumber AS "Key", "Order Side".o_orderkey AS "key" FROM orders AS "Order Side" LEFT JOIN lineitem AS "Line Item" ON "Order Side".o_orderkey="Line Item".l_orderkey WHERE "Order Side".o_orderkey IN (1,2,8) ORDER BY 2 DESC,1"#,
+            ["Key", "key"],
+        ),
+        (
+            "bindswapped",
+            "SELECT l.l_linenumber AS o_orderkey,o.o_orderkey AS l_linenumber FROM orders o LEFT JOIN lineitem l ON o.o_orderkey=l.l_orderkey WHERE o.o_orderkey IN (1,2,8) ORDER BY 2 DESC,1",
+            ["o_orderkey", "l_linenumber"],
+        ),
+    ];
+    let expected = [
+        (1, 8),
+        (1, 2),
+        (2, 2),
+        (3, 2),
+        (1, 1),
+        (2, 1),
+        (3, 1),
+        (4, 1),
+    ]
+    .map(|(first, second)| (Some(first), Some(second)));
+    for (name, sql, names) in cases {
+        let original = session.state().create_logical_plan(sql).await.unwrap();
+        let planned = optimize(&original, catalog.clone());
+        let emitted = to_postgres_sql(&planned, &session, original.schema())
+            .await
+            .unwrap();
+        println!("{name}.original.sql: {sql}");
+        println!("{name}.generated.sql: {emitted}");
+        let rebound = session.state().create_logical_plan(&emitted).await.unwrap();
+        assert!(
+            rebound
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .eq(names)
+        );
+        assert_eq!(int_pairs(&session, sql).await, expected, "{name} original");
+        assert_eq!(
+            int_pairs(&session, &emitted).await,
+            expected,
+            "{name} emitted"
+        );
+    }
+}
+
 async fn int_pairs(session: &SessionContext, sql: &str) -> Vec<(Option<i64>, Option<i64>)> {
     let frame = session.sql(sql).await.unwrap();
     assert_eq!(frame.schema().fields().len(), 2);

@@ -29,8 +29,9 @@ schema to preserve output column names. Parse PostgreSQL numeric literals with
 Q4 is a correlated `EXISTS` round trip, not an emitted decorrelation. PostgreSQL plans both
 versions as semijoins. Q17 emits a grouped AVG join instead of a scalar subquery. The emitter
 keeps outer-join input filters in their own query blocks and rejects inputs that need a scope
-but lack one unambiguous alias. It also rejects mark joins such as the tested Q21 shape.
-Validate emitted SQL in PostgreSQL before use; this is not a general round-trip guarantee.
+but lack one unambiguous alias. It also rejects mark joins such as the tested Q21 shape,
+repeated output labels, and alias restoration over repeated source names. Validate emitted
+SQL in PostgreSQL before use; this is not a general round-trip guarantee.
 
 ## Phase 1: TPC-H Unnesting
 
