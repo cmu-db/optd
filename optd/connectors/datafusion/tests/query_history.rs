@@ -50,13 +50,7 @@ async fn setup_with_session(
     install_persistent_catalog(&session, "datafusion", db.clone())
         .await
         .unwrap();
-    session
-        .sql("CREATE TABLE t AS SELECT * FROM (VALUES (1), (2)) AS v(a)")
-        .await
-        .unwrap()
-        .collect()
-        .await
-        .unwrap();
+    create_fixture_table(&session).await;
     let runner = OptdRunner::new_with_persistent_catalog(session, "datafusion", db.clone());
     let runner = if let Some(options) = options {
         runner.with_query_history(options).unwrap()
@@ -65,6 +59,56 @@ async fn setup_with_session(
     };
     (runner, db, directory)
 }
+
+async fn create_fixture_table(session: &SessionContext) {
+    let session = session.clone();
+    let runtime = tokio::runtime::Handle::current();
+    // The synchronous catalog callback can wait for a connection. Keep the
+    // calling runtime free to run SQLx's asynchronous connection returns.
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(async {
+            session
+                .sql("CREATE TABLE t AS SELECT * FROM (VALUES (1), (2)) AS v(a)")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+        });
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fixture_ddl_allows_the_only_sqlite_connection_to_return() {
+    let directory = tempfile::tempdir().unwrap();
+    let options = sea_orm::sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(directory.path().join("history.sqlite"))
+        .create_if_missing(true);
+    let pool = sea_orm::sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(3))
+        .connect_with(options)
+        .await
+        .unwrap();
+    let db = sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone());
+    let session = session_context_with_information_schema();
+    install_persistent_catalog(&session, "datafusion", db.clone())
+        .await
+        .unwrap();
+
+    // SQLx schedules the return on this current-thread runtime.
+    drop(pool.acquire().await.unwrap());
+    create_fixture_table(&session).await;
+
+    let runner = OptdRunner::new_with_persistent_catalog(session, "datafusion", db);
+    assert_eq!(
+        rows(runner.execute_sql("SELECT a FROM t").await.unwrap()),
+        [1, 2]
+    );
+}
+
 fn rows(output: RunnerOutput) -> Vec<i64> {
     let RunnerOutput::Rows { batches, .. } = output else {
         panic!("expected rows");

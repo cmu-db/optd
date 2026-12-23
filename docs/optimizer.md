@@ -304,13 +304,29 @@ A timeout returns HTTP 503 `worker_timeout` only after reaping. Unconfirmed term
 `worker_cleanup_failed` and permanently removes that slot from service. Restart the server to
 restore capacity after checking for lingering processes.
 
-History is off by default. `--history` records up to 1,000 attempts per server in an in-memory
-SQLite `QueryHistoryStore`. It keeps request IDs, dataset versions, optimizer and build metadata,
-status and timing. It stores no SQL, templates, parameters, plans or error messages. There is no
-history endpoint. A history write has a 300 ms limit. Failures appear in `history.issue` without
-replacing or retrying the planning result. Ctrl-C stops acceptance of new connections and lets
-active workers finish within their deadlines. Shutdown waits up to 30 seconds in total for
-connections and workers, including disconnected requests. It exits with an error if a slot
+History is off by default. `--history` records up to 1,000 attempts per server in memory. It keeps
+request IDs, dataset versions, optimizer and build metadata, status, and timing. It stores no SQL,
+templates, parameters, plans, or error messages.
+
+For a trusted replay, start `optd-advisor --catalog /path/to/export.json --catalog-version fixture-v1
+--history-db /private/replay.sqlite`. Do not also pass `--history`. Use a private directory and
+keep the executable unchanged while the advisor runs. The server creates or migrates the SQLite
+file. Restart with the same file to keep prior records. Send the known query to `/api/optimize`
+with `dataset_id: private`, and keep its `request_id` to find the typed events. The `begin` event
+identifies the exact pinned export by SHA-256, independent of the catalog label. A `finish` event
+records the planning outcome and, for a returned plan, pass decisions and a summary without
+names or expressions. `selected_join_subtree` records the comparison count and methods in
+preorder for the selected subtree only. `selected` denotes a full plan. There is no SQL,
+query digest, catalog payload, hint text, or free-form error
+message in durable history. A `begin` without a `finish` is incomplete. Delete or archive the
+SQLite file while the advisor is stopped according to your retention policy; the durable mode
+has no automatic eviction.
+
+There is no history endpoint. Use the [catalog history API](../optd/catalog/README.md#query-history)
+for bounded local reads. Each history write has a 300 ms limit. Failures appear in `history.issue`
+without replacing or retrying the planning result. Ctrl-C stops acceptance of new connections
+and lets active workers finish within their deadlines. Shutdown waits up to 30 seconds in total
+for connections and workers, including disconnected requests. It exits with an error if a slot
 never returns or a connection fails to drain.
 
 #### Request-local PostgreSQL uploads

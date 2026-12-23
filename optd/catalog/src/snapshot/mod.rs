@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display};
 
 /// Identifier of an immutable planning-metadata snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct SnapshotId(i64);
 impl SnapshotId {
     pub const INITIAL: Self = Self(0);

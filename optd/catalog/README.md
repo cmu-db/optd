@@ -50,10 +50,20 @@ optimized, bypassed, failed or cancelled. Completion is idempotent; conflicting
 updates are rejected. Optimized does not imply successful query execution. Abrupt
 cancellation can leave an unfinished instance.
 
-Reads are bounded and use `(started_at, query_instance_id)` keyset cursors. JSON
-payloads are versioned and bounded; callers must apply a capture policy before
-passing potentially sensitive input. Execution feedback, candidate plans and
-append-only pass-event logs are separate follow-ups.
+`begin_workload` and `finish_workload` append versioned events in `optd_query_event`
+and update the existing request in the same transaction. The `begin` event binds the
+planning inputs and implementation. The `finish` event records a planning outcome,
+including pass decisions and an identifier-free plan summary when the planner returns
+one. An interrupted attempt can have only `begin`; older history has no events.
+The registered advisor path uses this API without storing SQL or templates.
+Do not mix the event writer and the legacy lifecycle writer for one instance.
+
+Use `list_instances` with a `(started_at, query_instance_id)` cursor, or use
+`list_events(instance_id, after, limit)` with an exclusive sequence cursor. Both
+reads limit each page to at most 200 rows. Use the response `request_id` as the
+instance ID. Order events by sequence rather than wall-clock timestamp. JSON payloads
+are versioned and bounded; trusted callers apply their capture policy before passing
+potentially sensitive input. Execution feedback and candidate plans are out of scope.
 
 ## Current architecture
 
@@ -61,7 +71,7 @@ append-only pass-event logs are separate follow-ups.
 - `migration`: executable catalog migrations.
 - `snapshot`, `schema`, `relation`, `index`, and `statistics`: catalog operations.
 - `catalog`: transactional writes and snapshot-pinned reads.
-- `query_history`: non-temporal templates and optimization-request lifecycle records.
+- `query_history`: non-temporal templates, optimization requests, and workload events.
 
 The current model, DuckLake comparison, migration procedure, and limitations are documented in
 [`../../docs/catalog_single_history.md`](../../docs/catalog_single_history.md).
