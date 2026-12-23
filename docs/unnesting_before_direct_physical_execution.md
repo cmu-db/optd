@@ -18,6 +18,20 @@ If that input still has free columns, the converter reports `Unsupported` and th
 The [TPC-H unnesting test](../optd/connectors/datafusion/src/explain_udfs.rs) checks optimized
 IR for remaining correlated subquery joins. It does not test direct physical execution.
 
+## Experimental PostgreSQL SQL emission
+
+[`to_postgres_sql`](../optd/connectors/datafusion/src/to_postgres_sql.rs) passes an optimized
+optd `PlannedQuery` through the DataFusion logical bridge and PostgreSQL unparser. This path is
+opt-in and does not change PostgreSQL advice or DataFusion execution. Pass the original result
+schema to preserve output column names. Parse PostgreSQL numeric literals with
+`datafusion.sql_parser.parse_float_as_decimal` before building the IR.
+
+Q4 is a correlated `EXISTS` round trip, not an emitted decorrelation. PostgreSQL plans both
+versions as semijoins. Q17 emits a grouped AVG join instead of a scalar subquery. The emitter
+keeps outer-join input filters in their own query blocks and rejects inputs that need a scope
+but lack one unambiguous alias. It also rejects mark joins such as the tested Q21 shape.
+Validate emitted SQL in PostgreSQL before use; this is not a general round-trip guarantee.
+
 ## Phase 1: TPC-H Unnesting
 
 The original target was to decorrelate all correlated TPC-H subqueries in optd IR before direct

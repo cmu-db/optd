@@ -19,3 +19,4 @@ mod statistics_udfs;
 mod test_utils;
 pub mod to_df_logical;
 pub mod to_df_physical;
+pub mod to_postgres_sql;
