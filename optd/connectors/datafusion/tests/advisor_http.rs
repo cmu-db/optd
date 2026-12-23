@@ -3,10 +3,17 @@ use std::{
     collections::{BTreeSet, HashMap},
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
+    path::Path,
     process::{Child, Command, Stdio},
     time::Duration,
 };
 
+use optd_catalog::query_history::{
+    InstanceFilter, PhysicalSummary, PlanMethod, PlanningFailure, PlanningProfile,
+    QueryHistoryStore, QueryInstanceId, QueryStatus, WorkloadEventKind, WorkloadOutcome,
+    WorkloadSource,
+};
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -28,8 +35,20 @@ impl Server {
         Self::spawn(history, catalog, false)
     }
 
-    fn spawn(history: bool, catalog: Option<&std::path::Path>, upload: bool) -> Self {
+    fn spawn(history: bool, catalog: Option<&Path>, upload: bool) -> Self {
+        Self::spawn_with_history_db(history, catalog, upload, None)
+    }
+
+    fn spawn_with_history_db(
+        history: bool,
+        catalog: Option<&Path>,
+        upload: bool,
+        history_db: Option<&Path>,
+    ) -> Self {
         let mut command = Command::new(BIN);
+        if let Some(path) = history_db {
+            command.arg("--history-db").arg(path);
+        }
         if upload {
             command.arg("--allow-catalog-upload");
         }
@@ -163,6 +182,246 @@ fn fresh_sessions_plan_only_the_selected_schema() {
     assert_eq!(
         server.request("/api/history", None, &server.address, "").0,
         404
+    );
+}
+
+fn request_id(response: &Value) -> QueryInstanceId {
+    response["request_id"].as_str().unwrap().parse().unwrap()
+}
+
+async fn reopen_history(path: &Path) -> DatabaseConnection {
+    Database::connect(format!("sqlite://{}?mode=rw", path.display()))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn registered_replay_records_actual_selection_and_leaves_upload_stateless_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = dir.path().join("do-not-retain-this-path.json");
+    let history_path = dir.path().join("workload.sqlite");
+    std::fs::write(&catalog, PG19).unwrap();
+    let sql = "SELECT secret_left.x FROM t secret_left JOIN t secret_right \
+               ON secret_left.x = secret_right.x WHERE secret_right.x = 42 /* secret_comment */";
+    let input = json!({"dataset_id":"private","sql":sql});
+    let (id, rejected, upload_id) = {
+        let server =
+            Server::spawn_with_history_db(false, Some(&catalog), true, Some(&history_path));
+        // Change the on-disk bytes after readiness. The registered worker must consume the startup copy.
+        std::fs::write(&catalog, format!("{PG19}\n")).unwrap();
+        let (status, response) = server.post(input.clone());
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["physical"]["status"], "selected");
+        assert_eq!(
+            response["history"],
+            json!({"enabled":true,"begin_acknowledged":true,"issue":null})
+        );
+        let (status, failed) =
+            server.post(json!({"dataset_id":"private","sql":"SELECT missing_secret FROM t"}));
+        assert_eq!(
+            (status, failed["code"].as_str()),
+            (422, Some("binding_failed"))
+        );
+        let (status, upload) = server.upload(sql, PG19);
+        assert_eq!(status, 200, "{upload}");
+        assert_eq!(
+            upload["history"],
+            json!({"enabled":false,"begin_acknowledged":false,"issue":null})
+        );
+        assert_eq!(
+            server.request("/api/history", None, &server.address, "").0,
+            404
+        );
+        (
+            request_id(&response),
+            request_id(&failed),
+            request_id(&upload),
+        )
+    };
+    let (later, skipped) = {
+        let server =
+            Server::spawn_with_history_db(false, Some(&catalog), true, Some(&history_path));
+        let (status, response) = server.post(input);
+        assert_eq!(status, 200, "{response}");
+        let (status, skipped) =
+            server.post(json!({"dataset_id":"private","sql":"SELECT x FROM t ORDER BY x"}));
+        assert_eq!(status, 200, "{skipped}");
+        assert_eq!(skipped["physical"]["status"], "unsupported");
+        (request_id(&response), request_id(&skipped))
+    };
+    let db = reopen_history(&history_path).await;
+    let store = QueryHistoryStore::new(db);
+    let instances = store
+        .list_instances(InstanceFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        instances
+            .iter()
+            .map(|row| row.instance_id)
+            .collect::<Vec<_>>(),
+        [id, rejected, later, skipped]
+    );
+    assert!(
+        instances
+            .iter()
+            .all(|row| row.query_id.is_none() && row.catalog_snapshot_id.is_none())
+    );
+    assert!(store.get_instance(upload_id).await.unwrap().is_none());
+    assert!(
+        store
+            .list_events(upload_id, None, 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for (instance, bytes) in [(id, PG19.to_owned()), (later, format!("{PG19}\n"))] {
+        let first = store
+            .list_events(instance, None, 1)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let second = store
+            .list_events(instance, Some(first.sequence), 1)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!((first.sequence, second.sequence), (0, 1));
+        let WorkloadEventKind::Begin(begin) = first.event else {
+            panic!("missing BEGIN")
+        };
+        assert_eq!(
+            begin.source,
+            WorkloadSource::PostgresExport {
+                version: "fixture-v2".into(),
+                format_version: 2,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        );
+        assert_eq!(begin.profile, PlanningProfile::PostgresSerialV1);
+        assert_eq!(begin.build.datafusion_version, "56.0.0");
+        assert_eq!(begin.build.artifact_sha256.len(), 64);
+        let WorkloadEventKind::Finish {
+            outcome: WorkloadOutcome::Planned { plan, passes },
+        } = second.event
+        else {
+            panic!("missing plan summary")
+        };
+        let PhysicalSummary::Selected {
+            comparisons,
+            methods,
+        } = plan.physical
+        else {
+            panic!("missing selected methods")
+        };
+        assert!(comparisons > 0);
+        assert!(methods.contains(&PlanMethod::BTreeScan));
+        assert!(methods.contains(&PlanMethod::SequentialScan));
+        assert_eq!(methods.len(), 3);
+        assert!(passes.iter().any(|pass| pass.pass.contains("JoinOrdering")));
+    }
+    assert_eq!(
+        store.get_instance(rejected).await.unwrap().unwrap().status,
+        QueryStatus::Failed
+    );
+    assert_eq!(
+        store.list_events(rejected, Some(0), 1).await.unwrap()[0].event,
+        WorkloadEventKind::Finish {
+            outcome: WorkloadOutcome::Failed {
+                reason: PlanningFailure::Binding
+            }
+        }
+    );
+    assert!(matches!(
+        store.list_events(skipped, Some(0), 1).await.unwrap()[0].event,
+        WorkloadEventKind::Finish {
+            outcome: WorkloadOutcome::Planned {
+                plan: optd_catalog::query_history::PlanSummary {
+                    physical: PhysicalSummary::Unsupported,
+                    ..
+                },
+                ..
+            }
+        }
+    ));
+    let stored = std::fs::read(&history_path).unwrap();
+    let stored = String::from_utf8_lossy(&stored);
+    for sensitive in [
+        "SELECT",
+        "secret_left",
+        "secret_right",
+        "secret_comment",
+        "missing_secret",
+        "T_x",
+        "private_fixture",
+        "do-not-retain-this-path",
+    ] {
+        assert!(!stored.contains(sensitive), "persisted {sensitive}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(history_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn durable_history_write_failure_does_not_replace_advice() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.sqlite");
+    let server = Server::spawn_with_history_db(false, None, false, Some(&path));
+    let db = reopen_history(&path).await;
+    let store = QueryHistoryStore::new(db.clone());
+    for (seq, issue) in [(0, "begin_unavailable"), (1, "completion_unavailable")] {
+        db.execute_unprepared(&format!("CREATE TRIGGER reject_event BEFORE INSERT ON optd_query_event WHEN NEW.sequence = {seq} BEGIN SELECT RAISE(ABORT, 'private diagnostics'); END")).await.unwrap();
+        let (status, body) =
+            server.post(json!({"dataset_id":"people","sql":"SELECT id FROM person"}));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["hinted_sql"], "SELECT id FROM person");
+        assert_eq!(body["history"]["issue"], issue);
+        assert!(!body.to_string().contains("private diagnostics"));
+        let id = request_id(&body);
+        assert_eq!(store.list_events(id, None, 2).await.unwrap().len(), seq);
+        assert_eq!(
+            store.get_instance(id).await.unwrap().map(|row| row.status),
+            (seq == 1).then_some(QueryStatus::Running)
+        );
+        db.execute_unprepared("DROP TRIGGER reject_event")
+            .await
+            .unwrap();
+    }
+}
+
+#[test]
+fn durable_history_rejects_ambiguous_flags_and_invalid_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.sqlite");
+    let rejected = Command::new(BIN)
+        .args(["--history", "--history-db"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(!path.exists());
+    std::fs::write(&path, "unrelated contents").unwrap();
+    let rejected = Command::new(BIN)
+        .arg("--history-db")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "unrelated contents"
     );
 }
 
