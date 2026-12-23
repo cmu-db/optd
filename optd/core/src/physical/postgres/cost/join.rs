@@ -1,14 +1,93 @@
-use super::super::{PgHashKeyStats, probe::ProbeInput};
+use super::super::{PgHashKeyStats, equalities, probe::ProbeInput};
 use super::{PostgresCostModel, QualCost, clamp_rows, partial, repeat, upper::aligned};
 use crate::physical::{
     Cost, CostContext, CostError, CostResult, ExecutionCost, HashBuild, InputEstimate, JoinMethod,
 };
 use crate::{
-    CardinalityProfile, EstimateSource, Execution, Expr, ExprData, Join, JoinType, Operator,
-    OperatorData, QueryContext,
+    CardinalityProfile, Column, EstimateSource, Execution, Expr, ExprData, Join, JoinType,
+    Operator, OperatorData, QueryContext, Scan,
 };
+use arrow_schema::DataType;
+
+fn integer_pair(query: &QueryContext, left: Column, right: Column) -> bool {
+    let ty = &left.get(query).ty;
+    matches!(ty, DataType::Int32 | DataType::Int64) && *ty == right.get(query).ty
+}
+
+// A failed resolution on one side need not mean absence: e.g. a rename
+// can give one output handle two sources. Check visible handles separately.
+fn disjoint_outputs(query: &QueryContext, inputs: [Operator; 3]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    inputs.into_iter().all(|mut input| {
+        loop {
+            match input.get(query) {
+                OperatorData::Selection(s) => input = s.input,
+                OperatorData::Scan(s) => break s.columns.iter().all(|&c| seen.insert(c)),
+                OperatorData::Projection(p) => break p.columns.iter().all(|&c| seen.insert(c)),
+                OperatorData::Rename(r) => break r.defs.iter().all(|&(c, _)| seen.insert(c)),
+                _ => break false,
+            }
+        }
+    })
+}
 
 impl PostgresCostModel<'_> {
+    fn unique_btree(&self, scan: &Scan, name: &str) -> bool {
+        self.metadata
+            .unique_btrees
+            .get(&scan.table)
+            .is_some_and(|indexes| indexes.values().any(|i| i.column == name))
+    }
+
+    // In the single-heap, built-in equality model, R.id stays unique through
+    // R JOIN S ON R.f = S.k when S.k is unique. NULLs cannot match ordinary Eq.
+    fn preserves_hash_key(
+        &self,
+        query: &QueryContext,
+        probe: Operator,
+        child: &Join,
+        probe_key: Expr,
+        key: Expr,
+    ) -> bool {
+        if child.join_type != JoinType::Inner
+            || ProbeInput::new(query, probe)
+                .and_then(|input| input.resolve(query, probe_key))
+                .is_none()
+        {
+            return false;
+        }
+        let (Some(left), Some(right)) = (
+            ProbeInput::new(query, child.outer),
+            ProbeInput::new(query, child.inner),
+        ) else {
+            return false;
+        };
+        let unique = |input: &ProbeInput, column: Column| {
+            let OperatorData::Scan(scan) = input.scan.get(query) else {
+                unreachable!()
+            };
+            self.unique_btree(scan, &column.get(query).name)
+        };
+        let (retained, opposite, id) = match (left.resolve(query, key), right.resolve(query, key)) {
+            (Some(id), None) => (&left, &right, id),
+            (None, Some(id)) => (&right, &left, id),
+            _ => return false,
+        };
+        if !unique(retained, id) || !disjoint_outputs(query, [probe, child.outer, child.inner]) {
+            return false;
+        }
+        equalities(query, child.on).any(|(_, a, b)| {
+            [(a, b), (b, a)].into_iter().any(|(f, k)| {
+                let (Some(f_col), Some(k_col)) =
+                    (retained.resolve(query, f), opposite.resolve(query, k))
+                else {
+                    return false;
+                };
+                integer_pair(query, f_col, k_col) && unique(opposite, k_col)
+            })
+        })
+    }
+
     fn hash_frequency(
         &self,
         query: &QueryContext,
@@ -23,11 +102,7 @@ impl PostgresCostModel<'_> {
         };
         let name = &column.get(query).name;
         let pg = self.metadata;
-        if pg
-            .unique_btrees
-            .get(&scan.table)
-            .is_some_and(|indexes| indexes.values().any(|i| i.column == *name))
-        {
+        if self.unique_btree(scan, name) {
             return Some(1.0 / rows.max(1.0));
         }
         match *pg.hash_keys.get(&scan.table)?.get(name)? {
@@ -97,7 +172,7 @@ impl PostgresCostModel<'_> {
                 let [(outer_key, inner_key)] = keys.as_slice() else {
                     return Err(CostError::Unsupported("expected one hash key".into()));
                 };
-                let (clause, _, _) = super::super::equalities(query, join.on)
+                let (clause, _, _) = equalities(query, join.on)
                     .find(|&(_, l, r)| {
                         (l, r) == (*outer_key, *inner_key) || (r, l) == (*outer_key, *inner_key)
                     })
@@ -136,7 +211,19 @@ impl PostgresCostModel<'_> {
                 let buckets = layout.buckets * layout.batches;
                 // PG19 estimate_hash_bucket_stats floors bucket CPU at the
                 // base MCV fraction, assuming filters scale it uniformly.
-                let mcv = self.hash_frequency(query, join.inner, *inner_key, build_rows);
+                let mcv = match join.inner.get(query) {
+                    OperatorData::Join(child)
+                        if !outer.statistics.columns.contains_key(inner_column)
+                            && !inner.statistics.columns.contains_key(outer_column)
+                            && integer_pair(query, *outer_column, *inner_column)
+                            && self.preserves_hash_key(
+                                query, join.outer, child, *outer_key, *inner_key,
+                            ) =>
+                    {
+                        Some(1.0 / build_rows.max(1.0))
+                    }
+                    _ => self.hash_frequency(query, join.inner, *inner_key, build_rows),
+                };
                 if !profile.distinct.value.is_finite() || profile.distinct.value < 0.0 {
                     return Err(CostError::InvalidContext("invalid hash key NDV".into()));
                 }

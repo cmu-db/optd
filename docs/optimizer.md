@@ -133,9 +133,21 @@ Only the estimated largest equal-key group can trigger the extra skew penalty. F
 through selections, projections and renames, costing uses an enforced single-column key,
 a retained PostgreSQL MCV fraction (of all rows, including nulls in the denominator), or
 PG19's histogram-without-MCV estimate of `1 / base rows`. The latter is not a uniqueness
-proof. Filters scale the expected group with the input rows. Without evidence, including
-on joined inputs, the penalty conservatively tests the whole input. These estimates do
-not change logical cardinalities.
+proof. Filters scale the expected group with the input rows.
+
+For a build that is one inner join `R JOIN S ON R.f = S.k`, a parent hash on `R.id`
+can cost a singleton group if both `R.id` and `S.k` have admitted single-column unique
+B-trees. No measured height or foreign key is needed: ordinary equality matches at most
+one S row per R row and skips NULLs. Each equality must compare bare columns of the same
+`Int32` or `Int64` type using built-in equality. The child equality must be a mandatory
+conjunct. Either child can be the retained side. Both children and the parent probe
+must resolve to scans through filters, projections or renames. This cost estimate neither
+propagates distributions nor changes logical cardinalities. Other joined keys keep the
+conservative whole-input test.
+
+This model assumes one heap per scan. Format 2 does not identify legacy inheritance
+children: a unique index on a parent does not guarantee uniqueness across inherited rows.
+Do not rely on the singleton estimate for scans that include those children.
 
 Search also handles
 selections, projections, column-reference maps, renames, output markers, and single-stage plain

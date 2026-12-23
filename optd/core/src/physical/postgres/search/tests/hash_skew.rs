@@ -141,3 +141,73 @@ fn filtered_alias_scales_the_group_but_joined_key_loses_uniqueness() {
     let (joined, _) = price(512, Build::Joined, with_stats(PgHashKeyStats::Unique));
     assert!(joined.first.startup >= 1e10);
 }
+
+#[test]
+fn many_to_one_join_preserves_the_many_side_id_for_hash_costing() {
+    for reverse in [false, true] {
+        let (mut ctx, probe, id, mut pg) = items(512);
+        pg.work_mem_bytes = 65536;
+        pg.hash_mem_multiplier = 1.0;
+        add_index(&mut pg, None);
+        let catalog = ctx.analyses.catalog();
+        let details = TableRef::bare("details");
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("category", DataType::Int32, true),
+        ]);
+        catalog
+            .create_table(details.clone(), Arc::new(schema), None)
+            .unwrap();
+        let items = TableRef::bare("items");
+        let stats = catalog.table_by_ref(&items).unwrap().statistics.unwrap();
+        catalog
+            .set_table_statistics(details.clone(), stats)
+            .unwrap();
+        pg.relations.insert(details.clone(), pg.relations[&items]);
+        pg.unique_btrees
+            .insert(details.clone(), pg.unique_btrees[&items].clone());
+        let q = &mut ctx.query;
+        let retained = ColumnData::new("id", DataType::Int32).add(q);
+        let category = ColumnData::new("category", DataType::Int32).add(q);
+        let r = q.add_scan(details, vec![retained, category]);
+        let lookup = ColumnData::new("id", DataType::Int32).add(q);
+        let s = q.add_scan(items, vec![lookup]);
+        let (s, key) = alias(q, s, lookup, "category_lookup");
+        let mut eq = |l, r| {
+            ExprData::Binary {
+                op: BinaryOp::Eq,
+                left: ExprData::ColumnRef(l).add(q),
+                right: ExprData::ColumnRef(r).add(q),
+            }
+            .add(q)
+        };
+        let lower = eq(key, category);
+        let upper = eq(retained, id);
+        let child = if reverse {
+            joined(q, s, r, lower)
+        } else {
+            joined(q, r, s, lower)
+        };
+        let root = joined(q, probe, child, upper);
+        q.set_root(root);
+        let (winner, _) = select(&mut ctx, &pg, RequiredProperties::default());
+        let OperatorData::Join(join) = winner.root().get(&ctx.query) else {
+            panic!()
+        };
+        assert!(winner.get(join.inner).unwrap().rows > 2048.0);
+        assert!(
+            matches!(
+                join.execution,
+                Execution::Physical {
+                    method: JoinMethod::Hash { .. },
+                    ..
+                }
+            ),
+            "{:?}",
+            join.execution
+        );
+        let cost = winner.get(winner.root()).unwrap().cost;
+        assert_eq!(cost.first, cost.rescan);
+        assert!(cost.first.startup < 1e10);
+    }
+}
