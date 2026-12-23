@@ -392,6 +392,7 @@ async fn advisor_retains_one_priced_winner_and_both_terminal_profiles() {
         let Some(PhysicalAdvice::Selected {
             comparisons: reported,
             plan,
+            scope: optd_datafusion::postgres_advisor::PhysicalAdviceScope::Full,
         }) = response.physical
         else {
             panic!()

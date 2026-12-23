@@ -27,11 +27,24 @@ pub enum PgTreeHeight {
     Estimated(u32),
 }
 
+/// Evidence about a single base column used as an inner hash key.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PgHashKeyStats {
+    /// An enforced single-column key, not an inferred distinct count.
+    Unique,
+    /// Largest non-null value frequency as a fraction of all base rows.
+    MostCommon(f64),
+    /// ANALYZE supplied a histogram but no MCV list. Not a uniqueness proof.
+    HistogramOnly,
+}
+
 /// Planner inputs for a PostgreSQL 19 snapshot. Defaults are server defaults,
 /// with no relations. Scans require an explicit entry for their table.
 #[derive(Debug, Clone)]
 pub struct PgPlanningMetadata {
     pub relations: BTreeMap<TableRef, PgRelationStats>,
+    /// Optional PG19 skew evidence by table and stored column name.
+    pub hash_keys: BTreeMap<TableRef, BTreeMap<String, PgHashKeyStats>>,
     pub unique_btrees: BTreeMap<TableRef, BTreeMap<String, PgUniqueBTree>>,
     /// Sum of heap pages for this query's range table, not the whole catalog.
     /// Needed to prorate cache capacity across repeated probes.
@@ -60,6 +73,7 @@ impl Default for PgPlanningMetadata {
     fn default() -> Self {
         Self {
             relations: BTreeMap::new(),
+            hash_keys: BTreeMap::new(),
             unique_btrees: BTreeMap::new(),
             total_table_pages: None,
             effective_cache_bytes: 4 * 1024 * 1024 * 1024,
@@ -133,6 +147,16 @@ impl PgPlanningMetadata {
         {
             return Err(CostError::InvalidContext(
                 "invalid PostgreSQL memory or worker settings".into(),
+            ));
+        }
+        if self
+            .hash_keys
+            .values()
+            .flat_map(|keys| keys.values())
+            .any(|stats| matches!(stats, PgHashKeyStats::MostCommon(f) if !(*f > 0.0 && *f <= 1.0)))
+        {
+            return Err(CostError::InvalidContext(
+                "invalid PostgreSQL MCV frequency".into(),
             ));
         }
         let valid_size = |v: f64| v.is_finite() && v >= 0.0;

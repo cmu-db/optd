@@ -71,6 +71,7 @@ impl PhysicalPlanner for PostgresPhysicalPlanning {
             query,
             analyses,
             logical_root,
+            false,
         )
     }
 }
@@ -92,7 +93,33 @@ impl PhysicalPlanner for EstimatedHeights {
     ) -> OptimizeResult<PhysicalDecision> {
         let model =
             PostgresCostModel::new(&self.0.metadata).map(PostgresCostModel::with_estimated_heights);
-        self.0.plan_with_model(model, query, analyses, logical_root)
+        self.0
+            .plan_with_model(model, query, analyses, logical_root, false)
+    }
+}
+
+struct JoinSubtreeFallback(PostgresPhysicalPlanning);
+
+impl Pass for JoinSubtreeFallback {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+}
+
+impl PhysicalPlanner for JoinSubtreeFallback {
+    fn plan(
+        &mut self,
+        query: &mut QueryContext,
+        analyses: &mut AnalysisContext,
+        logical_root: Operator,
+    ) -> OptimizeResult<PhysicalDecision> {
+        self.0.plan_with_model(
+            PostgresCostModel::new(&self.0.metadata),
+            query,
+            analyses,
+            logical_root,
+            true,
+        )
     }
 }
 
@@ -103,12 +130,20 @@ impl PostgresPhysicalPlanning {
         EstimatedHeights(self)
     }
 
+    /// If an unsupported output wrapper prevents full search, try pricing the
+    /// join beneath it. The result is advice only and never replaces the full root.
+    /// Both attempts draw from the same comparison budget.
+    pub fn with_join_subtree_fallback(self) -> impl PhysicalPlanner {
+        JoinSubtreeFallback(self)
+    }
+
     fn plan_with_model(
         &self,
         model: CostResult<PostgresCostModel<'_>>,
         query: &mut QueryContext,
         analyses: &mut AnalysisContext,
         logical_root: Operator,
+        join_subtree_fallback: bool,
     ) -> OptimizeResult<PhysicalDecision> {
         let invalid = |error: CostError| OptimizeError::PassError {
             pass: self.name(),
@@ -128,26 +163,49 @@ impl PostgresPhysicalPlanning {
             comparisons: 0,
             estimates: HashMap::new(),
         };
-        match search.select(logical_root) {
-            Ok(cost) => Ok(PhysicalDecision::Selected {
-                cost,
-                comparisons: search.comparisons,
-            }),
-            Err(SearchError::BudgetExhausted) => {
+        let result = match search.select(logical_root) {
+            Ok(cost) => {
+                return Ok(PhysicalDecision::Selected {
+                    cost,
+                    comparisons: search.comparisons,
+                });
+            }
+            Err(SearchError::UnsupportedWrapper { at, reason }) => {
+                if join_subtree_fallback && let Some(join) = search.join_below(logical_root, at) {
+                    match search.select(join) {
+                        Ok(cost) => {
+                            return Ok(PhysicalDecision::SelectedJoinSubtree {
+                                cost,
+                                comparisons: search.comparisons,
+                                root_unsupported_reason: reason,
+                            });
+                        }
+                        Err(error) => error,
+                    }
+                } else {
+                    SearchError::UnsupportedWrapper { at, reason }
+                }
+            }
+            Err(error) => error,
+        };
+        match result {
+            SearchError::BudgetExhausted => {
                 Ok(PhysicalDecision::Skipped(PhysicalSkip::BudgetExhausted {
                     limit,
                 }))
             }
-            Err(SearchError::Cost(CostError::Unsupported(reason))) => {
+            SearchError::UnsupportedWrapper { reason, .. }
+            | SearchError::Cost(CostError::Unsupported(reason)) => {
                 Ok(PhysicalDecision::Skipped(PhysicalSkip::Unsupported(reason)))
             }
-            Err(SearchError::Cost(error)) => Err(invalid(error)),
+            SearchError::Cost(error) => Err(invalid(error)),
         }
     }
 }
 
 enum SearchError {
     BudgetExhausted,
+    UnsupportedWrapper { at: Operator, reason: String },
     Cost(CostError),
 }
 

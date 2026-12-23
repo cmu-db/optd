@@ -40,7 +40,7 @@ impl ProbeInput {
     }
 
     /// Resolve the join-side reference to this scan occurrence, not a name or ordinal.
-    fn resolve(&self, query: &QueryContext, key: Expr) -> Option<Column> {
+    pub(super) fn resolve(&self, query: &QueryContext, key: Expr) -> Option<Column> {
         let ExprData::ColumnRef(mut column) = *key.get(query) else {
             return None;
         };
