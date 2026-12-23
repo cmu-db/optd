@@ -236,6 +236,34 @@ class FixtureTest(unittest.TestCase):
                 self.assert_cleanup(started)
                 self.assertGreater(lifecycle.shutdown_seconds, 0)
 
+    def test_split_data_root_keeps_raw_records_and_cleans_both_roots(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, clear=True):
+            prefix = Path(tmp)
+            self.fake_install(prefix)
+            sockets, volume = prefix / 'short', prefix / 'data'
+            sockets.mkdir()
+            volume.mkdir()
+            roots = []
+
+            def ready(process, bindir, _connection, log):
+                data = Path(process.args[2])
+                self.wait_for_signal_handler(process, data.parent)
+                self.assertEqual(data.parent.parent, volume)
+                self.assertEqual(log.parent.parent, sockets)
+                roots.extend([log.parent, data.parent])
+                sock = log.parent / 'socket' / f'.s.PGSQL.{PORT}'
+                with socket.socket(socket.AF_UNIX) as stream:
+                    stream.bind(str(sock))
+                sock.chmod(0o700)
+                self.executable(bindir / 'psql', f"printf '190000\\000%s\\000\\000t\\000' '{data}'")
+
+            with patch('fixture.wait_until_ready', side_effect=ready):
+                with cluster(prefix, client_timeout=5, scratch_dir=sockets, data_parent=volume) as psql:
+                    self.executable(prefix / 'bin/psql', "printf 'one\\r\\ntwo\\000\\000'")
+                    self.assertEqual(psql('SELECT 1;', raw=True), [b'one\r\ntwo', b''])
+                    self.assertEqual(psql('SELECT 1;'), ['one\ntwo', ''])
+            self.assertEqual([path.exists() for path in roots], [False, False])
+
     def assert_cleanup(self, started):
         [(process, scratch)] = started
         self.assertIsNotNone(process.poll())
