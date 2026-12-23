@@ -2,9 +2,10 @@ use optd_catalog::{
     Catalog, SnapshotId,
     migration::{Migrator, MigratorTrait},
     query_history::{
-        BeginQueryInstance, HistoryError, IncompleteReason, InstanceFilter, PlanningProfile,
-        QueryHistoryStore, QueryInstanceId, QueryStatus, QueryTemplate, ReplayBuild, WorkloadBegin,
-        WorkloadEventKind, WorkloadOutcome, WorkloadSource,
+        BeginQueryInstance, HistoryError, IncompleteReason, InstanceFilter, JoinShape,
+        PhysicalSummary, PlanSummary, PlanningProfile, QueryHistoryStore, QueryInstanceId,
+        QueryStatus, QueryTemplate, ReplayBuild, WorkloadBegin, WorkloadEventKind, WorkloadOutcome,
+        WorkloadSource,
     },
 };
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection};
@@ -158,6 +159,59 @@ async fn additive_upgrade_and_ordered_event_pages_survive_reopen() {
     assert_eq!(
         Catalog::new(db).reader().await.unwrap().snapshot_info(),
         &snapshot
+    );
+}
+
+#[tokio::test]
+async fn join_shape_depth_boundary_keeps_workload_events_readable() {
+    fn planned(depth: usize) -> WorkloadOutcome {
+        let join_shape = (1..depth).fold(JoinShape::Scan { occurrence: 0 }, |inner, occurrence| {
+            JoinShape::Join {
+                outer: Box::new(JoinShape::Scan { occurrence }),
+                inner: Box::new(inner),
+            }
+        });
+        WorkloadOutcome::Planned {
+            plan: PlanSummary {
+                join_shape,
+                physical: PhysicalSummary::NotRequested,
+            },
+            passes: vec![],
+        }
+    }
+
+    let store = QueryHistoryStore::new(setup().await);
+    let begin = snapshot_begin(SnapshotId::INITIAL);
+    let accepted = QueryInstanceId::new();
+    store
+        .begin_workload(accepted, begin.clone(), None)
+        .await
+        .unwrap();
+    let outcome = planned(124);
+    store
+        .finish_workload(accepted, outcome.clone(), 1)
+        .await
+        .unwrap();
+    let events = store.list_events(accepted, None, 2).await.unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].event, WorkloadEventKind::Finish { outcome });
+    assert_eq!(
+        store.get_instance(accepted).await.unwrap().unwrap().status,
+        QueryStatus::Optimized
+    );
+
+    let rejected = QueryInstanceId::new();
+    let before = store.begin_workload(rejected, begin, None).await.unwrap();
+    let events_before = store.list_events(rejected, None, 2).await.unwrap();
+    let result = store.finish_workload(rejected, planned(125), 1).await;
+    assert!(
+        matches!(result, Err(HistoryError::InvalidInput { .. })),
+        "over-limit FINISH returned {result:?}"
+    );
+    assert_eq!(store.get_instance(rejected).await.unwrap(), Some(before));
+    assert_eq!(
+        store.list_events(rejected, None, 2).await.unwrap(),
+        events_before
     );
 }
 

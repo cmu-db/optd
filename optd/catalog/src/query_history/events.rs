@@ -15,6 +15,8 @@ use serde_json::json;
 const EVENT_ENCODING_VERSION: i32 = 1;
 const BEGIN: i32 = 0;
 const FINISH: i32 = 1;
+// serde_json accepts 127 nested containers. The event, outcome, and plan use three.
+const MAX_JOIN_SHAPE_DEPTH: usize = 124;
 
 /// Planning metadata bound to the request. Binding does not imply the planner ran.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +107,20 @@ impl WorkloadBegin {
 pub enum JoinShape {
     Scan { occurrence: usize },
     Join { outer: Box<Self>, inner: Box<Self> },
+}
+
+impl JoinShape {
+    fn fits_depth(&self, remaining: usize) -> bool {
+        if remaining == 0 {
+            return false;
+        }
+        match self {
+            Self::Scan { .. } => true,
+            Self::Join { outer, inner } => {
+                outer.fits_depth(remaining - 1) && inner.fits_depth(remaining - 1)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,15 +248,23 @@ impl QueryHistoryStore {
     }
 
     /// Appends exactly one terminal event and updates the associated instance in
-    /// the same transaction. Do not mix this writer with legacy lifecycle writes.
+    /// the same transaction. Join shapes deeper than 124 nodes on any path are
+    /// rejected before writing. Do not mix this writer with legacy lifecycle writes.
     pub async fn finish_workload(
         &self,
         id: QueryInstanceId,
         outcome: WorkloadOutcome,
         optimization_duration_ns: i64,
     ) -> Result<(), HistoryError> {
-        let status = match outcome {
-            WorkloadOutcome::Planned { .. } => QueryStatus::Optimized,
+        let status = match &outcome {
+            WorkloadOutcome::Planned { plan, .. } => {
+                if !plan.join_shape.fits_depth(MAX_JOIN_SHAPE_DEPTH) {
+                    return Err(HistoryError::InvalidInput {
+                        message: "workload join shape exceeds maximum depth",
+                    });
+                }
+                QueryStatus::Optimized
+            }
             WorkloadOutcome::Failed { .. } => QueryStatus::Failed,
             WorkloadOutcome::Incomplete { .. } => QueryStatus::Cancelled,
         };
