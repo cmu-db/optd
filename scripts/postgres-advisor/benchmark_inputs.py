@@ -92,7 +92,7 @@ def check_export(bundle, keys):
             raise ValueError(f"expected analyzed PK-only table: {table['name']}")
 
 
-def load(psql, case, files, duckdb):
+def load(psql, case, files, duckdb, *, scratch_dir=Path('/tmp')):
     def setup(sql, timeout=60):
         with tempfile.TemporaryFile() as stream:
             try:
@@ -105,16 +105,17 @@ def load(psql, case, files, duckdb):
                 raise ValueError(message) from error
 
     setup(case.schema)
-    with tempfile.TemporaryDirectory(dir='/tmp') as stage:
+    with tempfile.TemporaryDirectory(dir=scratch_dir) as stage:
         csv = Path(stage) / 'rows.csv'
+        csv_sql = str(csv).replace("'", "''")
         for table, path in files.items():
             source = str(path).replace("'", "''")
             subprocess.run([duckdb, '-init', '/dev/null', '-no-agent', '-c',
                             'SET autoinstall_known_extensions=false; SET threads=4; '
                             f"COPY (SELECT * FROM read_parquet('{source}')) "
-                            f"TO '{csv}' (FORMAT CSV, HEADER false)"], check=True, timeout=600)
+                            f"TO '{csv_sql}' (FORMAT CSV, HEADER false)"], check=True, timeout=600)
             setup("SET statement_timeout='600s'; SET maintenance_work_mem='512MB';\n"
-                  f"COPY {table} FROM '{csv}' WITH (FORMAT CSV);\n"
+                  f"COPY {table} FROM '{csv_sql}' WITH (FORMAT CSV);\n"
                   f'ALTER TABLE {table} ADD PRIMARY KEY ({case.keys[table]});', timeout=1215)
             csv.unlink()
     setup("SET statement_timeout='300s'; ANALYZE " + ', '.join(files) + ';', timeout=315)
