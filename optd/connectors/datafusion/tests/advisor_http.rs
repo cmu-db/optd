@@ -1,5 +1,6 @@
 //! Exercise the installed protocol on an ephemeral loopback port without PostgreSQL.
 use std::{
+    collections::{BTreeSet, HashMap},
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     process::{Child, Command, Stdio},
@@ -362,6 +363,8 @@ fn upload_rejects_malformed_duplicate_and_oversized_requests() {
         r#"["SELECT x FROM t",{}]"#,
         r#"{"sql":"s","sql":"t","catalog":{}}"#,
         r#"{"sql":"s","catalog":{},"catalog":{}}"#,
+        r#"{"sql":"s","catalog":{},"include_plan_dag":"true"}"#,
+        r#"{"sql":"s","catalog":{},"include_plan_dag":true,"include_plan_dag":false}"#,
         r#"{"sql":"s","catalog":{},"path":"/tmp/catalog.json"}"#,
     ] {
         let (status, response) = raw("application/json", body.len(), body);
@@ -470,6 +473,145 @@ fn uploads_preserve_snapshot_bytes_and_never_register_or_record_them() {
     );
     let (_, synthetic) = server.post(json!({"dataset_id":"people","sql":"SELECT id FROM person"}));
     assert_eq!(synthetic["history"]["begin_acknowledged"], true);
+}
+
+#[test]
+fn upload_dag_projects_only_the_priced_winner_in_input_order() {
+    fn check_node(
+        id: u64,
+        nodes: &HashMap<u64, &Value>,
+        legacy: &Value,
+        seen: &mut BTreeSet<u64>,
+        scans: &mut Vec<(String, String)>,
+    ) {
+        let node = nodes[&id];
+        assert!(seen.insert(id));
+        let kind = match (legacy["kind"].as_str().unwrap(), legacy["method"].as_str()) {
+            ("scan", Some("BTree")) => "index_scan",
+            ("scan", Some("Sequential")) => "seq_scan",
+            ("join", Some("NestedLoop")) => "nested_loop",
+            ("selection", _) => "filter",
+            (kind, _) => kind,
+        };
+        assert_eq!(node["operator"], kind);
+        let estimates = &node["estimates"];
+        for key in ["rows", "width", "startup", "total"] {
+            assert_eq!(estimates[key], legacy[key], "estimate {key} at {id}");
+        }
+        for key in ["rescan_startup", "rescan_total"] {
+            assert!(estimates[key].as_f64().unwrap().is_finite());
+        }
+        assert!(node.as_object().unwrap().keys().all(|key| {
+            ["id", "operator", "children", "alias", "index", "estimates"].contains(&key.as_str())
+        }));
+        if let Some(alias) = node["alias"].as_str() {
+            assert_eq!(node["index"], legacy["index"]);
+            scans.push((alias.into(), node["index"].as_str().unwrap_or("").into()));
+        }
+        let children = node["children"].as_array().unwrap();
+        let legacy_children: Vec<_> = ["outer", "inner", "input"]
+            .into_iter()
+            .filter_map(|edge| legacy.get(edge))
+            .collect();
+        assert_eq!(children.len(), legacy_children.len());
+        for (child, legacy_child) in children.iter().zip(legacy_children) {
+            check_node(child.as_u64().unwrap(), nodes, legacy_child, seen, scans);
+        }
+    }
+
+    let server = Server::spawn(true, None, true);
+    let sql = "SELECT a.x FROM t a JOIN t b ON a.x=b.x JOIN t c ON b.x=c.x WHERE c.x=42";
+    let mut catalog: Value = serde_json::from_str(PG19).unwrap();
+    for measured in [true, false] {
+        if !measured {
+            catalog["relations"][0]["indexes"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("measured_height");
+        }
+        let post = |include| {
+            let (status, response) = server.request(
+                UPLOAD,
+                Some(json!({"sql":sql,"catalog":catalog,"include_plan_dag":include})),
+                &server.address,
+                "",
+            );
+            assert_eq!(status, 200, "{response}");
+            response
+        };
+        let baseline = post(false);
+        assert!(baseline.get("plan_dag").is_none());
+        let advice = post(true);
+        for key in ["hints", "hinted_sql", "physical", "history"] {
+            assert_eq!(advice[key], baseline[key]);
+        }
+        assert_eq!(advice["history"]["enabled"], false);
+        let dag = &advice["plan_dag"];
+        assert_eq!(dag["status"], "selected");
+        assert_eq!(post(true)["plan_dag"], *dag);
+        let records = dag["nodes"].as_array().unwrap();
+        let nodes: HashMap<_, _> = records
+            .iter()
+            .map(|node| {
+                let id = node["id"].as_u64().unwrap();
+                assert!(id < 512);
+                (id, node)
+            })
+            .collect();
+        assert_eq!(nodes.len(), records.len());
+        let mut seen = BTreeSet::new();
+        let mut scans = Vec::new();
+        check_node(
+            dag["root_id"].as_u64().unwrap(),
+            &nodes,
+            &advice["physical"]["plan"],
+            &mut seen,
+            &mut scans,
+        );
+        assert_eq!(seen.len(), nodes.len(), "orphan DAG nodes");
+        let index = if measured { "T_x" } else { "" };
+        assert_eq!(
+            scans,
+            ["c", "b", "a"].map(|alias| (alias.to_owned(), index.to_owned()))
+        );
+    }
+}
+
+#[test]
+fn upload_dag_preserves_sql_aliases_and_distinguishes_logical_fallback() {
+    let server = Server::spawn(false, None, true);
+    let post = |sql: &str| {
+        let catalog: Value = serde_json::from_str(PG19).unwrap();
+        let (status, response) = server.request(
+            UPLOAD,
+            Some(json!({"sql":sql,"catalog":catalog,"include_plan_dag":true})),
+            &server.address,
+            "",
+        );
+        assert_eq!(status, 200, "{response}");
+        response
+    };
+    for (sql, alias) in [
+        (r#"SELECT "Alias A".x FROM t "Alias A""#, "Alias A"),
+        ("SELECT x FROM t", "t"),
+    ] {
+        let response = post(sql);
+        assert_eq!(response["plan_dag"]["status"], "selected");
+        let nodes = response["plan_dag"]["nodes"].as_array().unwrap();
+        let scan = nodes
+            .iter()
+            .find(|node| node["operator"] == "seq_scan")
+            .unwrap();
+        assert_eq!(scan["alias"], alias);
+        assert!(scan.get("index").is_none());
+    }
+    let fallback = post("SELECT a.x FROM t a JOIN t b ON a.x=b.x ORDER BY a.x");
+    assert_eq!(fallback["physical"]["status"], "unsupported");
+    assert_eq!(fallback["plan_dag"], json!({"status":"logical_only"}));
+    let [hint] = fallback["hints"].as_array().unwrap().as_slice() else {
+        panic!("{fallback}");
+    };
+    assert!(hint.as_str().unwrap().starts_with("Leading("));
 }
 
 #[test]
