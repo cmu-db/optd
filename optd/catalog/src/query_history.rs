@@ -3,6 +3,9 @@
 //! These short-lived writes never publish metadata or allocate catalog object IDs.
 //! Payloads are connector-defined JSON; callers must apply their capture/redaction
 //! policy before passing SQL, parameter values, configuration, or error details here.
+mod events;
+pub use events::*;
+
 use crate::{
     SnapshotId,
     entity::{query, query_instance},
@@ -260,6 +263,14 @@ impl QueryHistoryStore {
     /// Atomically registers/deduplicates a template and inserts a running instance.
     /// Duplicate instance IDs fail rather than altering an existing request.
     pub async fn begin(&self, info: BeginQueryInstance) -> Result<QueryInstance, HistoryError> {
+        self.begin_inner(info, None).await
+    }
+
+    async fn begin_inner(
+        &self,
+        info: BeginQueryInstance,
+        workload: Option<WorkloadBegin>,
+    ) -> Result<QueryInstance, HistoryError> {
         if info.instance_id.0.get_version_num() != 7 {
             return Err(HistoryError::InvalidInput {
                 message: "instance ID must be UUIDv7",
@@ -311,14 +322,18 @@ impl QueryHistoryStore {
         } else {
             None
         };
+        let started_at = Utc::now();
         query_instance::ActiveModel {
             query_instance_id: Set(info.instance_id.to_string()),
             query_id: Set(query_id),
-            started_at: Set(Utc::now()),
+            started_at: Set(started_at),
             finished_at: Set(None),
             status: Set(QueryStatus::Running.as_str().into()),
             encoding_version: Set(ENCODING_VERSION),
-            catalog_snapshot_id: Set(None),
+            catalog_snapshot_id: Set(workload
+                .as_ref()
+                .and_then(|begin| begin.source.snapshot())
+                .map(SnapshotId::as_i64)),
             request: Set(request),
             resolution_context: Set(resolution_context),
             optimizer_configuration: Set(optimizer_configuration),
@@ -328,6 +343,15 @@ impl QueryHistoryStore {
         }
         .insert(&txn)
         .await?;
+        if let Some(begin) = workload {
+            events::insert_event(
+                &txn,
+                info.instance_id,
+                started_at,
+                WorkloadEventKind::Begin(begin),
+            )
+            .await?;
+        }
         txn.commit().await?;
         self.require_instance(info.instance_id).await
     }
@@ -364,26 +388,7 @@ impl QueryHistoryStore {
         id: QueryInstanceId,
         info: FinishQueryInstance,
     ) -> Result<QueryInstance, HistoryError> {
-        if info.status == QueryStatus::Running || info.optimization_duration_ns < 0 {
-            return Err(HistoryError::InvalidInput {
-                message: "completion requires a terminal status and nonnegative duration",
-            });
-        }
-        let details = encode(info.outcome_details.clone())?;
-        let result = query_instance::Entity::update_many()
-            .col_expr(
-                query_instance::Column::Status,
-                Expr::value(info.status.as_str()),
-            )
-            .col_expr(query_instance::Column::FinishedAt, Expr::value(Utc::now()))
-            .col_expr(
-                query_instance::Column::OptimizationDurationNs,
-                Expr::value(info.optimization_duration_ns),
-            )
-            .col_expr(query_instance::Column::OutcomeDetails, Expr::value(details))
-            .filter(query_instance::Column::QueryInstanceId.eq(id.to_string()))
-            .filter(query_instance::Column::Status.eq(QueryStatus::Running.as_str()))
-            .filter(query_instance::Column::EncodingVersion.eq(ENCODING_VERSION))
+        let result = terminal_update(id, &info, Utc::now())?
             .exec(&self.db)
             .await?;
         let stored = self.require_instance(id).await?;
@@ -460,6 +465,33 @@ impl QueryHistoryStore {
             .map(decode_instance)
             .collect()
     }
+}
+
+fn terminal_update(
+    id: QueryInstanceId,
+    info: &FinishQueryInstance,
+    at: DateTimeUtc,
+) -> Result<sea_orm::UpdateMany<query_instance::Entity>, HistoryError> {
+    if info.status == QueryStatus::Running || info.optimization_duration_ns < 0 {
+        return Err(HistoryError::InvalidInput {
+            message: "completion requires a terminal status and nonnegative duration",
+        });
+    }
+    let details = encode(info.outcome_details.clone())?;
+    Ok(query_instance::Entity::update_many()
+        .col_expr(
+            query_instance::Column::Status,
+            Expr::value(info.status.as_str()),
+        )
+        .col_expr(query_instance::Column::FinishedAt, Expr::value(at))
+        .col_expr(
+            query_instance::Column::OptimizationDurationNs,
+            Expr::value(info.optimization_duration_ns),
+        )
+        .col_expr(query_instance::Column::OutcomeDetails, Expr::value(details))
+        .filter(query_instance::Column::QueryInstanceId.eq(id.to_string()))
+        .filter(query_instance::Column::Status.eq(QueryStatus::Running.as_str()))
+        .filter(query_instance::Column::EncodingVersion.eq(ENCODING_VERSION)))
 }
 
 fn canonicalize(value: Value) -> Value {

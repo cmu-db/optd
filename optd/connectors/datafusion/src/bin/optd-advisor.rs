@@ -3,17 +3,11 @@
 mod private_catalogs;
 #[path = "optd-advisor/upload.rs"]
 mod upload;
+#[path = "optd-advisor/workload.rs"]
+mod workload;
 use private_catalogs::PrivateCatalog;
-use std::{
-    net::SocketAddr,
-    path::PathBuf,
-    process::Stdio,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::{net::SocketAddr, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use workload::{History, WorkerReport};
 
 use axum::{
     Json, Router,
@@ -25,16 +19,12 @@ use axum::{
 };
 use clap::Parser;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use optd_catalog::{
-    migration::{Migrator, MigratorTrait},
-    query_history::{
-        BeginQueryInstance, FinishQueryInstance, QueryHistoryStore, QueryInstanceId, QueryStatus,
-    },
+use optd_catalog::query_history::{
+    IncompleteReason, QueryInstanceId, QueryStatus, WorkloadOutcome,
 };
 use optd_datafusion::postgres_advisor::{
     AdvisorError, PlanningOutput, PlanningSnapshot, PlanningTable, plan_imported_sql, plan_sql,
 };
-use sea_orm::Database;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
@@ -48,8 +38,6 @@ const BODY_LIMIT: usize = 64 * 1024;
 const SQL_LIMIT: usize = 32 * 1024;
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const SLOTS: usize = 2;
-const HISTORY_LIMIT: usize = 1000;
-const HISTORY_TIMEOUT: Duration = Duration::from_millis(300);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_TIMEOUT: Duration = Duration::from_secs(8);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -60,8 +48,11 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:7432")]
     bind: SocketAddr,
     /// Keep request metadata in memory until shutdown. Never store SQL or templates.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "history_db")]
     history: bool,
+    /// Keep metadata-only history for registered dataset requests in a private SQLite file.
+    #[arg(long, value_name = "PATH")]
+    history_db: Option<PathBuf>,
     /// Load a trusted offline export as the private dataset. Never accepts HTTP uploads.
     #[arg(long, requires = "catalog_version")]
     catalog: Option<PathBuf>,
@@ -164,65 +155,8 @@ impl Submission {
     }
 }
 
-struct History {
-    store: QueryHistoryStore,
-    remaining: AtomicUsize,
-}
-
-impl History {
-    async fn open() -> Result<Self, sea_orm::DbErr> {
-        let db = Database::connect("sqlite::memory:").await?;
-        Migrator::up(&db, None).await?;
-        Ok(Self {
-            store: QueryHistoryStore::new(db),
-            remaining: AtomicUsize::new(HISTORY_LIMIT),
-        })
-    }
-
-    async fn begin(
-        &self,
-        id: QueryInstanceId,
-        dataset_id: &str,
-        version: &str,
-    ) -> Result<(), &'static str> {
-        self.remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .map_err(|_| "capacity")?;
-        let info = BeginQueryInstance {
-            instance_id: id,
-            template: None,
-            request: json!({"capture":"metadata_only"}),
-            resolution_context: json!({"dataset_id":dataset_id,"catalog_version":version}),
-            optimizer_configuration: json!({"backend":"postgres_advisor"}),
-            implementation_descriptor: json!({"crate_version":env!("CARGO_PKG_VERSION")}),
-        };
-        match timeout(HISTORY_TIMEOUT, self.store.begin(info)).await {
-            Ok(Ok(_)) => Ok(()),
-            _ => Err("begin_unavailable"),
-        }
-    }
-
-    async fn finish(
-        &self,
-        id: QueryInstanceId,
-        status: QueryStatus,
-        elapsed: Duration,
-    ) -> Result<(), &'static str> {
-        let info = FinishQueryInstance {
-            status,
-            optimization_duration_ns: elapsed.as_nanos().min(i64::MAX as u128) as i64,
-            outcome_details: json!({}),
-        };
-        match timeout(HISTORY_TIMEOUT, self.store.finish(id, info)).await {
-            Ok(Ok(_)) => Ok(()),
-            _ => Err("completion_unavailable"),
-        }
-    }
-}
-
 struct App {
     private: Option<Arc<PrivateCatalog>>,
-    authority: String,
     slots: Arc<Semaphore>,
     history: Option<History>,
 }
@@ -244,7 +178,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .zip(args.catalog_version)
         .map(|(path, version)| PrivateCatalog::load(&path, version))
         .transpose()?;
-    let history = if args.history {
+    let history = if let Some(path) = args.history_db {
+        Some(History::open_file(&path).await?)
+    } else if args.history {
         Some(History::open().await?)
     } else {
         None
@@ -254,12 +190,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let slots = Arc::new(Semaphore::new(SLOTS));
     let state = Arc::new(App {
         private: private.map(Arc::new),
-        authority: authority.clone(),
         slots: slots.clone(),
         history,
     });
     let app = if args.allow_catalog_upload {
-        Router::new().merge(upload::routes())
+        upload::routes(slots.clone())
     } else {
         Router::new()
     };
@@ -274,8 +209,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut datasets = DATASETS.iter().map(|dataset| json!(dataset)).collect::<Vec<_>>();
                 let mut hints = vec!["Leading"];
                 if let Some(catalog) = &app.private {
-                    datasets.push(json!({"id":private_catalogs::ID,"version":catalog.version,"physical":catalog.physical}));
-                    if catalog.physical {
+                    datasets.push(json!({"id":private_catalogs::ID,"version":catalog.version,"physical":catalog.physical()}));
+                    if catalog.physical() {
                         hints.extend(["SeqScan", "IndexScan", "HashJoin", "NestLoop"]);
                     }
                 }
@@ -289,7 +224,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/optimize",
             post(optimize).layer(DefaultBodyLimit::max(BODY_LIMIT)),
         )
-        .layer(middleware::from_fn_with_state(state.clone(), local_only))
+        .layer(middleware::from_fn_with_state(authority.clone(), local_only))
         .with_state(state);
     eprintln!("planning-only advisor listening on http://{authority}");
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -317,15 +252,15 @@ fn error(status: StatusCode, code: &str) -> Reply {
     (status, Json(json!({"code":code})))
 }
 
-async fn local_only(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+async fn local_only(State(authority): State<String>, request: Request, next: Next) -> Response {
     let mut hosts = request.headers().get_all(header::HOST).iter();
     let mut origins = request.headers().get_all(header::ORIGIN).iter();
     let mut response =
-        if hosts.next().is_none_or(|h| h != app.authority.as_str()) || hosts.next().is_some() {
+        if hosts.next().is_none_or(|h| h != authority.as_str()) || hosts.next().is_some() {
             error(StatusCode::FORBIDDEN, "invalid_host").into_response()
         } else if origins
             .next()
-            .is_some_and(|o| o != format!("http://{}", app.authority).as_str())
+            .is_some_and(|o| o != format!("http://{authority}").as_str())
             || origins.next().is_some()
         {
             error(StatusCode::FORBIDDEN, "invalid_origin").into_response()
@@ -367,28 +302,45 @@ async fn optimize(State(app): State<Arc<App>>, request: Request) -> Reply {
         let id = QueryInstanceId::new();
         let started = Instant::now();
         let mut issue = match &app.history {
-            Some(history) => history.begin(id, &input.dataset_id, &version).await.err(),
+            Some(history) => history
+                .begin(id, &input.dataset_id, &version, private.as_deref())
+                .await
+                .err(),
             None => None,
         };
         let acknowledged = app.history.is_some() && issue.is_none();
-        let (status, Json(mut body)) = match run_worker(input, private.as_deref()).await {
-            Ok(reply) => reply,
-            Err(reason) => {
-                if reason == "worker_cleanup_failed" {
-                    permit.forget();
+        let record = acknowledged && app.history.as_ref().is_some_and(History::is_durable);
+        let ((status, Json(mut body)), outcome) =
+            match run_worker(input, private.as_deref(), record).await {
+                Ok(result) => result,
+                Err(reason) => {
+                    let incomplete = match reason {
+                        "worker_cleanup_failed" => {
+                            permit.forget();
+                            IncompleteReason::CleanupFailure
+                        }
+                        "worker_timeout" => IncompleteReason::Timeout,
+                        "worker_output_limit" => IncompleteReason::OutputLimit,
+                        _ => IncompleteReason::WorkerFailure,
+                    };
+                    (
+                        error(StatusCode::SERVICE_UNAVAILABLE, reason),
+                        Some(WorkloadOutcome::Incomplete { reason: incomplete }),
+                    )
                 }
-                error(StatusCode::SERVICE_UNAVAILABLE, reason)
-            }
-        };
+            };
         if let Some(history) = &app.history
             && acknowledged
         {
-            let outcome = match status {
+            let legacy_status = match status {
                 StatusCode::OK => QueryStatus::Optimized,
                 StatusCode::UNPROCESSABLE_ENTITY => QueryStatus::Failed,
                 _ => QueryStatus::Cancelled,
             };
-            issue = history.finish(id, outcome, started.elapsed()).await.err();
+            issue = history
+                .finish(id, legacy_status, started.elapsed(), outcome)
+                .await
+                .err();
         }
         body["request_id"] = json!(id);
         body["history"] = json!({
@@ -405,22 +357,29 @@ async fn optimize(State(app): State<Arc<App>>, request: Request) -> Reply {
 async fn run_worker(
     input: Submission,
     private: Option<&PrivateCatalog>,
-) -> Result<Reply, &'static str> {
+    record: bool,
+) -> Result<(Reply, Option<WorkloadOutcome>), &'static str> {
     let deadline = Instant::now() + WORKER_TIMEOUT;
     // A single JSON line precedes the pinned export. No path crosses the pipe.
-    let mut bytes = serde_json::to_vec(&(&input, private.map(|catalog| &catalog.version)))
+    let mut bytes = serde_json::to_vec(&(&input, private.map(|catalog| &catalog.version), record))
         .map_err(|_| "worker_failed")?;
     bytes.push(b'\n');
     if let Some(catalog) = private {
         bytes.extend_from_slice(&catalog.bytes);
     }
     let body = launch_worker("--worker", &bytes, deadline).await?;
+    let (body, outcome) = if record {
+        let report: WorkerReport = serde_json::from_value(body).map_err(|_| "worker_failed")?;
+        (report.response, Some(report.outcome))
+    } else {
+        (body, None)
+    };
     let status = if body.get("code").is_some() {
         StatusCode::UNPROCESSABLE_ENTITY
     } else {
         StatusCode::OK
     };
-    Ok((status, Json(body)))
+    Ok(((status, Json(body)), outcome))
 }
 
 async fn launch_worker(mode: &str, bytes: &[u8], deadline: Instant) -> Result<Value, &'static str> {
@@ -499,7 +458,7 @@ async fn read_worker_input(limit: usize) -> Result<Vec<u8>, Box<dyn std::error::
 async fn worker() -> Result<(), Box<dyn std::error::Error>> {
     let bytes = read_worker_input(BODY_LIMIT + 256 + private_catalogs::MAX_BYTES).await?;
     let mut parts = bytes.splitn(2, |byte| *byte == b'\n');
-    let (input, version): (Submission, Option<String>) =
+    let (input, version, record): (Submission, Option<String>, bool) =
         serde_json::from_slice(parts.next().unwrap())?;
     let result = if let Some(version) = version {
         let import = private_catalogs::import(parts.next().ok_or("missing catalog")?, version)?;
@@ -508,7 +467,17 @@ async fn worker() -> Result<(), Box<dyn std::error::Error>> {
         let dataset = input.dataset().ok_or("unknown dataset")?;
         plan_sql(&dataset.snapshot(), &input.sql).await
     };
-    write_worker_output(&plan_json(result)?).await?;
+    let bytes = if record {
+        let outcome = workload::summarize(&result);
+        let response = match result {
+            Ok(output) => serde_json::to_value(output.response)?,
+            Err(err) => json!({"code":err.code,"message":err.message}),
+        };
+        serde_json::to_vec(&WorkerReport { response, outcome })?
+    } else {
+        plan_json(result)?
+    };
+    write_worker_output(&bytes).await?;
     Ok(())
 }
 
@@ -528,39 +497,6 @@ async fn write_worker_output(bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn history_is_metadata_only_capped_and_private_to_one_server() {
-        let history = History::open().await.unwrap();
-        history.remaining.store(1, Ordering::Relaxed);
-        let id = QueryInstanceId::new();
-        history
-            .begin(id, DATASETS[0].id, DATASETS[0].version)
-            .await
-            .unwrap();
-        history
-            .finish(id, QueryStatus::Failed, Duration::from_millis(1))
-            .await
-            .unwrap();
-        let row = history.store.get_instance(id).await.unwrap().unwrap();
-        assert_eq!(row.status, QueryStatus::Failed);
-        assert_eq!(row.query_id, None);
-        assert_eq!(row.catalog_snapshot_id, None);
-        assert_eq!(row.request, json!({"capture":"metadata_only"}));
-        assert_eq!(
-            row.resolution_context,
-            json!({"dataset_id":"people","catalog_version":"people-v1"})
-        );
-        assert_eq!(row.outcome_details, Some(json!({})));
-        assert_eq!(
-            history
-                .begin(QueryInstanceId::new(), DATASETS[1].id, DATASETS[1].version)
-                .await,
-            Err("capacity")
-        );
-        let other = History::open().await.unwrap();
-        assert!(other.store.get_instance(id).await.unwrap().is_none());
-    }
 
     #[cfg(unix)]
     #[tokio::test]

@@ -28,7 +28,8 @@ Use the pinned PostgreSQL install above and run this check locally with trusted 
 check starts its own loopback advisor and socket-only PostgreSQL clusters. It does not accept an
 existing database or execute queries supplied on the command line.
 
-1. Build `optd-advisor` from the checkout you want to verify. Use a dedicated Cargo target directory.
+1. Build `optd-advisor` from the same checkout as `web_check.py`. This check requires scoped
+   physical advice. The [historical benchmark](../benchmark.md) uses its own pinned advisor.
 2. Build `pg_hint_plan` `REL19_1_9_0` against the pinned install. Verify the
    [release archive checksum](../benchmark.md#prepare-a-live-run-only-after-approval) first.
 3. Build `contrib/pageinspect` from the pinned PostgreSQL checkout. Keep both shared libraries
@@ -65,8 +66,12 @@ unchanged. It compares result multisets against the original and fixture expecta
 duplicates, SQL NULLs, and an empty string. It checks the directed join tree, scan and join methods,
 index names, and actual parallelism in `EXPLAIN ANALYZE` JSON. The repeated-key case checks the
 outer-key `Index Cond` and the number of inner index loops. The same case runs with hints disabled
-to show that PostgreSQL can choose a different plan. The `ORDER BY` case must return explicit
-`unsupported` status and only a `Leading` hint. No timing comparisons run.
+to show that PostgreSQL can choose a different plan. The unsorted probe requires `full` scope.
+Adding `ORDER BY` requires `join_subtree` scope and a reason why the root is unsupported.
+Both must direct the same nested loop: scan `e` sequentially, probe `l` with `probe_lookup_pkey`,
+and disable parallel workers. PostgreSQL chooses the sort. A separate inequality join
+(`e.lookup_id < l.id` with `l.id <= 11`) must return `unsupported` and only a `Leading` hint.
+No timing comparisons run.
 
 Keep the output directory private and outside Git. It contains the export, original SQL, complete
 hinted SQL, response, and plan evidence for each case. JOB uses the raw export. The repeated-key

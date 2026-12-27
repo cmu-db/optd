@@ -15,24 +15,29 @@ use optd_datafusion::postgres_advisor::{PhysicalAdvice, PlanningResponse, plan_i
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 use sha2::{Digest, Sha256};
-use tokio::time::{Instant, timeout};
+use tokio::{
+    sync::Semaphore,
+    time::{Instant, timeout},
+};
 
 use self::plan_dag::PlanDag;
 use super::{
-    App, BODY_TIMEOUT, Reply, SQL_LIMIT, WORKER_TIMEOUT, error, launch_worker, plan_json,
+    BODY_TIMEOUT, Reply, SQL_LIMIT, WORKER_TIMEOUT, error, launch_worker, plan_json,
     private_catalogs, read_worker_input, write_worker_output,
 };
 
 const BODY_LIMIT: usize = 32 * 1024 * 1024;
 
-pub(super) fn routes() -> Router<Arc<App>> {
-    Router::new().route(
-        "/api/optimize/upload",
-        post(optimize).layer(DefaultBodyLimit::max(BODY_LIMIT)),
-    )
+pub(super) fn routes<S: Clone + Send + Sync + 'static>(slots: Arc<Semaphore>) -> Router<S> {
+    Router::new()
+        .route(
+            "/api/optimize/upload",
+            post(optimize).layer(DefaultBodyLimit::max(BODY_LIMIT)),
+        )
+        .with_state(slots)
 }
 
-async fn optimize(State(app): State<Arc<App>>, request: Request) -> Reply {
+async fn optimize(State(slots): State<Arc<Semaphore>>, request: Request) -> Reply {
     let mut media_types = request.headers().get_all(header::CONTENT_TYPE).iter();
     let is_json = media_types
         .next()
@@ -45,7 +50,7 @@ async fn optimize(State(app): State<Arc<App>>, request: Request) -> Reply {
     if request.body().size_hint().lower() > BODY_LIMIT as u64 {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request");
     }
-    let Ok(permit) = app.slots.clone().try_acquire_owned() else {
+    let Ok(permit) = slots.try_acquire_owned() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "busy");
     };
     let bytes = match timeout(BODY_TIMEOUT, Bytes::from_request(request, &())).await {

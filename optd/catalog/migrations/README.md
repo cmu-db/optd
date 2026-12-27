@@ -16,6 +16,7 @@ Executable SeaORM migrations live in `src/migration/` and currently create:
 - `optd_adv_stats` (optional advanced objects)
 - `optd_query` (immutable SQL templates)
 - `optd_query_instance` (optimization requests)
+- `optd_query_event` (append-only workload events)
 
 Temporal catalog entities use private auto-generated `row_id` primary keys for
 SeaORM persistence only; durable catalog identity remains in stable object IDs.
@@ -45,6 +46,10 @@ history writes do not advance metadata snapshots, schema versions or object coun
 UUID identities are independent of catalog object allocation. Versioned JSON text
 keeps connector payloads backend-neutral. Existing metadata/statistics tables and
 frozen migrations are unchanged.
+
+The sixth migration (`query_events`) adds only `optd_query_event`. The primary key
+is `(query_instance_id, sequence)` and a foreign key references the existing instance.
+No events are backfilled for old requests. The migration does not publish a snapshot.
 
 Back up existing catalogs and stop all writers before upgrading. The single-history
 migration is transactional on SQLite and PostgreSQL and rejects ambiguous legacy

@@ -7,6 +7,7 @@ pub mod index;
 pub mod metadata;
 pub mod prelude;
 pub mod query;
+pub mod query_event;
 pub mod query_instance;
 pub mod relation;
 pub mod schema;

@@ -2,13 +2,15 @@
 use std::{fs::File, io::Read, path::Path};
 
 use optd_datafusion::postgres_import::{ValidatedImport, validate_bundle};
+use sha2::{Digest, Sha256};
 
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const ID: &str = "private";
 
 pub struct PrivateCatalog {
     pub version: String,
-    pub physical: bool,
+    pub format_version: u32,
+    pub sha256: String,
     pub bytes: Vec<u8>,
 }
 
@@ -34,9 +36,14 @@ impl PrivateCatalog {
         let import = import(&bytes, version.clone())?;
         Ok(Self {
             version,
-            physical: import.bundle().format_version == 2,
+            format_version: import.bundle().format_version,
+            sha256: format!("{:x}", Sha256::digest(&bytes)),
             bytes,
         })
+    }
+
+    pub fn physical(&self) -> bool {
+        self.format_version == 2
     }
 }
 
