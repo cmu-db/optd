@@ -1,3 +1,4 @@
+mod hash_skew;
 mod parameterized;
 
 use super::*;
@@ -93,6 +94,7 @@ fn run_with_policy(
             let recost = model.cost_plan(&plan, cost.root()).unwrap();
             assert_eq!(cost, &recost);
         }
+        PhysicalDecision::SelectedJoinSubtree { .. } => panic!("fallback is not enabled"),
         PhysicalDecision::Skipped(_) => {
             assert_eq!(trace.len(), 1);
             assert_eq!(ctx.query.root(), Some(logical));
@@ -325,6 +327,72 @@ fn joined(query: &mut QueryContext, outer: Operator, inner: Operator, on: Expr) 
         on,
     })
     .add(query)
+}
+
+#[test]
+fn join_subtree_keeps_the_sql_root_and_shares_the_comparison_budget() {
+    let (mut ctx, scan, id, pg) = items(100);
+    let q = &mut ctx.query;
+    let (outer, left) = alias(q, scan, id, "a");
+    let (inner, right) = alias(q, scan, id, "b");
+    let left = ExprData::ColumnRef(left).add(q);
+    let right = ExprData::ColumnRef(right).add(q);
+    let on = ExprData::Binary {
+        op: BinaryOp::Eq,
+        left,
+        right,
+    }
+    .add(q);
+    let join = joined(q, outer, inner, on);
+    q.set_root(join);
+    let (_, join_comparisons) = select(&mut ctx, &pg, RequiredProperties::default());
+
+    let q = &mut ctx.query;
+    let column = ColumnData::new("constant", DataType::Int32).add(q);
+    let literal = ExprData::Literal(ScalarValue::Int32(1)).add(q);
+    let map = OperatorData::Map(Map {
+        execution: Execution::Logical,
+        computations: vec![(column, literal)],
+        input: join,
+    })
+    .add(q);
+
+    let mut plan = |logical_root, limit| {
+        ctx.query.set_root(logical_root);
+        let mut manager = PassManager::new();
+        manager.add_physical_planner(
+            PostgresPhysicalPlanning {
+                metadata: pg.clone(),
+                required: RequiredProperties {
+                    comparison_budget: limit,
+                    ..Default::default()
+                },
+            }
+            .with_join_subtree_fallback(),
+        );
+        let trace = manager.run_with_trace(&mut ctx).unwrap();
+        assert_eq!(ctx.query.root(), Some(logical_root));
+        assert!(
+            trace
+                .iter()
+                .all(|step| step.query.root() == Some(logical_root))
+        );
+        ctx.take_physical_planning().unwrap().decision
+    };
+    let limit = 2 * join_comparisons + 1;
+    assert!(
+        matches!(plan(map, limit - 1), PhysicalDecision::Skipped(PhysicalSkip::BudgetExhausted { limit: n }) if n == limit - 1)
+    );
+    let PhysicalDecision::SelectedJoinSubtree {
+        cost, comparisons, ..
+    } = plan(map, limit)
+    else {
+        panic!("expected a join-subtree winner");
+    };
+    assert_eq!(comparisons, limit);
+    assert!(
+        matches!(cost.root().get(&ctx.query), OperatorData::Join(join) if matches!(join.execution, Execution::Physical { .. }))
+    );
 }
 
 #[test]

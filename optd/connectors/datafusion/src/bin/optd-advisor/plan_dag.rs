@@ -15,6 +15,8 @@ const MAX_DEPTH: usize = 64;
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(super) enum PlanDag<'a> {
     Selected {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<Scope>,
         root_id: usize,
         nodes: Vec<Node<'a>>,
     },
@@ -22,12 +24,20 @@ pub(super) enum PlanDag<'a> {
     Unavailable,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Scope {
+    JoinSubtree,
+}
+
 impl<'a> PlanDag<'a> {
     pub(super) fn project(output: &'a PlanningOutput) -> Self {
-        let Some(PhysicalDecision::Selected { cost, .. }) =
-            output.physical.as_ref().map(|result| &result.decision)
-        else {
-            return Self::LogicalOnly;
+        let (cost, scope) = match output.physical.as_ref().map(|result| &result.decision) {
+            Some(PhysicalDecision::Selected { cost, .. }) => (cost, None),
+            Some(PhysicalDecision::SelectedJoinSubtree { cost, .. }) => {
+                (cost, Some(Scope::JoinSubtree))
+            }
+            Some(PhysicalDecision::Skipped(_)) | None => return Self::LogicalOnly,
         };
         let mut walk = Walk::new(&output.plan.query, Some(cost));
         let Some(root_id) = walk.visit(cost.root(), None, 1) else {
@@ -38,6 +48,7 @@ impl<'a> PlanDag<'a> {
             return Self::Unavailable;
         }
         Self::Selected {
+            scope,
             root_id,
             nodes: walk.nodes,
         }

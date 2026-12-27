@@ -1,6 +1,7 @@
 # Compare PG19 plans for JOB 1a and TPC-H SF0.1 Q3
 
-This pilot compares native PostgreSQL, directed `Leading`, and A4 fixed-order physical hints on primary keys only. Q3 is a **fallback control**. It must return `unsupported` with `Leading` only. A faster Q3 run is never a physical-planner win. No joint search or external reranking runs here.
+This pilot compares native PostgreSQL, directed `Leading`, and A4 fixed-order physical hints on primary keys only. Q3 is a **fallback control**. It must return `unsupported` with `Leading` only. A faster Q3 run is never a physical-planner win. No joint search or external reranking runs here. Use an advisor at `81ba0a8` for this historical pilot.
+An advisor with join-subtree fallback can select Q3, so this pilot rejects its response.
 
 ## Check offline
 
@@ -17,7 +18,7 @@ Use an idle, dedicated Linux host outside CI, as an unprivileged user. Reserve t
 
 - Use the [F1 install](pg19/README.md) for PostgreSQL 19.0, with its recorded source checkout still present. Set `prefix` to the install path. Never supply a server or an existing data directory.
 - Set `library` to the trusted absolute path of `pg_hint_plan.so` built from `REL19_1_9_0` against that install. Verify the release archive SHA-256 `dec53df4a4a1119adcacdbb324859639c7105ee93dca7b499b3b1c6669386383`. The runner loads it per session, not via a global install.
-- Use the reviewed release `optd-advisor` binary for this revision. If necessary, build it **before** reserving the host, with a dedicated `CARGO_TARGET_DIR`, `cargo build --offline --locked --release -p optd-datafusion --bin optd-advisor`. Set `advisor` to the binary path. The runner speaks A4's `--worker` protocol over pipes. It never opens an HTTP endpoint or executes SQL from a response.
+- Use the reviewed release `optd-advisor` binary at `81ba0a8`. If necessary, build it **before** reserving the host. Set a dedicated `CARGO_TARGET_DIR` and run `cargo build --offline --locked --release -p optd-datafusion --bin optd-advisor` in that checkout. Set `advisor` to the binary path. The runner speaks the `--worker` protocol over pipes. It never opens an HTTP endpoint or executes SQL from a response.
 - Reuse the [pinned data cache](../../docs/data_generation.md). The runner checks all 21 JOB and eight TPC-H Parquet files against `scripts/{job,tpch}.sha256` before starting F1. It never fetches missing files.
 
 ```sh

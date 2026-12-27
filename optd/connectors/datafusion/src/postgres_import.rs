@@ -7,7 +7,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use optd_core::{
     BoundedVec, ColumnStatistics, ForeignKey, TableConstraints, TableRef, TableStatistics,
     UniqueKey,
-    physical::postgres::{PgPlanningMetadata, PgRelationStats, PgUniqueBTree},
+    physical::postgres::{PgHashKeyStats, PgPlanningMetadata, PgRelationStats, PgUniqueBTree},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -196,6 +196,36 @@ pub struct PgIndexKey {
     pub collation_deterministic: Option<bool>,
 }
 
+fn hash_key_stats(column: &PgColumn, stats: &TableStatistics) -> Option<PgHashKeyStats> {
+    if stats
+        .constraints
+        .unique_keys
+        .iter()
+        .any(|key| matches!(key.columns(), [name] if *name == column.name))
+    {
+        return Some(PgHashKeyStats::Unique);
+    }
+    // Require a retained distribution, but use the original fraction before
+    // conversion to integer counts. A discarded MCV is not a no-MCV sample.
+    let distribution = stats
+        .column_statistics
+        .get(&column.name)?
+        .distribution
+        .as_ref()?;
+    if let Some(frequencies) = &column.mcv_frequencies {
+        distribution.most_common_values.as_ref()?;
+        return frequencies
+            .iter()
+            .copied()
+            .reduce(f64::max)
+            .map(PgHashKeyStats::MostCommon);
+    }
+    let histogram = distribution.histogram.as_ref()?;
+    (!histogram.buckets().is_empty()
+        && histogram.completeness() != optd_core::StatisticsCompleteness::Partial)
+        .then_some(PgHashKeyStats::HistogramOnly)
+}
+
 /// A fully validated logical snapshot and its original, sensitive export.
 #[derive(Clone)]
 pub struct ValidatedImport {
@@ -231,7 +261,8 @@ impl ValidatedImport {
         })?;
         let mut relations = BTreeMap::new();
         let mut unique_btrees = BTreeMap::new();
-        for relation in &self.bundle.relations {
+        let mut hash_keys = BTreeMap::new();
+        for (relation, table) in self.bundle.relations.iter().zip(&self.snapshot.tables) {
             if relation.rows < 0.0 {
                 continue;
             }
@@ -241,6 +272,14 @@ impl ValidatedImport {
                 pages: relation.pages as f64,
                 rows: relation.rows,
             };
+            let mut keys = BTreeMap::new();
+            if let Some(statistics) = &table.statistics {
+                for column in &relation.columns {
+                    if let Some(key) = hash_key_stats(column, statistics) {
+                        keys.insert(column.name.clone(), key);
+                    }
+                }
+            }
             let mut indexes = BTreeMap::new();
             for index in &relation.indexes {
                 let [key] = index.keys.as_slice() else {
@@ -297,6 +336,9 @@ impl ValidatedImport {
                 TableRef::partial(schema, name),
                 TableRef::full(self.snapshot.catalog.as_str(), schema, name),
             ] {
+                if !keys.is_empty() {
+                    hash_keys.insert(table.clone(), keys.clone());
+                }
                 if !indexes.is_empty() {
                     unique_btrees.insert(table.clone(), indexes.clone());
                 }
@@ -305,6 +347,7 @@ impl ValidatedImport {
         }
         Ok(PgPlanningMetadata {
             relations,
+            hash_keys,
             unique_btrees,
             total_table_pages: None,
             effective_cache_bytes: settings.effective_cache_bytes,

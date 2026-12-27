@@ -102,6 +102,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             let tree = QueryFormatter::new(&ctx.query).format_root(cost.root(), Some(cost))?;
             println!("{}", BoxDrawingRenderer::default().render(&tree));
         }
+        PhysicalDecision::SelectedJoinSubtree { .. } => {
+            return Err("unexpected join-subtree advice".into());
+        }
         PhysicalDecision::Skipped(reason) => return Err(format!("skipped: {reason:?}").into()),
     }
     Ok(())

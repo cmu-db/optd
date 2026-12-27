@@ -246,6 +246,7 @@ fn private_snapshot_is_pinned_across_workers_and_never_applies_to_synthetic_requ
     assert_eq!(status, 200, "{response}");
     assert_eq!(response["catalog_version"], "fixture-v2");
     assert_eq!(response["physical"]["status"], "selected");
+    assert_eq!(response["physical"]["scope"], "full");
     let hints = response["hints"]
         .as_array()
         .unwrap()
@@ -260,16 +261,20 @@ fn private_snapshot_is_pinned_across_workers_and_never_applies_to_synthetic_requ
         format!("/*+ {} */\n{sql}", hints.join(" "))
     );
     let sorted = "SELECT a.x FROM t a JOIN t b ON a.x = b.x ORDER BY a.x";
-    let (status, skipped) = server.post(json!({"dataset_id":"private","sql":sorted}));
-    assert_eq!(status, 200, "{skipped}");
-    assert_eq!(skipped["physical"]["status"], "unsupported");
-    assert!(skipped["physical"].get("plan").is_none());
-    assert_eq!(skipped["hints"].as_array().unwrap().len(), 1);
+    let (status, partial) = server.post(json!({"dataset_id":"private","sql":sorted}));
+    assert_eq!(status, 200, "{partial}");
+    assert_eq!(partial["physical"]["status"], "selected");
+    assert_eq!(partial["physical"]["scope"], "join_subtree");
+    let hints = partial["hints"].as_array().unwrap();
+    assert!(hints[0].as_str().unwrap().starts_with("Leading(("));
+    assert!(hints.iter().any(|hint| {
+        let hint = hint.as_str().unwrap();
+        hint.starts_with("HashJoin(") || hint.starts_with("NestLoop(")
+    }));
     assert!(
-        skipped["hints"][0]
-            .as_str()
-            .unwrap()
-            .starts_with("Leading((")
+        !hints
+            .iter()
+            .any(|hint| hint.as_str().unwrap().starts_with("Set("))
     );
     let (_, logical) = server.post(json!({"dataset_id":"people","sql":"SELECT id FROM person"}));
     assert!(logical.get("physical").is_none());
@@ -457,16 +462,66 @@ fn uploads_preserve_snapshot_bytes_and_never_register_or_record_them() {
     let (status, other) = server.upload("SELECT x FROM other", &other);
     assert_eq!(status, 200, "{other}");
     assert_ne!(other["catalog_version"], version);
-    let (status, skipped) =
-        server.upload("SELECT a.x FROM t a JOIN t b ON a.x=b.x ORDER BY a.x", PG19);
-    assert_eq!(status, 200, "{skipped}");
-    assert_eq!(skipped["catalog_version"], version);
-    assert_eq!(skipped["physical"]["status"], "unsupported");
-    assert!(skipped["physical"].get("plan").is_none());
-    let [hint] = skipped["hints"].as_array().unwrap().as_slice() else {
-        panic!("{skipped}");
-    };
-    assert!(hint.as_str().unwrap().starts_with("Leading(("));
+    let sql = "-- keep bytes\r\nSELECT a.x, sum(b.x * 2) AS total FROM t a JOIN t b ON a.x=b.x GROUP BY a.x ORDER BY total LIMIT 5;  \n";
+    let (status, partial) = server.upload(sql, PG19);
+    assert_eq!(status, 200, "{partial}");
+    assert_eq!(partial["catalog_version"], version);
+    assert_eq!(partial["physical"]["status"], "selected");
+    assert_eq!(partial["physical"]["scope"], "join_subtree");
+    assert!(partial["physical"]["root_unsupported_reason"].is_string());
+    assert_eq!(partial["physical"]["plan"]["kind"], "join");
+    assert!(partial["physical"]["plan"]["total"].is_number());
+    for pass in partial["passes"].as_array().unwrap() {
+        assert!(pass["root"].get("total").is_none());
+    }
+    let hints = partial["hints"].as_array().unwrap();
+    assert_eq!(
+        hints.last().unwrap(),
+        "Set(max_parallel_workers_per_gather 0)"
+    );
+    let hints = hints
+        .iter()
+        .map(|hint| hint.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(partial["original_sql"], sql);
+    assert_eq!(partial["hinted_sql"], format!("/*+ {hints} */\n{sql}"));
+
+    // A join with no supported equality and a single-table sort cannot produce a partial join plan.
+    for (sql, hint_count) in [
+        ("SELECT a.x FROM t a JOIN t b ON a.x<b.x ORDER BY a.x", 1),
+        ("SELECT x FROM t ORDER BY x", 0),
+    ] {
+        let (status, skipped) = server.upload(sql, PG19);
+        assert_eq!(status, 200, "{skipped}");
+        assert_eq!(skipped["physical"]["status"], "unsupported");
+        assert!(skipped["physical"].get("plan").is_none());
+        assert_eq!(skipped["hints"].as_array().unwrap().len(), hint_count);
+    }
+    for (sql, code) in [
+        (
+            "SELECT a.x FROM t a LEFT JOIN t b ON a.x=b.x ORDER BY a.x",
+            "unsupported_join",
+        ),
+        (
+            "SELECT a.x FROM (SELECT x FROM t) a JOIN t b ON a.x=b.x ORDER BY a.x",
+            "unsupported_relation",
+        ),
+        ("SELECT a.x FROM t a, t a ORDER BY a.x", "ambiguous_alias"),
+        (
+            "/*+ SeqScan(t) */ SELECT x FROM t ORDER BY x",
+            "existing_hints",
+        ),
+        (
+            "SELECT t0.x FROM t t0, t t1, t t2, t t3, t t4, t t5, t t6, t t7, t t8 ORDER BY t0.x",
+            "relation_limit",
+        ),
+    ] {
+        let (status, rejected) = server.upload(sql, PG19);
+        assert_eq!(status, 422, "{rejected}");
+        assert_eq!(rejected["code"], code);
+        assert!(rejected.get("hinted_sql").is_none());
+    }
     assert_eq!(
         server.post(json!({"dataset_id":"private","sql":sql})).0,
         404
@@ -490,6 +545,7 @@ fn upload_dag_projects_only_the_priced_winner_in_input_order() {
             ("scan", Some("BTree")) => "index_scan",
             ("scan", Some("Sequential")) => "seq_scan",
             ("join", Some("NestedLoop")) => "nested_loop",
+            ("join", Some("Hash")) => "hash_join",
             ("selection", _) => "filter",
             (kind, _) => kind,
         };
@@ -520,9 +576,14 @@ fn upload_dag_projects_only_the_priced_winner_in_input_order() {
     }
 
     let server = Server::spawn(true, None, true);
-    let sql = "SELECT a.x FROM t a JOIN t b ON a.x=b.x JOIN t c ON b.x=c.x WHERE c.x=42";
-    let mut catalog: Value = serde_json::from_str(PG19).unwrap();
-    for measured in [true, false] {
+    let full = "SELECT a.x FROM t a JOIN t b ON a.x=b.x JOIN t c ON b.x=c.x WHERE c.x=42";
+    let partial = "SELECT a.x, sum(b.x * 2) AS total FROM t a JOIN t b ON a.x=b.x JOIN t c ON b.x=c.x WHERE c.x=42 GROUP BY a.x ORDER BY total LIMIT 5";
+    for (sql, measured, scope) in [
+        (full, true, None),
+        (full, false, None),
+        (partial, true, Some("join_subtree")),
+    ] {
+        let mut catalog: Value = serde_json::from_str(PG19).unwrap();
         if !measured {
             catalog["relations"][0]["indexes"][0]
                 .as_object_mut()
@@ -548,6 +609,8 @@ fn upload_dag_projects_only_the_priced_winner_in_input_order() {
         assert_eq!(advice["history"]["enabled"], false);
         let dag = &advice["plan_dag"];
         assert_eq!(dag["status"], "selected");
+        assert_eq!(dag.get("scope"), scope.map(|scope| json!(scope)).as_ref());
+        assert_eq!(advice["physical"]["scope"], scope.unwrap_or("full"));
         assert_eq!(post(true)["plan_dag"], *dag);
         let records = dag["nodes"].as_array().unwrap();
         let nodes: HashMap<_, _> = records
@@ -561,8 +624,22 @@ fn upload_dag_projects_only_the_priced_winner_in_input_order() {
         assert_eq!(nodes.len(), records.len());
         let mut seen = BTreeSet::new();
         let mut scans = Vec::new();
+        let root_id = dag["root_id"].as_u64().unwrap();
+        if scope.is_some() {
+            assert!(matches!(
+                nodes[&root_id]["operator"].as_str(),
+                Some("hash_join" | "nested_loop")
+            ));
+            assert!(
+                advice["passes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|pass| pass["root"].get("total").is_none())
+            );
+        }
         check_node(
-            dag["root_id"].as_u64().unwrap(),
+            root_id,
             &nodes,
             &advice["physical"]["plan"],
             &mut seen,
@@ -605,7 +682,7 @@ fn upload_dag_preserves_sql_aliases_and_distinguishes_logical_fallback() {
         assert_eq!(scan["alias"], alias);
         assert!(scan.get("index").is_none());
     }
-    let fallback = post("SELECT a.x FROM t a JOIN t b ON a.x=b.x ORDER BY a.x");
+    let fallback = post("SELECT a.x FROM t a JOIN t b ON a.x<b.x ORDER BY a.x");
     assert_eq!(fallback["physical"]["status"], "unsupported");
     assert_eq!(fallback["plan_dag"], json!({"status":"logical_only"}));
     let [hint] = fallback["hints"].as_array().unwrap().as_slice() else {

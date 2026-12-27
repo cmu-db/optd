@@ -30,17 +30,18 @@ pub(super) fn column_literal(
             expr,
             ty: DataType::Date32,
         } if ctx.column(column).ty == DataType::Date32 => {
-            let ExprData::Literal(ScalarValue::Utf8(text)) = expr.get(ctx) else {
-                return None;
-            };
-            Cow::Owned(ScalarValue::Date32(iso_date_days(text)?))
+            Cow::Owned(ScalarValue::Date32(date32_from_iso_literal(*expr, ctx)?))
         }
         _ => return None,
     };
     Some((column, literal, op))
 }
 
-fn iso_date_days(text: &str) -> Option<i32> {
+/// Return the Date32 value of an unambiguous ISO string literal.
+pub(crate) fn date32_from_iso_literal(expr: Expr, ctx: &QueryContext) -> Option<i32> {
+    let ExprData::Literal(ScalarValue::Utf8(text)) = expr.get(ctx) else {
+        return None;
+    };
     // Chrono also accepts signed years, whitespace and unpadded dates.
     if text.len() != 10
         || text.starts_with("0000")

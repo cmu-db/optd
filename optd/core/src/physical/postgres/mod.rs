@@ -7,9 +7,10 @@
 //!
 //! The model assumes a 64-bit server with 8-byte alignment and unit-cost
 //! built-in operators. Hash joins use the supplied distinct count, PG19's
-//! unknown most-common-value rule and the output row estimate for hash matches
-//! before residual checks. No distribution statistics or catalog I/O are
-//! required. The model neither chooses methods nor validates plan properties.
+//! optional base-key skew evidence and the output row estimate for hash
+//! matches before residual checks. Missing evidence retains PG19's conservative
+//! unknown most-common-value rule. No catalog I/O is required. The model
+//! neither chooses methods nor validates plan properties.
 
 mod cost;
 mod metadata;
@@ -18,7 +19,9 @@ pub mod search;
 
 use crate::{BinaryOp, Expr, ExprData, NaryOp, QueryContext};
 pub use cost::PostgresCostModel;
-pub use metadata::{PgPlanningMetadata, PgRelationStats, PgTreeHeight, PgUniqueBTree};
+pub use metadata::{
+    PgHashKeyStats, PgPlanningMetadata, PgRelationStats, PgTreeHeight, PgUniqueBTree,
+};
 
 /// Only equality conjuncts can serve as a hash key. Preserve the original
 /// predicate handle so costing can exclude that one comparison from residuals.

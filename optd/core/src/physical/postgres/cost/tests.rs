@@ -9,6 +9,7 @@ use arrow_schema::{DataType, Field, Schema};
 use std::{num::NonZeroUsize, sync::Arc};
 
 mod index;
+mod joined_key;
 mod scalar;
 mod upper;
 mod validation;

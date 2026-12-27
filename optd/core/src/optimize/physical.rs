@@ -26,18 +26,24 @@ pub trait PhysicalPlanner: Pass {
 /// The outcome of physical planning for one optimizer run.
 #[derive(Debug, PartialEq)]
 pub struct PhysicalPlanningResult {
-    /// Root after logical rewrites, in the same arena as the winner.
+    /// Full query root after logical rewrites, in the same arena as any winner.
     pub logical_root: Operator,
     pub decision: PhysicalDecision,
 }
 
-/// A priced winner or a reason to keep the logical root.
+/// A priced full root, a priced join subtree for advice, or a reason for skipping search.
 #[derive(Debug, PartialEq)]
 pub enum PhysicalDecision {
     /// `cost.root()` is the selected physical root.
     Selected {
         cost: PlanCost,
         comparisons: usize,
+    },
+    /// `cost.root()` prices only a join subtree. The full logical root stays active.
+    SelectedJoinSubtree {
+        cost: PlanCost,
+        comparisons: usize,
+        root_unsupported_reason: String,
     },
     Skipped(PhysicalSkip),
 }
@@ -79,12 +85,17 @@ pub(super) fn run(
     }
     let decision = decision?;
     let result = match &decision {
-        PhysicalDecision::Selected { cost, .. } => {
+        PhysicalDecision::Selected { cost, .. }
+        | PhysicalDecision::SelectedJoinSubtree { cost, .. } => {
             handles::validate(&ctx.query, cost.root(), Some(cost)).map_err(invalid)?;
             validate_root(&ctx.query, &mut ctx.analyses, cost.root())
                 .map_err(|error| invalid(error.to_string()))?;
-            ctx.query.set_root(cost.root());
-            PassResult::Changed
+            if matches!(decision, PhysicalDecision::Selected { .. }) {
+                ctx.query.set_root(cost.root());
+                PassResult::Changed
+            } else {
+                PassResult::Unchanged
+            }
         }
         PhysicalDecision::Skipped(_) => PassResult::Unchanged,
     };

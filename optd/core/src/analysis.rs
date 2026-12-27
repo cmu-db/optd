@@ -17,6 +17,7 @@ mod like;
 mod logical_facts;
 
 use comparison::column_literal;
+pub(crate) use comparison::date32_from_iso_literal;
 
 pub use logical_facts::{
     BaseColumn, ConstraintSet, LogicalFacts, LogicalFactsAnalysis, ValueEquivalenceClasses,
