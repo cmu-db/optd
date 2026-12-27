@@ -5,14 +5,15 @@ import re
 import subprocess
 import tempfile
 
-IDENT = r'"([a-z_]+)"'
+IDENT = r'"([a-z_][a-z_0-9]*)"'
 JOINS = {'Hash Join': 'HashJoin', 'Nested Loop': 'NestLoop', 'Merge Join': 'MergeJoin'}
 SHAPE = ('Node Type', 'Join Type', 'Strategy', 'Partial Mode', 'Parallel Aware',
          'Workers Planned', 'Relation Name', 'Alias', 'Index Name', 'Index Cond',
+         'Scan Direction', 'Parent Relationship',
          'Hash Cond', 'Merge Cond', 'Join Filter', 'Filter', 'Sort Key', 'Group Key')
 
 
-def variants(case, response):
+def variants(case, response, *, pk_names=None):
     hints = response['hints']
     status = response['physical']['status']
     if case.suite == 'tpch' and status != 'unsupported':
@@ -40,13 +41,15 @@ def variants(case, response):
     groups = set()
     for hint in hints[1:]:
         names = re.findall(IDENT, hint)
-        if re.fullmatch(r'SeqScan\("[a-z_]+"\)', hint):
+        if re.fullmatch(rf'SeqScan\({IDENT}\)', hint):
             scans.append(names[0])
-        elif re.fullmatch(r'IndexScan\("[a-z_]+" "[a-z_]+"\)', hint):
-            if names[0] not in aliases or names[1] != aliases[names[0]] + '_pkey':
+        elif re.fullmatch(rf'IndexScan\({IDENT} {IDENT}\)', hint):
+            table = aliases.get(names[0])
+            index = pk_names.get(table) if pk_names is not None else f'{table}_pkey'
+            if table is None or names[1] != index:
                 raise ValueError('unexpected primary key')
             scans.append(names[0])
-        elif (re.fullmatch(r'(HashJoin|NestLoop)\("[a-z_]+"( "[a-z_]+")+\)', hint)
+        elif (re.fullmatch(rf'(?:HashJoin|NestLoop)\({IDENT}(?: {IDENT})+\)', hint)
               and set(names) <= aliases.keys() and len(set(names)) == len(names)):
             groups.add(frozenset(names))
         else:

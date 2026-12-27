@@ -3,6 +3,8 @@
 This pilot compares native PostgreSQL, directed `Leading`, and A4 fixed-order physical hints on primary keys only. Q3 is a **fallback control**. It must return `unsupported` with `Leading` only. A faster Q3 run is never a physical-planner win. No joint search or external reranking runs here. Use an advisor at `81ba0a8` for this historical pilot.
 An advisor with join-subtree fallback can select Q3, so this pilot rejects its response.
 
+To verify the actual HTTP reply instead of generating a benchmark arm, use the [baseline upload comparison](comparison.md).
+
 ## Check offline
 
 From the repository root, run the synthetic controls. They do not start PostgreSQL or the advisor.

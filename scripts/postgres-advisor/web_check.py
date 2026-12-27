@@ -12,6 +12,7 @@ import re
 import select
 import signal
 import subprocess
+import tempfile
 
 from benchmark_inputs import EXPORT, cases, digest, inputs, load
 from benchmark_plans import inspect, used_hints, variants
@@ -44,8 +45,25 @@ def walk(node):
         yield from walk(child)
 
 
+@contextmanager
+def atomic_output(path):
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    os.close(fd)
+    staged = Path(name)
+    try:
+        yield staged
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def write_bytes(path, value):
+    with atomic_output(path) as staged:
+        staged.write_bytes(value)
+
+
 def save(path, value):
-    path.write_text(json.dumps(value, indent=2) + "\n")
+    write_bytes(path, (json.dumps(value, indent=2) + "\n").encode())
 
 
 def literal(path):
@@ -73,13 +91,18 @@ def advisor(binary):
                 raise RuntimeError("advisor did not complete shutdown") from None
 
 
+def post_upload(address, body, response, query, catalog, *, curl="curl"):
+    write_bytes(body, b'{"sql":' + json.dumps(query).encode() + b',"catalog":' + catalog + b'}\n')
+    with atomic_output(response) as staged:
+        return fixture.run(curl, "--disable", "--noproxy", "*", "--max-time", "25", "--silent", "--show-error",
+                           "--header", "Content-Type: application/json", "--data-binary", f"@{body}",
+                           "--output", staged, "--write-out", "%{http_code}",
+                           address + "/api/optimize/upload", capture=True, timeout=30)
+
+
 def submit(address, folder, query, catalog):
-    body, response = folder / "request.json", folder / "response.json"
-    body.write_bytes(b'{"sql":' + json.dumps(query).encode() + b',"catalog":' + catalog + b'}\n')
-    status = fixture.run("curl", "--noproxy", "*", "--max-time", "25", "--silent", "--show-error",
-                         "--header", "Content-Type: application/json", "--data-binary", f"@{body}",
-                         "--output", response, "--write-out", "%{http_code}",
-                         address + "/api/optimize/upload", capture=True, timeout=30)
+    response = folder / "response.json"
+    status = post_upload(address, folder / "request.json", response, query, catalog)
     require(status == "200", f"advisor returned HTTP {status}; see {response}")
     reply = json.loads(response.read_bytes())
     require(reply.get("catalog_version") == "upload-" + hashlib.sha256(catalog).hexdigest()

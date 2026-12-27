@@ -1,7 +1,7 @@
 """Build the pinned PostgreSQL and run a fresh, socket-only fixture."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 import os
@@ -146,15 +146,16 @@ def stop(server):
 
 
 @contextmanager
-def cluster(prefix, *, lifecycle=None, client_timeout=None, scratch_dir=None):
+def cluster(prefix, *, lifecycle=None, client_timeout=None, scratch_dir=None, data_parent=None):
     """Yield a function that runs trusted local SQL in a new fixture session.
 
     The function takes SQL text and returns unaligned psql records. Do not pass
     advisor-submitted SQL or retain the function after the cluster closes.
     Pass stderr=stream to the function to retain psql notices and errors.
     client_timeout bounds each psql call in seconds, including the identity check.
-    Override it per call with timeout=. Set scratch_dir to a local directory
-    with enough space and a short path for the private Unix socket.
+    Override it per call with timeout=. Use raw=True to preserve exact bytes.
+    Set scratch_dir to a local directory with a short path for the private Unix
+    socket. Set data_parent to place PGDATA on a separate volume.
     On expiry subprocess.run kills and reaps
     only the spawned client. Leave the cluster context to stop its server.
     Pass a Lifecycle to record startup through readiness and shutdown through
@@ -167,10 +168,14 @@ def cluster(prefix, *, lifecycle=None, client_timeout=None, scratch_dir=None):
         raise ValueError('scratch path must not contain a comma (PostgreSQL socket list separator)')
     bindir = prefix.resolve(strict=True) / "bin"
     require_version(bindir)
+    data_parent = external_path(data_parent) if data_parent is not None else None
     root = Path(tempfile.mkdtemp(prefix="optd-pg19-", dir=scratch)).resolve()
+    paths = [root]
     server = None
     try:
-        data = root / "data"
+        if data_parent is not None:
+            paths.append(Path(tempfile.mkdtemp(prefix="optd-pg19-data-", dir=data_parent)))
+        data = paths[-1] / "data"
         sock = root / "socket"
         sock.mkdir(mode=0o700)
         run(bindir / "initdb", "-D", data, "--username", ROLE, "--no-locale",
@@ -179,16 +184,18 @@ def cluster(prefix, *, lifecycle=None, client_timeout=None, scratch_dir=None):
         connection = ("--host", str(sock), "--port", str(PORT), "--username", ROLE,
                       "--dbname", "postgres")
 
-        def psql(sql, *, stderr=None, timeout=client_timeout):
+        def psql(sql, *, stderr=None, timeout=client_timeout, raw=False):
             local_only()
             if server.poll() is not None:
                 raise ValueError("the PostgreSQL fixture has closed")
-            output = run(
-                bindir / "psql", *connection, "--no-psqlrc", "--no-password",
-                "--quiet", "--no-align", "--tuples-only", "--set=ON_ERROR_STOP=1",
-                "--record-separator-zero", "--file=-", sql=sql, capture=True, stderr=stderr,
-                timeout=timeout,
-            )
+            command = (bindir / "psql", *connection, "--no-psqlrc", "--no-password",
+                       "--quiet", "--no-align", "--tuples-only", "--set=ON_ERROR_STOP=1",
+                       "--record-separator-zero", "--file=-")
+            if raw:
+                output = subprocess.run(command, input=sql.encode(), stdout=subprocess.PIPE,
+                                        stderr=stderr, check=True, timeout=timeout).stdout
+                return output.removesuffix(b"\0").split(b"\0") if output else []
+            output = run(*command, sql=sql, capture=True, stderr=stderr, timeout=timeout)
             return output.removesuffix("\0").split("\0") if output else []
 
         log = root / "postgres.log"
@@ -223,10 +230,14 @@ def cluster(prefix, *, lifecycle=None, client_timeout=None, scratch_dir=None):
             try:
                 stop(server)
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-                raise RuntimeError(f"could not verify PostgreSQL shutdown; kept {root}: {error}") from error
-        shutil.rmtree(root)
-        if root.exists():
-            raise RuntimeError(f"PostgreSQL scratch directory survived cleanup: {root}")
+                retained = ', '.join(map(str, paths))
+                raise RuntimeError(f"could not verify PostgreSQL shutdown; kept {retained}: {error}") from error
+        with ExitStack() as cleanup:
+            for path in paths:
+                cleanup.callback(shutil.rmtree, path)
+        for path in paths:
+            if path.exists():
+                raise RuntimeError(f"PostgreSQL scratch directory survived cleanup: {path}")
         if lifecycle is not None and server is not None:
             lifecycle.shutdown_seconds = time.monotonic() - shutdown
 
