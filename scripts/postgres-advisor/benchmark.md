@@ -5,6 +5,9 @@ An advisor with join-subtree fallback can select Q3, so this pilot rejects its r
 
 To verify the actual HTTP reply instead of generating a benchmark arm, use the [baseline upload comparison](comparison.md).
 
+For the separate JOB 11c and TPC-H Q3 historical runs, see [offline evidence export](evidence.md).
+Those runs used different planners and protocols. This pilot cannot reproduce them.
+
 ## Check offline
 
 From the repository root, run the synthetic controls. They do not start PostgreSQL or the advisor.

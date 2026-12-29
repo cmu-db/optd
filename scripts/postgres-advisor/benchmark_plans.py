@@ -14,10 +14,15 @@ SHAPE = ('Node Type', 'Join Type', 'Strategy', 'Partial Mode', 'Parallel Aware',
 
 
 def variants(case, response, *, pk_names=None):
+    if case.suite == 'tpch' and response['physical']['status'] != 'unsupported':
+        raise ValueError('Q3 must be an unsupported physical fallback control')
+    return validate_hints(case, response, pk_names=pk_names)
+
+
+def validate_hints(case, response, *, pk_names=None):
+    """Check directed and physical hints independent of the historical pilot's Q3 policy."""
     hints = response['hints']
     status = response['physical']['status']
-    if case.suite == 'tpch' and status != 'unsupported':
-        raise ValueError('Q3 must be an unsupported physical fallback control')
     if status not in ('selected', 'unsupported', 'budget_exhausted'):
         raise ValueError('unknown physical decision')
     arms = {'native': [], 'leading': None, 'fixed': None}
