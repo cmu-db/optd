@@ -33,7 +33,7 @@ use optd_core::{
     OperatorRewriteAdaptor, OptimizerVisualizerNode, OptimizerVisualizerPass, PhysicalDecision,
     PhysicalPlanningResult, PlannedQuery, QueryContext, Relation, TableRef, TableStatistics,
     optimize::predicate_pushdown::PushFilterThroughScanRename,
-    physical::postgres::search::PostgresPhysicalPlanning,
+    physical::postgres::search::{PostgresPhysicalPlanning, SearchOptions},
 };
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, timeout_at};
@@ -201,19 +201,62 @@ pub async fn plan_benchmark_sql(
     sql: &str,
     search: BenchmarkSearch,
 ) -> Result<PlanningOutput, AdvisorError> {
+    plan_benchmark_sql_with_options(import, sql, search, BenchmarkJoinPolicies::default()).await
+}
+
+/// Independent physical opt-ins for the local benchmark. The default enables none.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BenchmarkJoinPolicies {
+    /// Use page-based estimates for missing unique B-tree heights.
+    pub estimate_missing_index_heights: bool,
+    /// Consider a parameterized unique B-tree probe in the opposite direction.
+    pub bidirectional_index_probes: bool,
+    /// Reprice selected spilling private hash joins with the other build side.
+    pub reverse_spilling_hash_builds: bool,
+}
+
+/// Plan a trusted local benchmark with explicit physical opt-ins.
+/// Still requires a complete physical plan and never changes the logical search mode.
+pub async fn plan_benchmark_sql_with_options(
+    import: &ValidatedImport,
+    sql: &str,
+    search: BenchmarkSearch,
+    policies: BenchmarkJoinPolicies,
+) -> Result<PlanningOutput, AdvisorError> {
+    let deadline = Instant::now() + Duration::from_secs(300);
     let planner = PostgresPhysicalPlanning {
         metadata: import
             .planning_metadata()
             .map_err(|e| AdvisorError::new(e.code, e.message))?,
         required: Default::default(),
     };
+    let mut options = SearchOptions::default();
+    if policies.estimate_missing_index_heights {
+        options = options.with_estimated_heights();
+    }
+    if policies.bidirectional_index_probes {
+        options = options.with_bidirectional_index_probes();
+    }
+    if policies.reverse_spilling_hash_builds {
+        options = options.with_hash_reversal(import.hash_column_widths());
+    }
     let mut output = plan_with_mode(
         import.snapshot(),
         sql,
-        Instant::now() + REQUEST_TIMEOUT,
-        Mode::Benchmark(planner, search),
+        deadline,
+        Mode::Benchmark(planner, search, options),
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        if error.code == "planning_timeout" {
+            AdvisorError::new(
+                "planning_timeout",
+                "planning exceeded the 300-second deadline",
+            )
+        } else {
+            error
+        }
+    })?;
     output
         .response
         .warnings
@@ -223,7 +266,7 @@ pub async fn plan_benchmark_sql(
 
 enum Mode {
     Standard(Option<PostgresPhysicalPlanning>),
-    Benchmark(PostgresPhysicalPlanning, BenchmarkSearch),
+    Benchmark(PostgresPhysicalPlanning, BenchmarkSearch, SearchOptions),
 }
 
 async fn plan_before(
@@ -333,7 +376,7 @@ async fn plan_request(
     }
     // This single-block advisor feeds one node per occurrence to normalization.
     // Its hypergraph builder asserts that every node fits the native bitset.
-    if matches!(mode, Mode::Benchmark(_, BenchmarkSearch::Dphyp))
+    if matches!(mode, Mode::Benchmark(_, BenchmarkSearch::Dphyp, _))
         && validator.bindings.len() > optd_core::hypergraph::NodeSet::BITS as usize
     {
         return Err(AdvisorError::new(
@@ -420,7 +463,7 @@ async fn plan_request(
             }
             manager.run_with_trace(&mut optimizer).map_err(failure)?
         }
-        Mode::Benchmark(mut planner, search) => {
+        Mode::Benchmark(mut planner, search, options) => {
             heap_pages::bind(&mut planner.metadata, &validator.bindings)?;
             let mut manager = match search {
                 BenchmarkSearch::Dphyp => crate::runner::with_join_ordering(
@@ -439,7 +482,7 @@ async fn plan_request(
                 }
             };
             manager.add_pass(OperatorRewriteAdaptor::new(PushFilterThroughScanRename));
-            manager.add_physical_planner(planner);
+            manager.add_physical_planner(planner.with_options(options));
             manager.run(&mut optimizer).map_err(failure)?;
             Vec::new()
         }
@@ -1074,7 +1117,7 @@ mod tests {
             import.snapshot(),
             sql,
             Instant::now() + REQUEST_TIMEOUT,
-            Mode::Benchmark(planner, BenchmarkSearch::Dphyp),
+            Mode::Benchmark(planner, BenchmarkSearch::Dphyp, SearchOptions::default()),
         )
         .await
         .err()

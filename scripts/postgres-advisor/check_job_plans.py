@@ -1,11 +1,13 @@
-"""Check all JOB hint exports offline. Synthetic metadata tests coverage, not plan quality."""
+"""Check JOB hint exports offline. Synthetic metadata tests coverage, not plan quality."""
 import argparse
 import collections
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -14,6 +16,30 @@ from workload_capture import workload
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 TESTS = SCRIPTS.parent / 'optd/connectors/datafusion/tests'
+MEASURED_FLAGS = (
+    '--estimate-missing-index-heights',
+    '--bidirectional-index-probes',
+    '--reverse-spilling-hash-builds',
+)
+PROCESS_TIMEOUT_SECONDS = 310
+
+# Set Linux hard limits in a separate process before exec. Unlike preexec_fn,
+# this is also safe when a caller has threads.
+MEASURED_LAUNCHER = """
+import json
+import os
+import resource
+import sys
+
+try:
+    memory = 4 * 1024**3
+    resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
+    resource.setrlimit(resource.RLIMIT_CPU, (305, 305))
+    os.execv(sys.argv[1], sys.argv[1:])
+except (OSError, ValueError):
+    print(json.dumps({'code': 'measured_planner_start_failed'}))
+    sys.exit(1)
+"""
 
 
 def synthetic_catalog():
@@ -110,25 +136,45 @@ def verify(response, sql, digest, search, catalog):
     return 'full'
 
 
-def plan(binary, catalog, sql, greedy):
-    # macOS does not enforce RLIMIT_AS. Sample RSS in addition to the process deadline.
-    cmd = [binary, catalog] + (['--greedy'] if greedy else [])
-    deadline = time.monotonic() + 65
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+def plan(binary, catalog, sql, greedy, *, measured=False):
+    """Run an explicit planner file, without executable lookup on PATH."""
+    if measured and greedy:
+        raise ValueError('measured planning requires native DPhyp, not greedy')
+    if measured and sys.platform != 'linux':
+        raise ValueError('measured planning requires Linux hard resource limits')
+    cmd = [str(Path(binary).resolve(strict=True)), catalog]
+    env = None
+    if measured:
+        env = dict(os.environ, RAYON_NUM_THREADS='2', TOKIO_WORKER_THREADS='2')
+        cmd = [sys.executable, '-I', '-c', MEASURED_LAUNCHER, *cmd, *MEASURED_FLAGS]
+    elif greedy:
+        cmd.append('--greedy')
+
+    deadline = time.monotonic() + PROCESS_TIMEOUT_SECONDS
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=env) as proc:
         try:
             data = sql.encode()
-            while True:
+            while (remaining := deadline - time.monotonic()) > 0:
                 try:
-                    stdout, _ = proc.communicate(data, timeout=0.25)
+                    timeout = remaining if measured else min(0.25, remaining)
+                    stdout, _ = proc.communicate(data, timeout=timeout)
+                    if proc.returncode < 0 or (proc.returncode and not stdout):
+                        return proc.returncode, {'code': 'worker_failed'}
                     return proc.returncode, json.loads(stdout)
                 except subprocess.TimeoutExpired:
                     data = None
-                    if time.monotonic() >= deadline:
-                        return 1, {'code': 'process_timeout'}
-                    rss = subprocess.run(['ps', '-o', 'rss=', '-p', str(proc.pid)],
-                                         capture_output=True, timeout=2).stdout.strip()
+                    if measured or (remaining := deadline - time.monotonic()) <= 0:
+                        break
+                    # Only smoke mode samples RSS. Bound the sample by the same deadline.
+                    try:
+                        rss = subprocess.run(['ps', '-o', 'rss=', '-p', str(proc.pid)],
+                                             capture_output=True, timeout=min(2, remaining)).stdout.strip()
+                    except subprocess.TimeoutExpired:
+                        continue
                     if rss and int(rss) > 4 * 1024 * 1024:
                         return 1, {'code': 'rss_exhausted'}
+            return 1, {'code': 'process_timeout'}
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -145,7 +191,7 @@ def job_queries(names=()):
     return {name: sql for name, (sql, _) in queries.items() if not names or name in names}
 
 
-def check(binary, catalog, greedy, queries=()):
+def check(binary, catalog, greedy, queries=(), *, measured=False):
     statements = job_queries(queries)
     if catalog.stat().st_size > 32 * 1024 * 1024:
         raise ValueError('catalog exceeds 32 MiB')
@@ -153,11 +199,11 @@ def check(binary, catalog, greedy, queries=()):
     digest = hashlib.sha256(raw).hexdigest()
     bundle = json.loads(raw)
     search = 'greedy' if greedy else 'dphyp'
-    print('search', search, 'catalog_sha256', digest, flush=True)
+    print('search', search, 'measured', measured, 'catalog_sha256', digest, flush=True)
     counts = collections.Counter()
     for name, sql in statements.items():
         try:
-            returncode, response = plan(binary, catalog, sql, greedy)
+            returncode, response = plan(binary, catalog, sql, greedy, measured=measured)
             if returncode:
                 status = 'error:' + response.get('code', 'worker_failed')
             else:
@@ -174,18 +220,22 @@ def check(binary, catalog, greedy, queries=()):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('--greedy', action='store_true', help='separate heuristic arm; default is DPhyp')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--greedy', action='store_true', help='separate heuristic arm; default is DPhyp')
+    mode.add_argument('--measured', action='store_true', help='enable the three physical opt-ins with Linux hard limits')
     parser.add_argument('--query', action='append', default=[], metavar='NAME', help='check one JOB query; repeat for more')
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--catalog', type=Path)
     source.add_argument('--synthetic', action='store_true')
     args = parser.parse_args()
+    if args.measured and sys.platform != 'linux':
+        parser.error('--measured requires Linux hard resource limits')
     if args.catalog:
-        return check(args.binary, args.catalog, args.greedy, args.query)
+        return check(args.binary, args.catalog, args.greedy, args.query, measured=args.measured)
     with tempfile.TemporaryDirectory() as temp:
         catalog = Path(temp) / 'synthetic.json'
         catalog.write_bytes(synthetic_catalog())
-        return check(args.binary, catalog, args.greedy, args.query)
+        return check(args.binary, catalog, args.greedy, args.query, measured=args.measured)
 
 
 if __name__ == '__main__':

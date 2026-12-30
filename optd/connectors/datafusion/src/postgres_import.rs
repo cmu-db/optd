@@ -12,8 +12,11 @@ use optd_core::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
     sync::Arc,
 };
+
+pub(crate) type HashColumnWidths = BTreeMap<TableRef, BTreeMap<String, NonZeroU32>>;
 
 /// One schema exported by `scripts/postgres-advisor/export.sql`.
 #[derive(Clone, Serialize, Deserialize)]
@@ -266,8 +269,6 @@ impl ValidatedImport {
             if relation.rows < 0.0 {
                 continue;
             }
-            let name = relation.name.as_str();
-            let schema = relation.schema.as_str();
             let stats = PgRelationStats {
                 pages: relation.pages as f64,
                 rows: relation.rows,
@@ -329,13 +330,7 @@ impl ValidatedImport {
                     );
                 }
             }
-            // The importer admits exactly one schema. DataFusion preserves
-            // source qualification, while the advisor binds the catalog as pg.
-            for table in [
-                TableRef::bare(name),
-                TableRef::partial(schema, name),
-                TableRef::full(self.snapshot.catalog.as_str(), schema, name),
-            ] {
+            for table in self.table_refs(relation) {
                 if !keys.is_empty() {
                     hash_keys.insert(table.clone(), keys.clone());
                 }
@@ -364,6 +359,38 @@ impl ValidatedImport {
             parallel_setup_cost: physical.parallel_setup_cost,
             parallel_tuple_cost: physical.parallel_tuple_cost,
         })
+    }
+
+    pub(crate) fn hash_column_widths(&self) -> HashColumnWidths {
+        let mut result = BTreeMap::new();
+        for relation in self.bundle.relations.iter().filter(|r| r.rows >= 0.0) {
+            let widths: BTreeMap<_, _> = relation
+                .columns
+                .iter()
+                .filter_map(|column| {
+                    let width = NonZeroU32::new(u32::try_from(column.avg_width?).ok()?)?;
+                    Some((column.name.clone(), width))
+                })
+                .collect();
+            if !widths.is_empty() {
+                result.extend(
+                    self.table_refs(relation)
+                        .map(|table| (table, widths.clone())),
+                );
+            }
+        }
+        result
+    }
+
+    fn table_refs(&self, relation: &PgRelation) -> [TableRef; 3] {
+        // DataFusion preserves source qualification. The validated export admits one schema.
+        let name = relation.name.as_str();
+        let schema = relation.schema.as_str();
+        [
+            TableRef::bare(name),
+            TableRef::partial(schema, name),
+            TableRef::full(self.snapshot.catalog.as_str(), schema, name),
+        ]
     }
 
     /// Per-gather planning cap, not the number of workers that will launch.

@@ -163,7 +163,11 @@ A nested loop can also probe a unique B-tree on its inner scan with a same-type 
 from an equality conjunct. The same type and storage restrictions apply. Search follows inner
 renames and projections to the scan, retains filters and the full join predicate, and charges only
 residual checks beyond the exact bound. It prices the probe for this outer's invocation count.
-Only the nested loop can supply these bindings. Search does not swap join sides or run joins in workers.
+Only the nested loop can supply these bindings. By default, search keeps the original join sides.
+`SearchOptions` can add reversed nested-loop probes, estimate missing B-tree heights, and revisit
+selected private hash joins. Hash reversal requires the old projected build to spill and the new
+projected build to fit without overflow. Exported widths, when available, must pass the same gate.
+Reversal uses the remaining comparison budget. Search does not run joins in workers.
 
 One comparison is one node estimate, including child alternatives and repeated inner searches.
 `comparison_budget` defaults to 2,000,000 and cannot raise that cap. Search stops before the next
@@ -189,31 +193,68 @@ hypergraph normalization and DPhyp. DPhyp streams neighborhood subsets in the sa
 order. The benchmark releases cached cardinality and lineage estimates of losing candidates,
 not IR nodes or active DP entries. The native 64-bit hypergraph representation still applies;
 `hypergraph_capacity` reports an unrepresentable group instead of choosing another strategy.
-The example omits visualizer snapshots and requires a full
-physical winner. `order_only_sql` uses the exact directed `Leading` tree from `hinted_sql`;
-the latter adds scan and join methods. Neither arm forces PostgreSQL parallel settings.
+The example omits visualizer snapshots and requires a full physical winner. `order_only_sql` uses
+the exact directed `Leading` tree from `hinted_sql`, which adds scan and join methods. Both arms
+preserve the input SQL bytes after the hint prefix. `catalog_version` is the SHA-256 of the input
+catalog bytes. Neither arm adds a `Set` hint. The advisor costs serial paths, but the exported SQL
+leaves PostgreSQL free to choose parallel execution.
 
 `--greedy` explicitly replaces hypergraph normalization and DPhyp with `GreedyJoinOrdering`
 after projection elimination. It starts with the cheapest input and costs connected extensions
-of a left-deep tree. This avoids repeated searches of large inner join trees but can miss
-cheaper bushy plans. The output labels the search as `dphyp` or `greedy`. The planner never
+of a left-deep tree, then restores the original output column order. This avoids repeated
+searches of large inner join trees but can miss cheaper bushy plans. The output labels the
+search as `dphyp` or `greedy`. The planner never
 switches strategies based on size or retries a failed DPhyp query with greedy ordering.
 
-The two-million comparison budget, expression limits and 60-second deadline still apply.
-`physical_budget_exhausted`, `physical_unsupported` and `planning_timeout` are errors, not
-join-order advice. Use a separate process with resource limits per statement. The checker runs
-all 113 JOB SQL files sequentially with a 65-second process timeout, samples RSS every 250 ms
-and stops workers above 4 GiB. This is not a hard memory limit. It checks every occurrence
-and hint in both arms. Synthetic metadata checks coverage only, not plan quality or PostgreSQL behavior.
+The private benchmark path has a 300-second planning deadline. The public advisor retains its
+60-second deadline and its existing request limits. The benchmark's two-million physical
+comparison budget and expression limits still apply. `physical_budget_exhausted`,
+`physical_unsupported`, and `planning_timeout` are errors, not join-order advice.
+
+Build the example from the checkout. The offline checker uses the canonical SQL from
+`workload_capture.workload("job-imdb")`, without adding a trailing newline. It checks both hint arms
+against the directed physical plan and exact catalog index identities. Supply the planner file
+path. The checker does not search `PATH` for the binary. By default it checks all 113 JOB inputs
+sequentially. Use `--query` to check a subset. Both modes stop the worker after
+310 seconds. The ordinary smoke mode samples RSS and stops workers above 4 GiB. On Linux,
+`--measured` uses hard limits instead: 4 GiB of address space and 305 CPU seconds. It sets
+`RAYON_NUM_THREADS=2` and `TOKIO_WORKER_THREADS=2` in the child. Synthetic metadata checks
+planning and output, not plan quality or PostgreSQL behavior.
 
 ```sh
-cargo build --locked -j2 --config 'profile.dev.package.optd-core.opt-level=2' \
-    -p optd-datafusion --example plan-postgres-benchmark
-bin="${CARGO_TARGET_DIR:-target}/debug/examples/plan-postgres-benchmark"
-python3 scripts/postgres-advisor/check_job_plans.py "$bin" --synthetic
-python3 scripts/postgres-advisor/check_job_plans.py "$bin" --synthetic --greedy
-python3 scripts/postgres-advisor/check_job_plans.py "$bin" --catalog /path/to/format2.json
-"$bin" /path/to/format2.json < query.sql > advice.json
+cargo build --locked --release -j2 -p optd-datafusion --example plan-postgres-benchmark
+bin="${CARGO_TARGET_DIR:-target}/release/examples/plan-postgres-benchmark"
+python3 scripts/postgres-advisor/check_job_plans.py "$bin" --synthetic \
+    --query 1a --query 3c --query 4b --query 32b
+# Linux only.
+python3 scripts/postgres-advisor/check_job_plans.py "$bin" --catalog "$CATALOG" --measured
+```
+
+`--measured` passes all three physical options below to the example and requires native DPhyp.
+For a one-query Linux invocation with a hard 4 GiB address-space limit, a 305-second
+CPU limit, and a 310-second process deadline, run the following in a shell. Set `CATALOG` to a
+trusted format-2 export, `QUERY_SQL` to the input SQL file, and `ADVICE` to the output file. The
+thread environment is independent of the PostgreSQL hint policy.
+
+```sh
+(
+    export RAYON_NUM_THREADS=2 TOKIO_WORKER_THREADS=2
+    ulimit -v 4194304
+    ulimit -t 305
+    timeout 310s "$bin" "$CATALOG" \
+        --estimate-missing-index-heights \
+        --bidirectional-index-probes \
+        --reverse-spilling-hash-builds
+) < "$QUERY_SQL" > "$ADVICE"
+```
+
+To extract one canonical JOB input, set `QUERY` to its name and write the SQL without an extra
+newline:
+
+```sh
+PYTHONPATH=scripts/postgres-advisor python3 -B -c \
+    'import sys; from check_job_plans import job_queries; sys.stdout.write(job_queries()[sys.argv[1]])' \
+    "$QUERY" > "$QUERY_SQL"
 ```
 
 ## DataFusion Pipeline
