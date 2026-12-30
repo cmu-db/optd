@@ -72,6 +72,7 @@ struct DPhyp<'a, M: CostModel> {
     cost_model: &'a M,
     /// DP table: NodeSet → best known plan for that subset.
     dp: HashMap<NodeSet, PlanState<M::Cost>>,
+    release_losers: bool,
 }
 
 #[derive(Clone)]
@@ -95,6 +96,7 @@ impl<'a, M: CostModel> DPhyp<'a, M> {
             hg,
             cost_model,
             dp: HashMap::new(),
+            release_losers: false,
         }
     }
 
@@ -139,17 +141,15 @@ impl<'a, M: CostModel> DPhyp<'a, M> {
 
     fn enumerate_csg_rec(&mut self, s1: NodeSet, x: NodeSet) -> OptimizeResult<()> {
         let nbrs = self.neighborhood(s1, x);
-        // Collect non-empty subsets of nbrs.
-        let subsets = non_empty_subsets(nbrs);
         // First pass: emit csgs.
-        for &n_sub in &subsets {
+        for n_sub in non_empty_subsets(nbrs) {
             let candidate = s1 | n_sub;
             if self.dp.contains_key(&candidate) {
                 self.emit_csg(candidate)?;
             }
         }
         // Second pass: recurse.
-        for &n_sub in &subsets {
+        for n_sub in non_empty_subsets(nbrs) {
             self.enumerate_csg_rec(s1 | n_sub, x | nbrs)?;
         }
         Ok(())
@@ -174,14 +174,13 @@ impl<'a, M: CostModel> DPhyp<'a, M> {
 
     fn enumerate_cmp_rec(&mut self, s1: NodeSet, s2: NodeSet, x: NodeSet) -> OptimizeResult<()> {
         let nbrs = self.neighborhood(s2, x);
-        let subsets = non_empty_subsets(nbrs);
-        for &n_sub in &subsets {
+        for n_sub in non_empty_subsets(nbrs) {
             let candidate = s2 | n_sub;
             if self.dp.contains_key(&candidate) && self.has_edge(s1, candidate) {
                 self.emit_csg_cmp(s1, candidate)?;
             }
         }
-        for &n_sub in &subsets {
+        for n_sub in non_empty_subsets(nbrs) {
             self.enumerate_cmp_rec(s1, s2 | n_sub, x | nbrs)?;
         }
         Ok(())
@@ -223,6 +222,13 @@ impl<'a, M: CostModel> DPhyp<'a, M> {
             .get(&combined)
             .is_none_or(|existing| self.cost_model.is_better(&new_cost, &existing.cost));
 
+        if self.release_losers {
+            if !better {
+                self.analyses.forget_join_costing(candidate);
+            } else if let Some(previous) = self.dp.get(&combined) {
+                self.analyses.forget_join_costing(previous.root);
+            }
+        }
         if better {
             self.dp.insert(
                 combined,
@@ -270,15 +276,13 @@ impl<'a, M: CostModel> DPhyp<'a, M> {
 }
 
 /// Enumerates all non-empty subsets of `s` in ascending order.
-fn non_empty_subsets(s: NodeSet) -> Vec<NodeSet> {
-    let mut result = Vec::new();
-    let mut sub = s;
-    while sub != 0 {
-        result.push(sub);
-        sub = sub.wrapping_sub(1) & s;
-    }
-    result.reverse();
-    result
+fn non_empty_subsets(s: NodeSet) -> impl Iterator<Item = NodeSet> {
+    // Increment only the selected bits. Do not allocate a power set before
+    // pricing the first candidate of a high-degree neighborhood.
+    std::iter::successors(Some(0_u64), move |&sub| {
+        (sub != s).then(|| sub.wrapping_sub(s) & s)
+    })
+    .skip(1)
 }
 
 fn all_nodes_mask(n: usize) -> NodeSet {
@@ -408,6 +412,7 @@ fn collect_roots_rec(
 
 pub struct JoinOrdering<M = DefaultCostModel> {
     cost_model: M,
+    release_losers: bool,
     last_run: Option<(usize, u64)>,
 }
 
@@ -415,13 +420,22 @@ impl JoinOrdering<DefaultCostModel> {
     pub fn new() -> Self {
         Self {
             cost_model: DefaultCostModel,
+            release_losers: false,
             last_run: None,
         }
+    }
+
+    /// Release cached cardinality and lineage for discarded DP candidates.
+    /// Keeps the same traversal, costs and tie breaking as the default search.
+    pub fn release_losing_estimates(mut self) -> Self {
+        self.release_losers = true;
+        self
     }
 
     pub fn with_cost_model<M: CostModel>(cost_model: M) -> JoinOrdering<M> {
         JoinOrdering {
             cost_model,
+            release_losers: false,
             last_run: None,
         }
     }
@@ -479,6 +493,7 @@ impl<M: CostModel> QueryPass for JoinOrdering<M> {
                 .try_fold(Vec::new(), |mut replacements, (group_root, hg)| {
                     let mut solver =
                         DPhyp::new(&mut ctx.query, &mut ctx.analyses, hg, &self.cost_model);
+                    solver.release_losers = self.release_losers;
                     let plan = solver.solve()?;
                     if let Some(plan) = plan {
                         replacements.push((*group_root, plan.root));
@@ -514,6 +529,14 @@ mod tests {
     };
     use arrow_schema::{DataType, Field, Schema};
     use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+    #[test]
+    fn subsets_keep_ascending_order_without_materializing_the_power_set() {
+        for mask in 0..256 {
+            assert!(non_empty_subsets(mask).eq((1..=mask).filter(|s| s & mask == *s)));
+        }
+        assert!(non_empty_subsets(NodeSet::MAX).take(8).eq(1..=8));
+    }
 
     fn three_way_chain() -> (QueryContext, Operator) {
         let mut ctx = QueryContext::new();

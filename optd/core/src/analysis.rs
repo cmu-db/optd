@@ -750,6 +750,20 @@ impl AnalysisContext {
         }
     }
 
+    /// Discard derived costing data for a losing proposal, not its immutable IR.
+    pub(crate) fn forget_join_costing(&self, operator: Operator) {
+        self.forget::<CardinalityEstimationV1>(operator);
+        self.forget::<LogicalFactsAnalysis>(operator);
+    }
+
+    fn forget<A: CachedAnalysis + 'static>(&self, operator: Operator) {
+        if let Some(analysis) = self.analyses.get(&TypeId::of::<A>())
+            && let Some(cache) = analysis.as_any().downcast_ref::<A>()
+        {
+            cache.state().values.borrow_mut().remove(&operator);
+        }
+    }
+
     /// Returns analysis output for `operator`.
     pub fn get<A: Analyzable>(
         &mut self,

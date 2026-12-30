@@ -100,15 +100,24 @@ fn optimizer_context_from_prepared_plan(
 
 /// Returns the canonical optimizer pass pipeline used across all execution paths.
 pub fn default_pass_manager() -> PassManager {
+    with_join_ordering(JoinOrdering::new())
+}
+
+pub(crate) fn with_join_ordering(ordering: JoinOrdering) -> PassManager {
+    let mut pm = before_join_ordering();
+    pm.add_pass(JoinTreeNormalize::new());
+    pm.add_pass(OperatorRewriteAdaptor::new(ProjectionElimination));
+    pm.add_pass(ordering);
+    pm
+}
+
+pub(crate) fn before_join_ordering() -> PassManager {
     let mut pm = PassManager::new();
     pm.add_pass(SubqueryToJoin);
     pm.add_pass(OperatorRewriteAdaptor::new(ExprSimplify));
     pm.add_pass(HolisticUnnesting);
     pm.add_pass(OperatorRewriteAdaptor::new(MarkJoinToSemiJoin));
     pm.add_pass(OperatorRewriteAdaptor::new(PredicatePushdown));
-    pm.add_pass(JoinTreeNormalize::new());
-    pm.add_pass(OperatorRewriteAdaptor::new(ProjectionElimination));
-    pm.add_pass(JoinOrdering::new());
     pm
 }
 

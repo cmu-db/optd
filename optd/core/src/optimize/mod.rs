@@ -1,4 +1,5 @@
 pub mod expr_simplify;
+pub mod greedy_join_ordering;
 pub mod holistic_unnesting;
 pub mod join_ordering;
 pub mod join_tree_normalize;
