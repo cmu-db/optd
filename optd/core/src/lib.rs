@@ -1,6 +1,7 @@
 use arrow_schema::DataType;
 use std::any::{TypeId, type_name};
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub mod analysis;
@@ -67,6 +68,7 @@ impl Operator {
 
     /// Returns the mutable operator payload from `ctx`.
     pub fn get_mut(self, ctx: &mut QueryContext) -> &mut OperatorData {
+        ctx.reversed_probe_projections.remove(&self.0);
         &mut ctx.operators[self.0]
     }
 }
@@ -806,6 +808,12 @@ pub struct QueryContext {
     operators: Vec<OperatorData>,
     exprs: Vec<ExprData>,
     columns: Vec<ColumnData>,
+    // Only search-created ordinal restorations can expose a joined key to hash costing.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeSet::is_empty")
+    )]
+    reversed_probe_projections: BTreeSet<usize>,
 }
 
 impl std::fmt::Debug for QueryContext {
@@ -928,7 +936,17 @@ impl QueryContext {
             operators: Vec::new(),
             exprs: Vec::new(),
             columns: Vec::new(),
+            reversed_probe_projections: BTreeSet::new(),
         }
+    }
+
+    pub(crate) fn mark_reversed_probe_projection(&mut self, op: Operator) {
+        debug_assert!(matches!(op.get(self), OperatorData::Projection(_)));
+        self.reversed_probe_projections.insert(op.0);
+    }
+
+    pub(crate) fn is_reversed_probe_projection(&self, op: Operator) -> bool {
+        self.reversed_probe_projections.contains(&op.0)
     }
 
     /// Appends an operator and returns its handle.

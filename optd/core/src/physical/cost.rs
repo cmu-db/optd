@@ -2,8 +2,8 @@
 
 use super::{Execution, JoinMethod, PlanCost, ScanMethod, plan_cost};
 use crate::{
-    AnalysisError, CardinalityProfile, Catalog, Operator, OperatorData, PlannedQuery, QueryContext,
-    Relation,
+    AnalysisError, CardinalityProfile, Catalog, Column, Operator, OperatorData, PlannedQuery,
+    QueryContext, Relation,
 };
 use arrow_schema::DataType;
 use std::fmt;
@@ -194,6 +194,18 @@ impl<'a> CostContext<'a> {
     }
 }
 
+pub(super) fn tuple_width(columns: impl IntoIterator<Item = Column>, query: &QueryContext) -> f64 {
+    columns
+        .into_iter()
+        .map(|column| match &column.get(query).ty {
+            DataType::Null => 0.0,
+            DataType::Boolean => 1.0,
+            DataType::FixedSizeBinary(n) => f64::from(*n),
+            ty => ty.primitive_width().unwrap_or(32) as f64,
+        })
+        .sum()
+}
+
 /// Prices physical methods without selecting them or changing the query.
 pub trait CostModel {
     /// Price a payload, given inclusive child costs in `Relation::inputs` order.
@@ -255,16 +267,7 @@ pub trait CostModel {
         output: &CardinalityProfile,
         context: &CostContext<'_>,
     ) -> CostResult<f64> {
-        Ok(output
-            .columns
-            .keys()
-            .map(|column| match &column.get(context.query).ty {
-                DataType::Null => 0.0,
-                DataType::Boolean => 1.0,
-                DataType::FixedSizeBinary(n) => f64::from(*n),
-                ty => ty.primitive_width().unwrap_or(32) as f64,
-            })
-            .sum())
+        Ok(tuple_width(output.columns.keys().copied(), context.query))
     }
 
     /// Prepare a candidate or existing node for use as a child. Calls `cost` once.

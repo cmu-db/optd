@@ -2,7 +2,7 @@ use super::{PgPlanningMetadata, upper::aligned};
 
 /// PG19 `ExecChooseHashTableSize` for 64-bit servers. Hash join costs need
 /// the virtual bucket count and whether a rescan must rebuild the table.
-pub(super) struct HashLayout {
+pub(in crate::physical::postgres) struct HashLayout {
     pub buckets: f64,
     pub batches: f64,
 }
@@ -12,7 +12,20 @@ fn next_power_of_two(n: f64) -> f64 {
 }
 
 impl PgPlanningMetadata {
-    pub(super) fn hash_layout(&self, rows: f64, width: f64, shared_workers: usize) -> HashLayout {
+    pub(in crate::physical::postgres) fn hash_group_overflows(
+        &self,
+        rows: f64,
+        width: f64,
+    ) -> bool {
+        rows * (24.0 + aligned(width)) > self.work_mem_bytes as f64 * self.hash_mem_multiplier
+    }
+
+    pub(in crate::physical::postgres) fn hash_layout(
+        &self,
+        rows: f64,
+        width: f64,
+        shared_workers: usize,
+    ) -> HashLayout {
         let memory = self.work_mem_bytes as f64 * self.hash_mem_multiplier;
         // HashJoinTupleData and the aligned minimal tuple header use 16 bytes each.
         let tuple_size = 32.0 + aligned(width);
