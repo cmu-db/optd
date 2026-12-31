@@ -10,7 +10,8 @@ use std::{
 use clap::Parser;
 use optd_datafusion::{
     postgres_advisor::{
-        BenchmarkJoinPolicies, BenchmarkSearch, PlanningResponse, plan_benchmark_sql_with_options,
+        BenchmarkJoinPolicies, BenchmarkSearch, HashComparison, PlanningResponse,
+        plan_benchmark_sql_with_hash_comparison,
     },
     postgres_import::validate_bundle,
 };
@@ -33,6 +34,9 @@ struct Args {
     /// Try reversing selected spilling hash joins using live projected widths.
     #[arg(long)]
     reverse_spilling_hash_builds: bool,
+    /// Compare both projected hash builds before pruning join alternatives.
+    #[arg(long, conflicts_with = "reverse_spilling_hash_builds")]
+    compare_hash_builds: bool,
 }
 
 #[derive(Serialize)]
@@ -50,6 +54,7 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         estimate_missing_index_heights,
         bidirectional_index_probes,
         reverse_spilling_hash_builds,
+        compare_hash_builds,
     } = Args::parse();
     let search = if greedy {
         BenchmarkSearch::Greedy
@@ -73,7 +78,7 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         .max_blocking_threads(1)
         .thread_stack_size(16 * 1024 * 1024)
         .build()?;
-    let result = runtime.block_on(plan_benchmark_sql_with_options(
+    let result = runtime.block_on(plan_benchmark_sql_with_hash_comparison(
         &import,
         &sql,
         search,
@@ -81,6 +86,11 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
             estimate_missing_index_heights,
             bidirectional_index_probes,
             reverse_spilling_hash_builds,
+        },
+        if compare_hash_builds {
+            HashComparison::Private
+        } else {
+            HashComparison::Disabled
         },
     ));
     // The deadline may have expired during a synchronous pass. Do not wait for

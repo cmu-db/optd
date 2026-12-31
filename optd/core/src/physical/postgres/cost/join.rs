@@ -49,10 +49,12 @@ impl PostgresCostModel<'_> {
         probe_key: Expr,
         key: Expr,
     ) -> bool {
-        if query.is_reversed_probe_projection(build) {
-            let (OperatorData::Projection(projection), ExprData::ColumnRef(column)) =
-                (build.get(query), key.get(query))
-            else {
+        // Both live-column pruning and ordinal restoration preserve a retained key.
+        while let OperatorData::Projection(projection) = build.get(query) {
+            if self.column_widths.is_none() && !query.is_reversed_probe_projection(build) {
+                return false;
+            }
+            let ExprData::ColumnRef(column) = key.get(query) else {
                 return false;
             };
             if !projection.columns.contains(column) {

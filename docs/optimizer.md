@@ -169,6 +169,24 @@ selected private hash joins. Hash reversal requires the old projected build to s
 projected build to fit without overflow. Exported widths, when available, must pass the same gate.
 Reversal uses the remaining comparison budget. Search does not run joins in workers.
 
+For the benchmark, `--compare-hash-builds` conflicts with `--reverse-spilling-hash-builds`.
+Use `plan_benchmark_sql_with_hash_comparison` with `HashComparison::Private` to opt in
+without changing existing `BenchmarkJoinPolicies` literals.
+`SearchOptions::with_hash_comparison` projects join inputs to the columns needed by their
+predicates and consumers. It prices both private hash orientations before pruning, even if
+both fit. A projection restores the original column order after a swap. Reuse the same
+`PostgresCostModel::with_column_widths` map when recosting: base columns use catalog
+averages when available, and other columns use type widths. Both paths spend the normal
+comparison budget, so exhaustion skips planning rather than keeping a partial winner.
+
+The model follows PostgreSQL 19 [`initial_cost_hashjoin`, `final_cost_hashjoin` and
+`cost_rescan`](https://github.com/postgres/postgres/blob/REL_19_0/src/backend/optimizer/path/costsize.c).
+Build insertion and probe comparisons differ even without spill (see also Kim et al.,
+[Sort vs. Hash Revisited](https://www.vldb.org/pvldb/vol2/vldb09-257.pdf), §4.1.2).
+PostgreSQL's [`hash_inner_and_outer`](https://github.com/postgres/postgres/blob/REL_19_0/src/backend/optimizer/path/joinpath.c)
+can use a private build per participant or a shared parallel hash. The benchmark hints do
+not force that choice, so the serial comparison does not assume a worker count.
+
 One comparison is one node estimate, including child alternatives and repeated inner searches.
 `comparison_budget` defaults to 2,000,000 and cannot raise that cap. Search stops before the next
 estimate would exceed the limit. It selects the lowest first-execution total, breaking ties by

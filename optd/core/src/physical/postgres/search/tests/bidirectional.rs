@@ -6,6 +6,7 @@ const OPTIONS: SearchOptions = SearchOptions {
     join_subtree_fallback: false,
     bidirectional_index_probes: true,
     hash_reversal: None,
+    hash_comparison: None,
 };
 
 struct Fixture {

@@ -23,7 +23,7 @@ use crate::{
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU32, NonZeroUsize};
 
-type HashColumnWidths = BTreeMap<TableRef, BTreeMap<String, NonZeroU32>>;
+pub(super) type HashColumnWidths = BTreeMap<TableRef, BTreeMap<String, NonZeroU32>>;
 
 const MAX_COMPARISONS: usize = 2_000_000;
 
@@ -57,6 +57,7 @@ pub struct SearchOptions {
     /// Consider reversing an inner join to use a parameterized unique B-tree probe.
     pub bidirectional_index_probes: bool,
     hash_reversal: Option<HashColumnWidths>,
+    hash_comparison: Option<HashColumnWidths>,
 }
 
 impl SearchOptions {
@@ -76,6 +77,16 @@ impl SearchOptions {
     /// Consider reversed parameterized unique B-tree probes.
     pub fn with_bidirectional_index_probes(mut self) -> Self {
         self.bidirectional_index_probes = true;
+        self
+    }
+
+    /// Compare both private hash orientations before pruning. Project live join inputs
+    /// and price them using exported datum widths where available. Supersedes reversal.
+    pub fn with_hash_comparison(
+        mut self,
+        widths: BTreeMap<TableRef, BTreeMap<String, NonZeroU32>>,
+    ) -> Self {
+        self.hash_comparison = Some(widths);
         self
     }
 
@@ -195,6 +206,9 @@ impl PostgresPhysicalPlanning {
         if options.estimated_heights {
             model = model.with_estimated_heights();
         }
+        if let Some(widths) = &options.hash_comparison {
+            model = model.with_column_widths(widths);
+        }
         let workers = self.required.workers_planned.and_then(|n| {
             NonZeroUsize::new(n.get().min(self.metadata.max_parallel_workers_per_gather))
         });
@@ -203,14 +217,22 @@ impl PostgresPhysicalPlanning {
             query,
             analyses,
             model,
-            hash_reversal: options.hash_reversal.as_ref(),
+            hash_reversal: options
+                .hash_reversal
+                .as_ref()
+                .filter(|_| options.hash_comparison.is_none()),
+            compare_hash_builds: options.hash_comparison.is_some(),
             workers,
             bidirectional_index_probes: options.bidirectional_index_probes,
             limit,
             comparisons: 0,
             estimates: HashMap::new(),
         };
-        let result = match search.select(logical_root) {
+        let mut search_root = logical_root;
+        let result = match search.prepare_root(logical_root).and_then(|root| {
+            search_root = root;
+            search.select(root)
+        }) {
             Ok(cost) => {
                 return Ok(PhysicalDecision::Selected {
                     cost,
@@ -219,7 +241,7 @@ impl PostgresPhysicalPlanning {
             }
             Err(SearchError::UnsupportedWrapper { at, reason }) => {
                 if options.join_subtree_fallback
-                    && let Some(join) = search.join_below(logical_root, at)
+                    && let Some(join) = search.join_below(search_root, at)
                 {
                     match search.select(join) {
                         Ok(cost) => {
@@ -318,6 +340,7 @@ struct Search<'a> {
     analyses: &'a mut AnalysisContext,
     model: PostgresCostModel<'a>,
     hash_reversal: Option<&'a HashColumnWidths>,
+    compare_hash_builds: bool,
     workers: Option<NonZeroUsize>,
     bidirectional_index_probes: bool,
     limit: usize,
@@ -326,6 +349,14 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
+    fn prepare_root(&mut self, logical: Operator) -> SearchResult<Operator> {
+        if !self.compare_hash_builds {
+            return Ok(logical);
+        }
+        let required = self.analyses.get::<AvailableColumns>(self.query, logical)?;
+        self.project_join_inputs(logical, required.into_iter().collect())
+    }
+
     fn select(&mut self, logical: Operator) -> SearchResult<PlanCost> {
         let winner = self
             .complete(logical, Invocation::ROOT)?
@@ -409,7 +440,9 @@ impl Search<'_> {
         // A swapped join and its consumers can have a different profile from the
         // logical tree. Use the same physical handles that standalone recost sees.
         let candidate = match candidate {
-            CandidateOperator::Pending(operator) if self.bidirectional_index_probes => {
+            CandidateOperator::Pending(operator)
+                if self.bidirectional_index_probes || self.compare_hash_builds =>
+            {
                 CandidateOperator::Stored(operator.add(self.query))
             }
             candidate => candidate,

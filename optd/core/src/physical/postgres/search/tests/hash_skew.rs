@@ -209,5 +209,27 @@ fn many_to_one_join_preserves_the_many_side_id_for_hash_costing() {
         let cost = winner.get(winner.root()).unwrap().cost;
         assert_eq!(cost.first, cost.rescan);
         assert!(cost.first.startup < 1e10);
+
+        // Live-column pruning and ordinal restoration can both wrap the child.
+        let mut projected = join.clone();
+        for columns in [vec![retained, category, key], vec![retained]] {
+            projected.inner = OperatorData::Projection(Projection {
+                input: projected.inner,
+                columns,
+                execution: Execution::Physical {
+                    method: (),
+                    parallelism: NonZeroUsize::MIN,
+                },
+            })
+            .add(&mut ctx.query);
+        }
+        let root = OperatorData::Join(projected).add(&mut ctx.query);
+        let plan = crate::PlannedQuery::new(ctx.query.clone(), Arc::clone(ctx.analyses.catalog()));
+        let projected = PostgresCostModel::new(&pg)
+            .unwrap()
+            .with_column_widths(&Default::default())
+            .cost_plan(&plan, root)
+            .unwrap();
+        assert!(projected.get(root).unwrap().cost.first.startup < 1e10);
     }
 }
