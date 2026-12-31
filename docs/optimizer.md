@@ -237,6 +237,10 @@ preserve the input SQL bytes after the hint prefix. `catalog_version` is the SHA
 catalog bytes. Neither arm adds a `Set` hint. The advisor costs serial paths, but the exported SQL
 leaves PostgreSQL free to choose parallel execution.
 
+`--base-filter-backoff` opts into [exponential backoff](analysis_framework.md#base-filter-conjunctions)
+for predicates on different columns of one scan. It does not change how the planner combines
+join conditions or `OR` alternatives. Omit the flag to use the default ordered estimates.
+
 `--greedy` explicitly replaces hypergraph normalization and DPhyp with `GreedyJoinOrdering`
 after projection elimination. It starts with the cheapest input and costs connected extensions
 of a left-deep tree, then restores the original output column order. This avoids repeated
