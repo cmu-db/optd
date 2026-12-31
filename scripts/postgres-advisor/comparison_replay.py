@@ -113,7 +113,7 @@ def check_execution(plan):
             require(node.get('Workers Launched') == node['Workers Planned'], 'parallel worker shortfall')
 
 
-def check_directed(plan, shape_hints, hints, bindings):
+def check_directed(plan, shape_hints, hints, bindings, *, probe_equalities=None):
     missing, _ = inspect(plan, shape_hints, bindings)
     require(not missing, f'executed plan does not match directed hints: {missing}')
     nodes = list(walk(plan))
@@ -131,6 +131,12 @@ def check_directed(plan, shape_hints, hints, bindings):
         if alias in indexes:
             condition = node.get('Index Cond', '')
             require(condition and node.get('Scan Direction') == 'Forward', 'expected a forward PK index condition')
+            if probe_equalities is not None:
+                probe = re.fullmatch(rf'\({re.escape(alias)}\.id = (\w+)\.(\w+)\)', condition)
+                require(probe and probe[1] in outer and
+                        frozenset((f'{alias}.id', f'{probe[1]}.{probe[2]}')) in probe_equalities,
+                        'expected a PK equality with a visible outer column from the query')
+                return
             without_literals = re.sub(r"'(?:''|[^'])*'", '', condition)
             require(not outer or any(re.search(rf'(?<![\w."])(?:"{a}"|{a})\s*\.', without_literals) for a in outer),
                     'inner PK probe did not reference an outer alias')
@@ -149,8 +155,9 @@ def check_directed(plan, shape_hints, hints, bindings):
     visit(plan, set())
 
 
-def run_arm(psql, folder, arm, query, library=None, *, enabled=True):
-    session = "SET statement_timeout='45s';\nBEGIN READ ONLY;\n"
+def arm_scripts(query, library=None, *, enabled=True, explain=EXPLAIN,
+                session="SET statement_timeout='45s';\nBEGIN READ ONLY;\n"):
+    """Build separate typed SELECT and actual-plan scripts for the same session settings."""
     if library is not None:
         session = (f'LOAD {literal(library)};\n' + session
                    + f'SET LOCAL pg_hint_plan.enable_hint={"on" if enabled else "off"};\n'
@@ -159,12 +166,17 @@ def run_arm(psql, folder, arm, query, library=None, *, enabled=True):
     describe = query.rstrip().removesuffix(';')
     script = (session + f"\\pset fieldsep '{SEPARATOR}'\n\\pset null '{null}'\n{describe}\n\\gdesc\n"
               + f"SELECT '{marker}';\n{query}\nROLLBACK;\n")
+    return script, session + explain + '\n' + query + '\nROLLBACK;\n', marker.encode(), null.encode()
+
+
+def run_arm(psql, folder, arm, query, library=None, *, enabled=True):
+    script, explain_script, marker, null = arm_scripts(query, library, enabled=enabled)
     with atomic_output(folder / f'{arm}.results.stderr') as staged, staged.open('wb') as stream:
         records = psql(script, stderr=stream, raw=True)
-    results = typed_rows(records, marker.encode(), null.encode())
+    results = typed_rows(records, marker, null)
     notes = folder / f'{arm}.plan.stderr'
     with atomic_output(notes) as staged, staged.open('wb') as stream:
-        raw, = psql(session + EXPLAIN + '\n' + query + '\nROLLBACK;\n', stderr=stream, raw=True)
+        raw, = psql(explain_script, stderr=stream, raw=True)
     write_bytes(folder / f'{arm}.plan.json', raw)
     explain, = json.loads(raw)
     plan = explain['Plan']
