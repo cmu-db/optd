@@ -361,6 +361,19 @@ impl ValidatedImport {
         })
     }
 
+    pub(crate) fn parallel_worker_overrides(&self) -> BTreeMap<TableRef, usize> {
+        let mut overrides = BTreeMap::new();
+        for relation in &self.bundle.relations {
+            if let Some(workers) = relation
+                .parallel_workers
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                overrides.extend(self.table_refs(relation).map(|table| (table, workers)));
+            }
+        }
+        overrides
+    }
+
     pub(crate) fn hash_column_widths(&self) -> HashColumnWidths {
         let mut result = BTreeMap::new();
         for relation in self.bundle.relations.iter().filter(|r| r.rows >= 0.0) {

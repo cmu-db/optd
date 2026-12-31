@@ -1,14 +1,5 @@
 use super::*;
 
-fn eq(q: &mut QueryContext, left: Column, right: Column) -> Expr {
-    ExprData::Binary {
-        op: BinaryOp::Eq,
-        left: ExprData::ColumnRef(left).add(q),
-        right: ExprData::ColumnRef(right).add(q),
-    }
-    .add(q)
-}
-
 #[test]
 fn direct_probe_uses_the_outer_loop_count_and_only_competes_with_known_storage() {
     for (rows, height, pages, estimate, expected) in [

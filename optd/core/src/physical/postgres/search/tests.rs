@@ -3,6 +3,7 @@ mod hash_reversal;
 mod hash_skew;
 mod parameterized;
 mod projection_parity;
+mod shared_build;
 
 use super::*;
 use crate::physical::IndexBound;
@@ -15,7 +16,7 @@ use crate::{
 use arrow_schema::{DataType, Field, Schema};
 use std::sync::Arc;
 
-fn items(rows: usize) -> (OptimizerContext, Operator, Column, PgPlanningMetadata) {
+pub(super) fn items(rows: usize) -> (OptimizerContext, Operator, Column, PgPlanningMetadata) {
     let table = TableRef::bare("items");
     let catalog = Arc::new(MemoryCatalog::new("memory", "public"));
     let schema = Schema::new(vec![
@@ -181,7 +182,7 @@ fn serial_scan_prices_one_node() {
     assert_eq!(RequiredProperties::default().comparison_budget, 2_000_000);
 }
 
-fn filter(query: &mut QueryContext, input: Operator, predicate: Expr) -> Operator {
+pub(super) fn filter(query: &mut QueryContext, input: Operator, predicate: Expr) -> Operator {
     OperatorData::Selection(Selection {
         execution: Execution::Logical,
         input,
@@ -190,7 +191,16 @@ fn filter(query: &mut QueryContext, input: Operator, predicate: Expr) -> Operato
     .add(query)
 }
 
-fn equality(query: &mut QueryContext, id: Column, literal: ScalarValue) -> Expr {
+pub(super) fn eq(q: &mut QueryContext, left: Column, right: Column) -> Expr {
+    ExprData::Binary {
+        op: BinaryOp::Eq,
+        left: ExprData::ColumnRef(left).add(q),
+        right: ExprData::ColumnRef(right).add(q),
+    }
+    .add(q)
+}
+
+pub(super) fn equality(query: &mut QueryContext, id: Column, literal: ScalarValue) -> Expr {
     ExprData::Binary {
         op: BinaryOp::Eq,
         left: ExprData::Literal(literal).add(query),
@@ -365,7 +375,12 @@ fn plain_aggregate_consumes_complete_input() {
     assert_eq!(cost.get(cost.root()).unwrap().rows, 1.0);
 }
 
-fn joined(query: &mut QueryContext, outer: Operator, inner: Operator, on: Expr) -> Operator {
+pub(super) fn joined(
+    query: &mut QueryContext,
+    outer: Operator,
+    inner: Operator,
+    on: Expr,
+) -> Operator {
     OperatorData::Join(Join {
         execution: Execution::Logical,
         join_type: JoinType::Inner,
@@ -512,7 +527,7 @@ fn reversed_self_join_tracks_projected_occurrences_and_residuals() {
     }
 }
 
-fn add_index(pg: &mut PgPlanningMetadata, height: Option<u32>) {
+pub(super) fn add_index(pg: &mut PgPlanningMetadata, height: Option<u32>) {
     let index = PgUniqueBTree {
         column: "id".into(),
         pages: 16.0,
@@ -884,6 +899,7 @@ fn frontier_preserves_rescan_tradeoffs_and_the_first_tie() {
     let properties = derive_properties(&ctx.query, &mut ctx.analyses, &operator).unwrap();
     let candidate = |first, startup, rescan| Candidate {
         operator: CandidateOperator::Pending(operator.clone()),
+        partial_cpu: None,
         invocation: Invocation::ROOT,
         properties: properties.clone(),
         estimate: NodeEstimate {
@@ -1001,6 +1017,118 @@ fn fixed_winner_matches_all_four_serial_join_combinations() {
             totals.into_iter().min_by(f64::total_cmp).unwrap()
         );
     }
+}
+
+#[test]
+fn shared_guard_preserves_reusable_builds_when_gather_cost_exceeds_savings() {
+    let run = |guard: bool, rows: usize| {
+        let (mut ctx, _, a_id, mut pg) = items(2);
+        pg.work_mem_bytes = 65536;
+        pg.hash_mem_multiplier = 1.0;
+        let q = &mut ctx.query;
+        // Neither side fits as the parent's build. Both child builds fit individually.
+        let payload = ColumnData::new("payload", DataType::FixedSizeBinary(65536)).add(q);
+        let a = q.add_scan(TableRef::bare("items"), vec![a_id, payload]);
+        let mut input = |name, rows| {
+            let table = TableRef::bare(name);
+            let ty = DataType::FixedSizeBinary(400);
+            let schema = Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("payload", ty.clone(), false),
+            ]);
+            let catalog = ctx.analyses.catalog();
+            catalog
+                .create_table(table.clone(), Arc::new(schema), None)
+                .unwrap();
+            catalog
+                .set_table_statistics(
+                    table.clone(),
+                    TableStatistics {
+                        row_count: Some(rows),
+                        column_statistics: [(
+                            "id".into(),
+                            crate::catalog::ColumnStatistics {
+                                frequency: Some(rows),
+                                distinct: Some(10),
+                                lower_bound: None,
+                                upper_bound: None,
+                                distribution: None,
+                                sketches: None,
+                            },
+                        )]
+                        .into(),
+                        size_bytes: None,
+                        constraints: Default::default(),
+                    },
+                )
+                .unwrap();
+            pg.relations.insert(
+                table.clone(),
+                PgRelationStats {
+                    rows: rows as f64,
+                    pages: 1.0,
+                },
+            );
+            let id = ColumnData::new("id", DataType::Int32).add(q);
+            let payload = ColumnData::new("payload", ty).add(q);
+            (q.add_scan(table, vec![id, payload]), id)
+        };
+        let (b, b_id) = input("b", 100);
+        let (c, c_id) = input("c", rows);
+        let mut eq = |l, r| {
+            ExprData::Binary {
+                op: BinaryOp::Eq,
+                left: ExprData::ColumnRef(l).add(q),
+                right: ExprData::ColumnRef(r).add(q),
+            }
+            .add(q)
+        };
+        let ab = eq(a_id, b_id);
+        let bc = eq(b_id, c_id);
+        let inner = joined(q, b, c, bc);
+        let root = joined(q, a, inner, ab);
+        q.set_root(root);
+        let mut options = SearchOptions::default().with_hash_comparison(Default::default());
+        if guard {
+            options = options.with_shared_build_guard(0, Default::default());
+        }
+        let PhysicalDecision::Selected { cost: plan, .. } =
+            run_with_options(&mut ctx, &pg, Default::default(), options).unwrap()
+        else {
+            panic!()
+        };
+        let OperatorData::Join(root) = plan.root().get(&ctx.query) else {
+            panic!()
+        };
+        assert!(matches!(
+            root.execution,
+            Execution::Physical {
+                method: JoinMethod::NestedLoop,
+                ..
+            }
+        ));
+        let child = plan
+            .nodes()
+            .keys()
+            .find_map(|op| match op.get(&ctx.query) {
+                OperatorData::Join(j) if j.on == bc => Some(j),
+                _ => None,
+            })
+            .unwrap();
+        let OperatorData::Scan(build) = child.inner.get(&ctx.query) else {
+            panic!()
+        };
+        (
+            plan.get(plan.root()).unwrap().cost.first.total,
+            build.table.clone(),
+        )
+    };
+    let unguarded = run(false, 10);
+    assert_eq!(unguarded.1, TableRef::bare("b"));
+    assert_eq!(run(true, 10), unguarded);
+    let tied = run(false, 100);
+    assert_eq!(tied.1, TableRef::bare("c"));
+    assert_eq!(run(true, 100), tied);
 }
 
 #[test]

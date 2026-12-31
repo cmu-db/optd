@@ -37,6 +37,9 @@ struct Args {
     /// Compare both projected hash builds before pruning join alternatives.
     #[arg(long, conflicts_with = "reverse_spilling_hash_builds")]
     compare_hash_builds: bool,
+    /// Experimentally protect partial inputs for single-use shared hash builds.
+    #[arg(long, requires = "compare_hash_builds")]
+    preserve_shared_builds: bool,
 }
 
 #[derive(Serialize)]
@@ -55,6 +58,7 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         bidirectional_index_probes,
         reverse_spilling_hash_builds,
         compare_hash_builds,
+        preserve_shared_builds,
     } = Args::parse();
     let search = if greedy {
         BenchmarkSearch::Greedy
@@ -87,7 +91,9 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
             bidirectional_index_probes,
             reverse_spilling_hash_builds,
         },
-        if compare_hash_builds {
+        if preserve_shared_builds {
+            HashComparison::PreserveShared
+        } else if compare_hash_builds {
             HashComparison::Private
         } else {
             HashComparison::Disabled

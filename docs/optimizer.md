@@ -179,6 +179,26 @@ both fit. A projection restores the original column order after a swap. Reuse th
 averages when available, and other columns use type widths. Both paths spend the normal
 comparison budget, so exhaustion skips planning rather than keeping a partial winner.
 
+`--preserve-shared-builds` (`HashComparison::PreserveShared`) adds an experimental
+placement heuristic to serial hash comparison. Following PostgreSQL 19
+[`compute_parallel_worker`](https://github.com/postgres/postgres/blob/REL_19_0/src/backend/optimizer/path/allpaths.c),
+a table worker override takes precedence over the scan threshold, subject to the
+per-Gather cap. Zero disables workers. The frontier preserves alternatives with more
+potential scan CPU savings along the probe side. When both inputs can feed a shared
+in-memory hash, compare the net savings after Gather setup and transfer. A private hash
+or nested loop keeps the savings on its partial outer, not its inner. A serial-only
+path gets no savings. The guard excludes a path only if it is strictly cheaper on
+first use but strictly more expensive after allowing for the shared opportunity.
+Ties and zero net savings leave startup and rescan tradeoffs to ordinary pruning.
+Before excluding paths, the guard checks surviving alternatives that can tie or
+beat the preferred shared path on serial cost. It preserves the alternatives if a
+survivor could rescan an independent input under an outer estimated at one row.
+Statistics are not a singleton proof. Structural bounds and unique point lookups
+are exempt, as are indexed inner probes. This does not ban nested loops.
+The heuristic skips inputs expected to execute more than once and explicit parallel
+searches. It does not change reported serial costs, force workers, or predict actual
+Gather placement, partial aggregation or worker availability.
+
 The model follows PostgreSQL 19 [`initial_cost_hashjoin`, `final_cost_hashjoin` and
 `cost_rescan`](https://github.com/postgres/postgres/blob/REL_19_0/src/backend/optimizer/path/costsize.c).
 Build insertion and probe comparisons differ even without spill (see also Kim et al.,

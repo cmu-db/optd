@@ -7,6 +7,7 @@ const OPTIONS: SearchOptions = SearchOptions {
     bidirectional_index_probes: true,
     hash_reversal: None,
     hash_comparison: None,
+    shared_guard: None,
 };
 
 struct Fixture {
