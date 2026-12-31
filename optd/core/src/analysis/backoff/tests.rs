@@ -3,6 +3,10 @@ use arrow_schema::{DataType, Field, Schema};
 use std::sync::Arc;
 
 fn fixture(unique: bool) -> (OptimizerContext, Operator, [Column; 3]) {
+    with_ndvs(unique, [256, 64, 8])
+}
+
+fn with_ndvs(unique: bool, ndvs: [usize; 3]) -> (OptimizerContext, Operator, [Column; 3]) {
     let mut ctx = QueryContext::new();
     let table = TableRef::bare("t");
     let names = ["a", "b", "c"];
@@ -53,15 +57,15 @@ fn fixture(unique: bool) -> (OptimizerContext, Operator, [Column; 3]) {
                 constraints,
                 column_statistics: names
                     .into_iter()
-                    .zip([256, 64, 8])
+                    .zip(ndvs)
                     .map(|(name, ndv)| {
                         (
                             name.to_owned(),
                             ColumnStatistics {
                                 frequency: Some(if name == "c" { 32768 } else { 65536 }),
                                 distinct: Some(ndv),
-                                lower_bound: None,
-                                upper_bound: None,
+                                lower_bound: Some(ScalarValue::Int64(0)),
+                                upper_bound: Some(ScalarValue::Int64(131072)),
                                 distribution: (name == "c").then(|| skew.clone()),
                                 sketches: None,
                             },
@@ -216,6 +220,56 @@ fn null_checks_contradictions_and_identity_do_not_create_extra_groups() {
                 .all(|p| p.distinct.value <= p.frequency.value && p.frequency.value <= expected)
         );
     }
+}
+
+#[test]
+fn fractional_marginal_rejects_null_without_charging_not_null_again() {
+    let (mut opt, scan, [a, b, _]) = with_ndvs(false, [13, 3, 8]);
+    opt.analyses
+        .set_base_filter_policy(BaseFilterPolicy::ExponentialBackoff);
+    let ctx = &mut opt.query;
+    let left = ExprData::ColumnRef(a).add(ctx);
+    let right = ExprData::Literal(ScalarValue::Int64(1)).add(ctx);
+    let lt = ExprData::Binary {
+        op: BinaryOp::Lt,
+        left,
+        right,
+    }
+    .add(ctx);
+    let x = eq(ctx, b, 1);
+    for (op, expected) in [
+        (UnaryOp::IsNull, 0.0),
+        (UnaryOp::IsNotNull, 0.5 * (1.0_f64 / 3.0).sqrt()),
+    ] {
+        let check = ExprData::Unary { op, expr: left }.add(ctx);
+        for terms in [vec![check, lt, x], vec![x, lt, check]] {
+            let sel = filter(ctx, scan, terms);
+            let v = opt
+                .analyses
+                .get::<CardinalityEstimationV1>(ctx, sel)
+                .unwrap();
+            assert_eq!(v.rows.value, expected);
+        }
+    }
+}
+
+#[test]
+fn thinning_cannot_round_non_null_counts_above_output_rows() {
+    let (mut opt, scan, [a, b, _]) = with_ndvs(false, [13, 3, 8]);
+    opt.analyses
+        .set_base_filter_policy(BaseFilterPolicy::ExponentialBackoff);
+    let ctx = &mut opt.query;
+    let terms = [a, b].map(|column| eq(ctx, column, 1));
+    let sel = filter(ctx, scan, terms.to_vec());
+    let v = opt
+        .analyses
+        .get::<CardinalityEstimationV1>(ctx, sel)
+        .unwrap();
+    assert!(
+        v.columns
+            .values()
+            .all(|p| p.distinct.value <= p.frequency.value && p.frequency.value <= v.rows.value)
+    );
 }
 
 #[test]

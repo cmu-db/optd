@@ -62,7 +62,7 @@ pub(super) fn estimate(
 
     let mut marginals = Vec::with_capacity(groups.len());
     for (column, mut predicates) in groups {
-        // Test nullability after comparisons have rejected NULL, not before.
+        // A comparison rejects NULL even when its estimated output is below one row.
         let null_test = |term: &Expr| match term.get(ctx) {
             ExprData::Unary {
                 op: op @ (UnaryOp::IsNull | UnaryOp::IsNotNull),
@@ -75,8 +75,16 @@ pub(super) fn estimate(
         if checks.any(|check| Some(check) != nullability) {
             return Some(scale_profile(profile.clone(), 0.0, None));
         }
-        predicates.sort_by_key(|term| null_test(term).is_some());
-        predicates.dedup_by(|a, b| null_test(a).is_some() && null_test(b).is_some());
+        if let Some(test) = nullability {
+            let rejects_null = predicates
+                .iter()
+                .any(|&term| super::value_restricted_filter_column(term, ctx).is_some());
+            if rejects_null && test == UnaryOp::IsNull {
+                return Some(scale_profile(profile.clone(), 0.0, None));
+            }
+            let mut keep_check = !rejects_null;
+            predicates.retain(|term| null_test(term).is_none() || std::mem::take(&mut keep_check));
+        }
         let mut marginal = apply_conjuncts(
             project_profile(profile, &[column]),
             facts.clone(),
@@ -110,7 +118,10 @@ pub(super) fn estimate(
         } else {
             output.rows.value / marginal.rows.value
         };
-        let restricted = scale_profile(marginal, retained, None);
+        let mut restricted = scale_profile(marginal, retained, None);
+        for stats in restricted.columns.values_mut() {
+            stats.cap_by_rows_mut(&output.rows);
+        }
         output.columns.extend(restricted.columns);
     }
     Some(output)
