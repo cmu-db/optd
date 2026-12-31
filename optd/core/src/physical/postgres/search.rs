@@ -376,9 +376,9 @@ struct Search<'a> {
     estimates: HashMap<Operator, NodeEstimate>,
 }
 
-impl Search<'_> {
+impl<'a> Search<'a> {
     // The placement heuristic prices one execution, not reuse under a loop.
-    fn guard_for(&self, invocation: Invocation) -> Option<&SharedBuildGuard> {
+    fn guard_for(&self, invocation: Invocation) -> Option<&'a SharedBuildGuard> {
         self.shared_guard
             .filter(|_| invocation.expected_loops <= 1.0)
     }

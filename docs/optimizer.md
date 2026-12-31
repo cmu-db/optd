@@ -190,6 +190,11 @@ or nested loop keeps the savings on its partial outer, not its inner. A serial-o
 path gets no savings. The guard excludes a path only if it is strictly cheaper on
 first use but strictly more expensive after allowing for the shared opportunity.
 Ties and zero net savings leave startup and rescan tradeoffs to ordinary pruning.
+Before excluding paths, the guard checks surviving alternatives that can tie or
+beat the preferred shared path on serial cost. It preserves the alternatives if a
+survivor could rescan an independent input under an outer estimated at one row.
+Statistics are not a singleton proof. Structural bounds and unique point lookups
+are exempt, as are indexed inner probes. This does not ban nested loops.
 The heuristic skips inputs expected to execute more than once and explicit parallel
 searches. It does not change reported serial costs, force workers, or predict actual
 Gather placement, partial aggregation or worker availability.

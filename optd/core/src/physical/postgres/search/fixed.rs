@@ -4,7 +4,8 @@ use super::{
     Candidate, CandidateOperator, Frontier, Invocation, JoinType, ProbeRequest, Search,
     SearchError, SearchResult, SharedBuildGuard,
 };
-use crate::physical::{CostError, JoinMethod};
+use crate::physical::{CostError, JoinMethod, ScanMethod};
+use crate::{AtMostOneRow, Relation};
 use crate::{
     AvailableColumns, Column, Execution, Join, Operator, OperatorData, Projection, UsedColumns,
 };
@@ -221,13 +222,13 @@ impl Search<'_> {
     // Compare complete alternatives only once both sides are known. A locally
     // cheaper child can remove the last partial path for its parent's build.
     fn prefer_shared_builds(
-        &self,
+        &mut self,
         candidates: &mut Vec<Candidate>,
         guard: &SharedBuildGuard,
     ) -> SearchResult<()> {
         let pg = self.model.metadata();
         let mut best_shared = (f64::INFINITY, f64::INFINITY);
-        let mut alternatives = Vec::new();
+        let mut adjusted_costs = vec![None; candidates.len()];
         for (index, candidate) in candidates.iter().enumerate() {
             let CandidateOperator::Stored(op) = candidate.operator else {
                 continue;
@@ -262,19 +263,69 @@ impl Search<'_> {
             {
                 best_shared = (adjusted, total);
             }
-            alternatives.push((index, adjusted));
+            adjusted_costs[index] = Some(adjusted);
         }
         // Only a strict reversal justifies excluding a serial winner. More
         // expensive first calls can still win on startup or repeated use.
         let (shared_adjusted, shared_total) = best_shared;
-        for (index, adjusted) in alternatives.into_iter().rev() {
-            if candidates[index].estimate.cost.first.total < shared_total
-                && adjusted > shared_adjusted
+        let loses = |index: usize, candidate: &Candidate| {
+            candidate.estimate.cost.first.total < shared_total
+                && adjusted_costs[index].is_some_and(|cost| cost > shared_adjusted)
+        };
+        if !candidates.iter().enumerate().any(|(i, c)| loses(i, c)) {
+            return Ok(());
+        }
+        // Serial selection can pick a surviving runner-up, not the shared path.
+        // Keep the full frontier if exclusion could expose an unpriced rescan.
+        for (i, candidate) in candidates.iter().enumerate() {
+            if candidate.estimate.cost.first.total <= shared_total
+                && !loses(i, candidate)
+                && let CandidateOperator::Stored(op) = candidate.operator
+                && self.has_uncertain_rescan(op)?
             {
-                candidates.remove(index);
+                return Ok(());
+            }
+        }
+        for i in (0..candidates.len()).rev() {
+            if loses(i, &candidates[i]) {
+                candidates.remove(i);
             }
         }
         Ok(())
+    }
+
+    fn has_uncertain_rescan(&mut self, root: Operator) -> SearchResult<bool> {
+        let mut pending = vec![root];
+        while let Some(op) = pending.pop() {
+            let node = op.get(self.query);
+            if let OperatorData::Join(Join {
+                execution:
+                    Execution::Physical {
+                        method: JoinMethod::NestedLoop,
+                        ..
+                    },
+                outer,
+                inner,
+                ..
+            }) = node
+                && self.estimate(*outer)?.rows == 1.0
+                && !self.is_point_lookup(*inner)
+                && !self.is_point_lookup(*outer)
+                && !self.analyses.get::<AtMostOneRow>(self.query, *outer)?
+            {
+                return Ok(true);
+            }
+            pending.extend(node.inputs());
+        }
+        Ok(false)
+    }
+
+    // This search only emits B-tree scans for unique equality probes.
+    fn is_point_lookup(&self, input: Operator) -> bool {
+        super::super::probe::ProbeInput::new(self.query, input).is_some_and(|path| {
+            matches!(path.scan.get(self.query), OperatorData::Scan(scan)
+                if matches!(scan.execution, Execution::Physical { method: ScanMethod::BTree(_), .. }))
+        })
     }
 
     // A partial join inherits its outer path. Explicit parallel search uses
@@ -405,6 +456,9 @@ fn scan_workers(
     }
     Some(workers)
 }
+
+#[cfg(test)]
+mod rescan_tests;
 
 #[cfg(test)]
 mod tests {
