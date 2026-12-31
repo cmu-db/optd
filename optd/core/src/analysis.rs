@@ -1531,25 +1531,27 @@ impl CachedAnalysis for CardinalityEstimationV1 {
         let mut profile = cardinality_profile(operator, ctx, analyses)?;
         let facts = LogicalFactsAnalysis::get_shared(ctx, analyses, operator)?;
 
-        let mut classes = BTreeMap::<ValueId, BTreeSet<Column>>::new();
+        // Sort by representative and column so class order and equal-NDV ties
+        // stay deterministic. Only non-singletons need an owned column set.
+        let classes = &facts.constraints.equivalence_classes;
+        let mut members = Vec::with_capacity(facts.lineage.len());
         for (&column, value) in &facts.lineage {
-            if profile.columns.contains_key(&column) {
-                classes
-                    .entry(facts.constraints.canonical(value))
-                    .or_default()
-                    .insert(column);
+            if let Some(stats) = profile.columns.get(&column) {
+                members.push((classes.canonical_ref(value), column, &stats.distinct));
             }
         }
-        let equivalence_classes = classes
-            .into_values()
-            .filter(|columns| columns.len() >= 2)
-            .map(|columns| {
-                let distinct = columns
+        members.sort_unstable_by_key(|&(value, column, _)| (value, column));
+        let equivalence_classes = members
+            .chunk_by(|left, right| left.0 == right.0)
+            .filter(|group| group.len() >= 2)
+            .map(|group| {
+                let distinct = group
                     .iter()
-                    .filter_map(|column| profile.columns.get(column))
-                    .map(|column| column.distinct.clone())
+                    .map(|member| member.2)
                     .min_by(|left, right| left.value.total_cmp(&right.value))
-                    .unwrap_or_else(|| Estimate::default(0.0));
+                    .expect("nonempty equivalence class")
+                    .clone();
+                let columns = group.iter().map(|member| member.1).collect();
                 ColumnEquivalenceClass { columns, distinct }
             })
             .collect::<Vec<_>>();
@@ -1565,8 +1567,10 @@ impl CachedAnalysis for CardinalityEstimationV1 {
         }
 
         let mutable_profile = Arc::make_mut(&mut profile);
-        for (column, column_profile) in &mut mutable_profile.columns {
-            column_profile.value = facts.lineage.get(column).cloned();
+        if lineage_changed {
+            for (column, column_profile) in &mut mutable_profile.columns {
+                column_profile.value = facts.lineage.get(column).cloned();
+            }
         }
         mutable_profile.equivalence_classes = equivalence_classes;
         cap_equivalent_column_distinct_counts(mutable_profile);
@@ -6788,6 +6792,40 @@ mod tests {
         assert_eq!(profile.rows.value, 10.0);
         assert_eq!(profile.columns[&key].distinct.value, 10.0);
         assert_eq!(profile.columns[&count].frequency.value, 10.0);
+    }
+
+    #[test]
+    fn alias_classes_follow_value_order_and_skip_singletons() {
+        let mut ctx = QueryContext::new();
+        let [z, middle, a, alias_z, alias_a] = ["z", "middle", "a", "alias_z", "alias_a"]
+            .map(|name| ColumnData::new(name, DataType::Int64).add(&mut ctx));
+        let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("pairs"),
+            columns: vec![z, middle, a],
+        })
+        .add(&mut ctx);
+        let map = OperatorData::Map(Map {
+            execution: crate::Execution::Logical,
+            computations: vec![
+                (alias_z, ExprData::ColumnRef(z).add(&mut ctx)),
+                (alias_a, ExprData::ColumnRef(a).add(&mut ctx)),
+            ],
+            input: scan,
+        })
+        .add(&mut ctx);
+        let profile = crate::test_analyses(&ctx)
+            .get::<CardinalityEstimationV1>(&ctx, map)
+            .unwrap();
+        assert_eq!(profile.equivalence_classes.len(), 2);
+        assert_eq!(
+            profile.equivalence_classes[0].columns,
+            BTreeSet::from([a, alias_a])
+        );
+        assert_eq!(
+            profile.equivalence_classes[1].columns,
+            BTreeSet::from([z, alias_z])
+        );
     }
 
     #[test]
