@@ -183,11 +183,63 @@ pub async fn plan_imported_sql(
     Ok(output)
 }
 
+/// Logical search for a trusted local benchmark. Never switch based on query size.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchmarkSearch {
+    /// Use the same normalization and DPhyp passes as the public advisor.
+    #[default]
+    Dphyp,
+    /// Separate heuristic configuration, never a fallback from DPhyp.
+    Greedy,
+}
+
+/// Trusted local benchmarks only. Returns no hints unless the entire physical plan was selected.
+/// Run in a supervised one-shot process, not in an HTTP handler.
+pub async fn plan_benchmark_sql(
+    import: &ValidatedImport,
+    sql: &str,
+    search: BenchmarkSearch,
+) -> Result<PlanningOutput, AdvisorError> {
+    let planner = PostgresPhysicalPlanning {
+        metadata: import
+            .planning_metadata()
+            .map_err(|e| AdvisorError::new(e.code, e.message))?,
+        required: Default::default(),
+    };
+    let mut output = plan_with_mode(
+        import.snapshot(),
+        sql,
+        Instant::now() + REQUEST_TIMEOUT,
+        Mode::Benchmark(planner, search),
+    )
+    .await?;
+    output
+        .response
+        .warnings
+        .extend_from_slice(import.warnings());
+    Ok(output)
+}
+
+enum Mode {
+    Standard(Option<PostgresPhysicalPlanning>),
+    Benchmark(PostgresPhysicalPlanning, BenchmarkSearch),
+}
+
 async fn plan_before(
     snapshot: &PlanningSnapshot,
     sql: &str,
     deadline: Instant,
     planner: Option<PostgresPhysicalPlanning>,
+) -> Result<PlanningOutput, AdvisorError> {
+    plan_with_mode(snapshot, sql, deadline, Mode::Standard(planner)).await
+}
+
+async fn plan_with_mode(
+    snapshot: &PlanningSnapshot,
+    sql: &str,
+    deadline: Instant,
+    mode: Mode,
 ) -> Result<PlanningOutput, AdvisorError> {
     check_deadline(deadline)?;
     if sql.len() > MAX_SQL_BYTES {
@@ -202,7 +254,7 @@ async fn plan_before(
     let snapshot = snapshot.clone();
     let sql = sql.to_owned();
     let mut job = tokio::task::spawn_blocking(move || {
-        runtime.block_on(plan_request(&snapshot, &sql, deadline, planner))
+        runtime.block_on(plan_request(&snapshot, &sql, deadline, mode))
     });
     match timeout_at(deadline, &mut job).await {
         Ok(result) => {
@@ -235,7 +287,7 @@ async fn plan_request(
     snapshot: &PlanningSnapshot,
     sql: &str,
     deadline: Instant,
-    planner: Option<PostgresPhysicalPlanning>,
+    mode: Mode,
 ) -> Result<PlanningOutput, AdvisorError> {
     check_deadline(deadline)?;
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
@@ -274,9 +326,20 @@ async fn plan_request(
             "only SELECT queries are supported",
         ));
     }
-    let mut validator = QueryValidator::new(&snapshot.schema);
+    let benchmark = matches!(mode, Mode::Benchmark(..));
+    let mut validator = QueryValidator::new(&snapshot.schema, benchmark);
     if let ControlFlow::Break(error) = Visit::visit(query.as_ref(), &mut validator) {
         return Err(error);
+    }
+    // This single-block advisor feeds one node per occurrence to normalization.
+    // Its hypergraph builder asserts that every node fits the native bitset.
+    if matches!(mode, Mode::Benchmark(_, BenchmarkSearch::Dphyp))
+        && validator.bindings.len() > optd_core::hypergraph::NodeSet::BITS as usize
+    {
+        return Err(AdvisorError::new(
+            "hypergraph_capacity",
+            "join group cannot be represented by the native DPhyp node set",
+        ));
     }
     if validator.bindings.is_empty() {
         return Err(AdvisorError::new(
@@ -337,26 +400,78 @@ async fn plan_request(
         optimizer_context_from_logical_plan_with_catalog(&session, &logical, catalog.clone())
             .await
             .map_err(|e| AdvisorError::new("unsupported_plan", e.to_string()))?;
-    let mut passes = vec![
-        optimizer
-            .query
-            .optimizer_visualizer_pass("Initial", AnalysisContext::new(catalog.clone())),
-    ];
     check_deadline(deadline)?;
-    let mut manager = default_pass_manager();
-    if let Some(mut planner) = planner {
-        heap_pages::bind(&mut planner.metadata, &validator.bindings)?;
-        manager.add_pass(OperatorRewriteAdaptor::new(PushFilterThroughScanRename));
-        manager.add_physical_planner(planner.with_join_subtree_fallback());
-    }
-    let traces = manager
-        .run_with_trace(&mut optimizer)
-        .map_err(|e| AdvisorError::new("optimization_failed", e.to_string()))?;
+    let mut passes = Vec::new();
+    let failure = |e: optd_core::optimize::OptimizeError| {
+        AdvisorError::new("optimization_failed", e.to_string())
+    };
+    let traces = match mode {
+        Mode::Standard(planner) => {
+            passes.push(
+                optimizer
+                    .query
+                    .optimizer_visualizer_pass("Initial", AnalysisContext::new(catalog.clone())),
+            );
+            let mut manager = default_pass_manager();
+            if let Some(mut planner) = planner {
+                heap_pages::bind(&mut planner.metadata, &validator.bindings)?;
+                manager.add_pass(OperatorRewriteAdaptor::new(PushFilterThroughScanRename));
+                manager.add_physical_planner(planner.with_join_subtree_fallback());
+            }
+            manager.run_with_trace(&mut optimizer).map_err(failure)?
+        }
+        Mode::Benchmark(mut planner, search) => {
+            heap_pages::bind(&mut planner.metadata, &validator.bindings)?;
+            let mut manager = match search {
+                BenchmarkSearch::Dphyp => crate::runner::with_join_ordering(
+                    optd_core::JoinOrdering::new().release_losing_estimates(),
+                ),
+                BenchmarkSearch::Greedy => {
+                    warnings.push("Benchmark: greedy left-deep join ordering, not DPhyp.".into());
+                    let mut manager = crate::runner::before_join_ordering();
+                    manager.add_pass(OperatorRewriteAdaptor::new(
+                        optd_core::ProjectionElimination,
+                    ));
+                    manager.add_pass(
+                        optd_core::optimize::greedy_join_ordering::GreedyJoinOrdering::default(),
+                    );
+                    manager
+                }
+            };
+            manager.add_pass(OperatorRewriteAdaptor::new(PushFilterThroughScanRename));
+            manager.add_physical_planner(planner);
+            manager.run(&mut optimizer).map_err(failure)?;
+            Vec::new()
+        }
+    };
     let physical = optimizer.take_physical_planning();
     let advice = physical
         .as_ref()
         .map(|result| PhysicalAdvice::render(result, &optimizer.query))
         .transpose()?;
+    if benchmark {
+        match &advice {
+            Some(PhysicalAdvice::Selected {
+                scope: PhysicalAdviceScope::Full,
+                ..
+            }) => (),
+            Some(PhysicalAdvice::BudgetExhausted { limit }) => {
+                return Err(AdvisorError::new(
+                    "physical_budget_exhausted",
+                    format!("physical search exhausted {limit} comparisons"),
+                ));
+            }
+            Some(PhysicalAdvice::Unsupported { reason }) => {
+                return Err(AdvisorError::new("physical_unsupported", reason));
+            }
+            _ => {
+                return Err(AdvisorError::new(
+                    "physical_incomplete",
+                    "no full physical winner",
+                ));
+            }
+        }
+    }
     for trace in traces {
         check_deadline(deadline)?;
         let profile = trace.profile;
@@ -417,6 +532,12 @@ async fn plan_request(
         return Err(AdvisorError::new(
             "unhintable_rewrite",
             "optimized scans do not cover original table occurrences",
+        ));
+    }
+    if benchmark && hints.len() != 2 * seen.len() - 1 {
+        return Err(AdvisorError::new(
+            "physical_incomplete",
+            "expected one method hint per scan and join",
         ));
     }
     if matches!(join_tree, JoinTree::Join { .. }) {
@@ -506,15 +627,17 @@ fn validate_snapshot(snapshot: &PlanningSnapshot) -> Result<(), AdvisorError> {
 
 struct QueryValidator<'a> {
     schema: &'a str,
+    benchmark: bool,
     bindings: Vec<ScanBinding>,
     queries: usize,
     expressions: usize,
     depth: usize,
 }
 impl<'a> QueryValidator<'a> {
-    fn new(schema: &'a str) -> Self {
+    fn new(schema: &'a str, benchmark: bool) -> Self {
         Self {
             schema,
+            benchmark,
             bindings: vec![],
             queries: 0,
             expressions: 0,
@@ -631,7 +754,7 @@ impl Visitor for QueryValidator<'_> {
             table,
             alias,
         });
-        if self.bindings.len() > MAX_RELATIONS {
+        if !self.benchmark && self.bindings.len() > MAX_RELATIONS {
             return ControlFlow::Break(AdvisorError::new(
                 "relation_limit",
                 "at most eight table occurrences are supported",
@@ -914,6 +1037,130 @@ mod tests {
             assert_eq!(terminal.iteration, Some(1));
             assert_eq!(terminal.result.as_deref(), Some("unchanged"));
             assert!(!terminal.root.properties.contains_key("total"));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_benchmark_matches_standard_search_and_hint_direction() {
+        use crate::postgres_import::validate_bundle;
+        let bundle = serde_json::from_str(include_str!("../tests/advisor_http/pg19.json")).unwrap();
+        let import = validate_bundle(bundle, "fixture".into()).unwrap();
+        let sql = "SELECT MIN(a.x) FROM t a, t b, t c, t d WHERE a.x=b.x AND b.x=c.x AND c.x=d.x";
+        let standard = plan_imported_sql(&import, sql).await.unwrap().response;
+        let native = plan_benchmark_sql(&import, sql, BenchmarkSearch::default())
+            .await
+            .unwrap()
+            .response;
+        assert_eq!(standard.join_tree, native.join_tree);
+        assert_eq!(standard.hinted_sql, native.hinted_sql);
+        assert_eq!(
+            serde_json::to_value(standard.physical).unwrap(),
+            serde_json::to_value(native.physical).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn benchmark_requires_full_physical_advice() {
+        use crate::postgres_import::validate_bundle;
+        let bundle = serde_json::from_str(include_str!("../tests/advisor_http/pg19.json")).unwrap();
+        let import = validate_bundle(bundle, "fixture".into()).unwrap();
+        let sql = "SELECT a.x FROM t a JOIN t b ON a.x=b.x";
+        let mut planner = PostgresPhysicalPlanning {
+            metadata: import.planning_metadata().unwrap(),
+            required: Default::default(),
+        };
+        planner.required.comparison_budget = 1;
+        let exhausted = plan_with_mode(
+            import.snapshot(),
+            sql,
+            Instant::now() + REQUEST_TIMEOUT,
+            Mode::Benchmark(planner, BenchmarkSearch::Dphyp),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(exhausted.code, "physical_budget_exhausted");
+        let unsupported =
+            plan_benchmark_sql(&import, &format!("{sql} LIMIT 1"), BenchmarkSearch::Dphyp)
+                .await
+                .err()
+                .unwrap();
+        assert_eq!(unsupported.code, "physical_unsupported");
+        let tables = (0..65)
+            .map(|i| format!("t a{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let capacity = plan_benchmark_sql(
+            &import,
+            &format!("SELECT * FROM {tables}"),
+            BenchmarkSearch::Dphyp,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(capacity.code, "hypergraph_capacity");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn benchmark_exports_every_occurrence_and_method_beyond_upload_limit() {
+        use crate::postgres_import::validate_bundle;
+        let bundle = serde_json::from_str(include_str!("../tests/advisor_http/pg19.json")).unwrap();
+        let import = validate_bundle(bundle, "fixture".into()).unwrap();
+        for (search, n) in [
+            (BenchmarkSearch::Dphyp, 9),
+            (BenchmarkSearch::Dphyp, 18),
+            (BenchmarkSearch::Greedy, 18),
+        ] {
+            let mut sql = String::from(
+                "SELECT MIN(\"Seed\".x) FROM public.t AS \"Seed\" JOIN t AS A1 ON \"Seed\".x=a1.x",
+            );
+            for i in 2..n {
+                sql.push_str(&format!(" JOIN t AS A{i} ON a{}.x=a{i}.x", i - 1));
+            }
+            assert_eq!(
+                plan_imported_sql(&import, &sql).await.err().unwrap().code,
+                "relation_limit"
+            );
+            let response = plan_benchmark_sql(&import, &sql, search)
+                .await
+                .unwrap()
+                .response;
+            assert!(matches!(
+                response.physical,
+                Some(PhysicalAdvice::Selected {
+                    scope: PhysicalAdviceScope::Full,
+                    ..
+                })
+            ));
+            assert!(response.hints[0].starts_with("Leading("));
+            assert_eq!(response.hints.len(), 2 * n);
+            assert_eq!(
+                response.hinted_sql,
+                format!("/*+ {} */\n{sql}", response.hints.join(" "))
+            );
+            for i in 0..n {
+                let alias = if i == 0 {
+                    "Seed".to_string()
+                } else {
+                    format!("a{i}")
+                };
+                assert_eq!(
+                    response
+                        .hints
+                        .iter()
+                        .filter(|h| h.contains(&format!("Scan(\"{alias}\"")))
+                        .count(),
+                    1
+                );
+            }
+            assert_eq!(
+                response
+                    .hints
+                    .iter()
+                    .filter(|h| h.starts_with("HashJoin(") || h.starts_with("NestLoop("))
+                    .count(),
+                n - 1
+            );
         }
     }
 

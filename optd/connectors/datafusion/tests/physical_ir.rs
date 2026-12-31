@@ -1,10 +1,11 @@
 use datafusion::arrow::{array::Int64Array, datatypes::DataType};
 use datafusion::physical_plan::collect;
 use datafusion::prelude::SessionContext;
-use optd_core::physical::ScanMethod;
 use optd_core::{
-    ColumnData, ConstScan, Execution, ExprData, MemoryCatalog, OperatorData, PlannedQuery,
+    BinaryOp, ColumnData, ConstScan, CrossProduct, Execution, ExprData, Join, JoinType,
+    MemoryCatalog, NaryOp, OperatorData, OptimizerContext, Output, PassManager, PlannedQuery,
     QueryContext, ScalarValue, Scan, Selection, TableRef,
+    optimize::greedy_join_ordering::GreedyJoinOrdering, physical::ScanMethod,
 };
 use optd_datafusion::to_df_logical::{ToDFError, to_logical_plan};
 use optd_datafusion::to_df_physical::{ToPhysicalError, to_physical_plan};
@@ -46,6 +47,109 @@ async fn both_bridges_ignore_alternatives_outside_the_logical_root() {
     assert_eq!(plan.query.root(), Some(root));
     assert_eq!(plan.query.pretty(), original);
     assert!(!alternative.get(&plan.query).is_logical());
+}
+
+#[tokio::test]
+async fn greedy_joins_preserve_column_ordinals_and_values() {
+    // Try the reported right-deep tree first, followed by every input order.
+    for [a, b, c] in [
+        [2, 1, 0],
+        [2, 0, 1],
+        [1, 2, 0],
+        [1, 0, 2],
+        [0, 2, 1],
+        [0, 1, 2],
+    ] {
+        let mut query = QueryContext::new();
+        let inputs = [0, 1, 2].map(|i| {
+            let column = ColumnData::new(format!("t{i}"), DataType::Int64).add(&mut query);
+            let value = ExprData::Literal(ScalarValue::Int64(i)).add(&mut query);
+            let scan = OperatorData::ConstScan(ConstScan {
+                execution: Execution::Logical,
+                columns: vec![column],
+                rows: vec![vec![value]],
+            })
+            .add(&mut query);
+            (scan, ExprData::ColumnRef(column).add(&mut query))
+        });
+        let edge = |i: usize, q: &mut QueryContext| {
+            ExprData::Binary {
+                op: BinaryOp::Gt,
+                left: inputs[i].1,
+                right: inputs[0].1,
+            }
+            .add(q)
+        };
+        let join = |q: &mut QueryContext, outer, inner, on| {
+            OperatorData::Join(Join {
+                execution: Execution::Logical,
+                join_type: JoinType::Inner,
+                outer,
+                inner,
+                on,
+            })
+            .add(q)
+        };
+        let inner = if a == 0 {
+            OperatorData::CrossProduct(CrossProduct {
+                execution: Execution::Logical,
+                outer: inputs[b].0,
+                inner: inputs[c].0,
+            })
+            .add(&mut query)
+        } else {
+            let on = edge(b.max(c), &mut query);
+            join(&mut query, inputs[b].0, inputs[c].0, on)
+        };
+        let on = if a == 0 {
+            ExprData::Nary {
+                op: NaryOp::And,
+                exprs: vec![edge(b, &mut query), edge(c, &mut query)],
+            }
+            .add(&mut query)
+        } else {
+            edge(a, &mut query)
+        };
+        let input = join(&mut query, inputs[a].0, inner, on);
+        let output = OperatorData::Output(Output {
+            execution: Execution::Logical,
+            input,
+        })
+        .add(&mut query);
+        query.set_root(output);
+        let catalog = Arc::new(MemoryCatalog::new("memory", "public"));
+        let mut context = OptimizerContext::new(query, catalog.clone());
+        let mut manager = PassManager::new();
+        manager.add_pass(GreedyJoinOrdering::default());
+        manager.run(&mut context).unwrap();
+
+        let plan = PlannedQuery::new(context.query, catalog);
+        let session = SessionContext::new();
+        let plan = to_logical_plan(&plan, &session).await.unwrap();
+        let batches = session
+            .execute_logical_plan(plan)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let order = [a, b, c];
+        assert_eq!(batches.len(), 1, "{order:?}");
+        assert_eq!(batches[0].num_rows(), 1, "{order:?}");
+        let values: Vec<_> = batches[0]
+            .columns()
+            .iter()
+            .map(|col| col.as_any().downcast_ref::<Int64Array>().unwrap().value(0))
+            .collect();
+        assert_eq!(values, order.map(|i| i as i64), "{order:?}");
+        let schema = batches[0].schema();
+        let names: Vec<_> = schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect();
+        assert_eq!(names, order.map(|i| format!("t{i}")), "{order:?}");
+    }
 }
 
 #[tokio::test]

@@ -178,6 +178,44 @@ through aliases, filters, subqueries, or join inputs to find a smaller winner. B
 one comparison budget. `SelectedJoinSubtree` retains the join estimates and the full-root
 unsupported reason, but leaves the full logical root active.
 
+### Local PostgreSQL benchmark planning
+
+The `plan-postgres-benchmark` example reads a trusted format-2 catalog file and one SQL
+statement from stdin. It does not connect to PostgreSQL. The HTTP advisor and upload workers
+still enforce the eight-occurrence limit and use the default logical pipeline.
+
+`plan_benchmark_sql` defaults to the same logical pipeline as the public advisor, including
+hypergraph normalization and DPhyp. DPhyp streams neighborhood subsets in the same ascending
+order. The benchmark releases cached cardinality and lineage estimates of losing candidates,
+not IR nodes or active DP entries. The native 64-bit hypergraph representation still applies;
+`hypergraph_capacity` reports an unrepresentable group instead of choosing another strategy.
+The example omits visualizer snapshots and requires a full
+physical winner. `order_only_sql` uses the exact directed `Leading` tree from `hinted_sql`;
+the latter adds scan and join methods. Neither arm forces PostgreSQL parallel settings.
+
+`--greedy` explicitly replaces hypergraph normalization and DPhyp with `GreedyJoinOrdering`
+after projection elimination. It starts with the cheapest input and costs connected extensions
+of a left-deep tree. This avoids repeated searches of large inner join trees but can miss
+cheaper bushy plans. The output labels the search as `dphyp` or `greedy`. The planner never
+switches strategies based on size or retries a failed DPhyp query with greedy ordering.
+
+The two-million comparison budget, expression limits and 60-second deadline still apply.
+`physical_budget_exhausted`, `physical_unsupported` and `planning_timeout` are errors, not
+join-order advice. Use a separate process with resource limits per statement. The checker runs
+all 113 JOB SQL files sequentially with a 65-second process timeout, samples RSS every 250 ms
+and stops workers above 4 GiB. This is not a hard memory limit. It checks every occurrence
+and hint in both arms. Synthetic metadata checks coverage only, not plan quality or PostgreSQL behavior.
+
+```sh
+cargo build --locked -j2 --config 'profile.dev.package.optd-core.opt-level=2' \
+    -p optd-datafusion --example plan-postgres-benchmark
+bin="${CARGO_TARGET_DIR:-target}/debug/examples/plan-postgres-benchmark"
+python3 scripts/postgres-advisor/check_job_plans.py "$bin" --synthetic
+python3 scripts/postgres-advisor/check_job_plans.py "$bin" --synthetic --greedy
+python3 scripts/postgres-advisor/check_job_plans.py "$bin" --catalog /path/to/format2.json
+"$bin" /path/to/format2.json < query.sql > advice.json
+```
+
 ## DataFusion Pipeline
 
 [`runner.rs`](../optd/connectors/datafusion/src/runner.rs) defines the pass list and order in

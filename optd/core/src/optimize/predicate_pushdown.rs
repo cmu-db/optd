@@ -211,7 +211,7 @@ fn make_and(mut exprs: Vec<Expr>, ctx: &mut crate::QueryContext) -> Expr {
     }
 }
 
-fn split_conjuncts(expr: Expr, ctx: &crate::QueryContext) -> Vec<Expr> {
+pub(super) fn split_conjuncts(expr: Expr, ctx: &crate::QueryContext) -> Vec<Expr> {
     match ctx.expr(expr) {
         ExprData::Nary {
             op: NaryOp::And,
