@@ -43,8 +43,13 @@ For an example that walks multiple parent paths, see [`JoinGroupOf`](query_hyper
   settings clears derived results.
 - `fork()` creates a fresh registry with the same analysis inputs. Likewise, `PlannedQuery::analyze`
   starts with fresh caches and the inputs retained by `OptimizerContext::into_planned_query`.
-- `CardinalityEstimationV1` shares cached profiles internally through `Arc`. Its public `get`
-  returns an owned `CardinalityProfile`.
+- `CardinalityEstimationV1` and the default logical cost model share cached profiles through `Arc`.
+  The public `get` returns an owned `CardinalityProfile`.
+- Join-key checks use `Catalog::table_by_ref_shared` to read immutable metadata snapshots.
+  `MemoryCatalog` shares a snapshot until statistics change or the table is dropped. Existing
+  readers keep the old snapshot. Other catalogs default to wrapping an owned lookup.
+  A snapshot covers one table lookup, not the whole query. Providers must supply consistent
+  metadata across table references. Clear or recreate the analysis context after catalog changes.
 
 `LogicalFactsAnalysis` keeps estimator-independent value lineage and predicate constraints separate
 from cardinality policy. `CardinalityEstimationV1` consumes those facts, catalog key relationships,
