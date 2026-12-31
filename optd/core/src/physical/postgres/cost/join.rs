@@ -1,5 +1,5 @@
 use super::super::{PgHashKeyStats, equalities, probe::ProbeInput};
-use super::{PostgresCostModel, QualCost, clamp_rows, partial, repeat, upper::aligned};
+use super::{PostgresCostModel, QualCost, clamp_rows, partial, repeat};
 use crate::physical::{
     Cost, CostContext, CostError, CostResult, ExecutionCost, HashBuild, InputEstimate, JoinMethod,
 };
@@ -45,10 +45,24 @@ impl PostgresCostModel<'_> {
         &self,
         query: &QueryContext,
         probe: Operator,
-        child: &Join,
+        mut build: Operator,
         probe_key: Expr,
         key: Expr,
     ) -> bool {
+        if query.is_reversed_probe_projection(build) {
+            let (OperatorData::Projection(projection), ExprData::ColumnRef(column)) =
+                (build.get(query), key.get(query))
+            else {
+                return false;
+            };
+            if !projection.columns.contains(column) {
+                return false;
+            }
+            build = projection.input;
+        }
+        let OperatorData::Join(child) = build.get(query) else {
+            return false;
+        };
         if child.join_type != JoinType::Inner
             || ProbeInput::new(query, probe)
                 .and_then(|input| input.resolve(query, probe_key))
@@ -211,18 +225,15 @@ impl PostgresCostModel<'_> {
                 let buckets = layout.buckets * layout.batches;
                 // PG19 estimate_hash_bucket_stats floors bucket CPU at the
                 // base MCV fraction, assuming filters scale it uniformly.
-                let mcv = match join.inner.get(query) {
-                    OperatorData::Join(child)
-                        if !outer.statistics.columns.contains_key(inner_column)
-                            && !inner.statistics.columns.contains_key(outer_column)
-                            && integer_pair(query, *outer_column, *inner_column)
-                            && self.preserves_hash_key(
-                                query, join.outer, child, *outer_key, *inner_key,
-                            ) =>
-                    {
-                        Some(1.0 / build_rows.max(1.0))
-                    }
-                    _ => self.hash_frequency(query, join.inner, *inner_key, build_rows),
+                let mcv = if !outer.statistics.columns.contains_key(inner_column)
+                    && !inner.statistics.columns.contains_key(outer_column)
+                    && integer_pair(query, *outer_column, *inner_column)
+                    && self
+                        .preserves_hash_key(query, join.outer, join.inner, *outer_key, *inner_key)
+                {
+                    Some(1.0 / build_rows.max(1.0))
+                } else {
+                    self.hash_frequency(query, join.inner, *inner_key, build_rows)
                 };
                 if !profile.distinct.value.is_finite() || profile.distinct.value < 0.0 {
                     return Err(CostError::InvalidContext("invalid hash key NDV".into()));
@@ -243,9 +254,7 @@ impl PostgresCostModel<'_> {
                 // clause supplies a positive frequency. Batching cannot split
                 // a single oversize group, so PostgreSQL adds disable_cost.
                 let largest_group = clamp_rows(inner.rows * mcv.unwrap_or(1.0));
-                if largest_group * (24.0 + aligned(inner.width))
-                    > pg.work_mem_bytes as f64 * pg.hash_mem_multiplier
-                {
+                if pg.hash_group_overflows(largest_group, inner.width) {
                     startup += 1.0e10;
                 }
                 let mut run = outer.cost.first.total - outer.cost.first.startup

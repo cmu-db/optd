@@ -1,5 +1,8 @@
+mod bidirectional;
+mod hash_reversal;
 mod hash_skew;
 mod parameterized;
+mod projection_parity;
 
 use super::*;
 use crate::physical::IndexBound;
@@ -62,17 +65,40 @@ fn run_with_policy(
     required: RequiredProperties,
     estimate: bool,
 ) -> OptimizeResult<PhysicalDecision> {
-    let logical = ctx.query.root().unwrap();
-    let mut manager = PassManager::new();
     let planner = PostgresPhysicalPlanning {
         metadata: pg.clone(),
         required,
     };
     if estimate {
-        manager.add_physical_planner(planner.with_estimated_heights());
+        run_planner(ctx, pg, planner.with_estimated_heights(), true)
     } else {
-        manager.add_physical_planner(planner);
+        run_planner(ctx, pg, planner, false)
     }
+}
+
+fn run_with_options(
+    ctx: &mut OptimizerContext,
+    pg: &PgPlanningMetadata,
+    required: RequiredProperties,
+    options: SearchOptions,
+) -> OptimizeResult<PhysicalDecision> {
+    let estimate = options.estimated_heights;
+    let planner = PostgresPhysicalPlanning {
+        metadata: pg.clone(),
+        required,
+    };
+    run_planner(ctx, pg, planner.with_options(options), estimate)
+}
+
+fn run_planner(
+    ctx: &mut OptimizerContext,
+    pg: &PgPlanningMetadata,
+    planner: impl PhysicalPlanner + 'static,
+    estimate: bool,
+) -> OptimizeResult<PhysicalDecision> {
+    let logical = ctx.query.root().unwrap();
+    let mut manager = PassManager::new();
+    manager.add_physical_planner(planner);
     let trace = manager.run_with_trace(ctx)?;
     let result = ctx.take_physical_planning().unwrap();
     assert_eq!(result.logical_root, logical);
@@ -85,20 +111,28 @@ fn run_with_policy(
             assert_eq!(trace[1].profile.result, Some(PassResult::Unchanged));
             assert_eq!(ctx.query.root(), Some(cost.root()));
             assert!(trace.iter().all(|t| t.query.root() == Some(cost.root())));
-            let plan =
-                crate::PlannedQuery::new(ctx.query.clone(), Arc::clone(ctx.analyses.catalog()));
-            let mut model = PostgresCostModel::new(pg).unwrap();
-            if estimate {
-                model = model.with_estimated_heights();
-            }
-            let recost = model.cost_plan(&plan, cost.root()).unwrap();
-            assert_eq!(cost, &recost);
         }
-        PhysicalDecision::SelectedJoinSubtree { .. } => panic!("fallback is not enabled"),
+        PhysicalDecision::SelectedJoinSubtree { .. } => {
+            assert_eq!(trace.len(), 1);
+            assert_eq!(trace[0].profile.result, Some(PassResult::Unchanged));
+            assert_eq!(trace[0].query.root(), Some(logical));
+            assert_eq!(ctx.query.root(), Some(logical));
+        }
         PhysicalDecision::Skipped(_) => {
             assert_eq!(trace.len(), 1);
             assert_eq!(ctx.query.root(), Some(logical));
         }
+    }
+    if let PhysicalDecision::Selected { cost, .. }
+    | PhysicalDecision::SelectedJoinSubtree { cost, .. } = &result.decision
+    {
+        let plan = crate::PlannedQuery::new(ctx.query.clone(), Arc::clone(ctx.analyses.catalog()));
+        let mut model = PostgresCostModel::new(pg).unwrap();
+        if estimate {
+            model = model.with_estimated_heights();
+        }
+        let recost = model.cost_plan(&plan, cost.root()).unwrap();
+        assert_eq!(cost, &recost);
     }
     Ok(result.decision)
 }
@@ -836,7 +870,7 @@ fn frontier_preserves_rescan_tradeoffs_and_the_first_tie() {
     let operator = serial_scan(&ctx.query, scan);
     let properties = derive_properties(&ctx.query, &mut ctx.analyses, &operator).unwrap();
     let candidate = |first, startup, rescan| Candidate {
-        operator: operator.clone(),
+        operator: CandidateOperator::Pending(operator.clone()),
         invocation: Invocation::ROOT,
         properties: properties.clone(),
         estimate: NodeEstimate {

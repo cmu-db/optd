@@ -1,0 +1,393 @@
+use super::*;
+use crate::catalog::{ColumnStatistics, ForeignKey, UniqueKey};
+
+const OPTIONS: SearchOptions = SearchOptions {
+    estimated_heights: true,
+    join_subtree_fallback: false,
+    bidirectional_index_probes: true,
+    hash_reversal: None,
+};
+
+struct Fixture {
+    ctx: OptimizerContext,
+    pg: PgPlanningMetadata,
+    lookup: Operator,
+    events: Operator,
+    lookup_key: Column,
+    lookup_base_key: Column,
+    event_key: Column,
+}
+
+impl Fixture {
+    fn new(event_rows: usize, distinct_keys: usize) -> Self {
+        let (mut ctx, scan, lookup_base_key, mut pg) = items(100_000);
+        let items = TableRef::bare("items");
+        pg.unique_btrees.insert(
+            items.clone(),
+            [(
+                "items_pkey".into(),
+                PgUniqueBTree {
+                    column: "id".into(),
+                    pages: 512.0,
+                    rows: 100_000.0,
+                    tree_height: None,
+                },
+            )]
+            .into(),
+        );
+        pg.total_table_pages = Some(1298.0 + 100.0);
+        let catalog = ctx.analyses.catalog();
+        let mut lookup_stats = catalog.table_by_ref(&items).unwrap().statistics.unwrap();
+        lookup_stats.constraints.unique_keys = vec![UniqueKey::try_new(vec!["id".into()]).unwrap()]
+            .try_into()
+            .unwrap();
+        let range = |lower, upper, frequency, distinct| ColumnStatistics {
+            lower_bound: Some(ScalarValue::Int32(lower)),
+            upper_bound: Some(ScalarValue::Int32(upper)),
+            frequency: Some(frequency),
+            distinct: Some(distinct),
+            distribution: None,
+            sketches: None,
+        };
+        lookup_stats
+            .column_statistics
+            .insert("id".into(), range(1, 10_000_000, 100_000, 100_000));
+        catalog
+            .set_table_statistics(items.clone(), lookup_stats)
+            .unwrap();
+
+        let events = TableRef::bare("events");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+        catalog.create_table(events.clone(), schema, None).unwrap();
+        let mut stats = TableStatistics {
+            row_count: Some(event_rows),
+            size_bytes: None,
+            column_statistics: [(
+                "id".into(),
+                range(
+                    10,
+                    9 + i32::try_from(distinct_keys).unwrap(),
+                    event_rows * 3 / 4,
+                    distinct_keys,
+                ),
+            )]
+            .into(),
+            constraints: Default::default(),
+        };
+        stats.constraints.foreign_keys =
+            vec![ForeignKey::try_new(vec!["id".into()], items, vec!["id".into()]).unwrap()]
+                .try_into()
+                .unwrap();
+        catalog.set_table_statistics(events.clone(), stats).unwrap();
+        pg.relations.insert(
+            events.clone(),
+            PgRelationStats {
+                rows: event_rows as f64,
+                pages: 100.0,
+            },
+        );
+        let q = &mut ctx.query;
+        let event_id = ColumnData::new("id", DataType::Int32).add(q);
+        let event_scan = q.add_scan(events, vec![event_id]);
+        let (events, event_key) = alias(q, event_scan, event_id, "e");
+        let (lookup, lookup_key) = alias(q, scan, lookup_base_key, "l");
+        Self {
+            ctx,
+            pg,
+            lookup,
+            events,
+            lookup_key,
+            lookup_base_key,
+            event_key,
+        }
+    }
+
+    fn join(&mut self, op: BinaryOp, residual: bool, reversed: bool) -> Operator {
+        let q = &mut self.ctx.query;
+        let left = ExprData::ColumnRef(self.lookup_key).add(q);
+        let right = ExprData::ColumnRef(self.event_key).add(q);
+        let mut on = ExprData::Binary { op, left, right }.add(q);
+        if residual {
+            let clause = ExprData::Binary {
+                op: BinaryOp::GtEq,
+                left,
+                right,
+            }
+            .add(q);
+            on = ExprData::Nary {
+                op: NaryOp::And,
+                exprs: vec![clause, on],
+            }
+            .add(q);
+        }
+        if reversed {
+            joined(q, self.events, self.lookup, on)
+        } else {
+            joined(q, self.lookup, self.events, on)
+        }
+    }
+
+    fn plan(&mut self, root: Operator, options: SearchOptions, budget: usize) -> PhysicalDecision {
+        self.ctx.query.set_root(root);
+        run_with_options(
+            &mut self.ctx,
+            &self.pg,
+            RequiredProperties {
+                comparison_budget: budget,
+                ..Default::default()
+            },
+            options,
+        )
+        .unwrap()
+    }
+}
+
+fn selected(decision: PhysicalDecision) -> (PlanCost, usize) {
+    let PhysicalDecision::Selected { cost, comparisons } = decision else {
+        panic!("expected selected plan, got {decision:?}");
+    };
+    (cost, comparisons)
+}
+
+#[test]
+fn priced_reverse_probe_preserves_ordinals_binding_and_residual_on_rescan() {
+    let mut f = Fixture::new(8, 2);
+    let logical = f.join(BinaryOp::Eq, true, false);
+    let (baseline, _) = selected(f.plan(logical, SearchOptions::default(), MAX_COMPARISONS));
+    let (cost, comparisons) = selected(f.plan(logical, OPTIONS, MAX_COMPARISONS));
+    let q = &f.ctx.query;
+    let OperatorData::Projection(out) = cost.root().get(q) else {
+        panic!()
+    };
+    assert_eq!(out.columns, [f.lookup_key, f.event_key]);
+    let OperatorData::Join(join) = out.input.get(q) else {
+        panic!()
+    };
+    assert_eq!(
+        join.on,
+        match logical.get(q) {
+            OperatorData::Join(join) => join.on,
+            _ => panic!(),
+        }
+    );
+    assert!(matches!(
+        join.execution,
+        Execution::Physical {
+            method: JoinMethod::NestedLoop,
+            ..
+        }
+    ));
+    let OperatorData::Rename(lookup) = join.inner.get(q) else {
+        panic!()
+    };
+    let OperatorData::Scan(scan) = lookup.input.get(q) else {
+        panic!()
+    };
+    let Execution::Physical {
+        method: ScanMethod::BTree(path),
+        ..
+    } = &scan.execution
+    else {
+        panic!()
+    };
+    let bound = path.bounds[0].predicate;
+    let ExprData::Binary {
+        op: BinaryOp::Eq,
+        left,
+        right,
+    } = bound.get(q)
+    else {
+        panic!()
+    };
+    assert_eq!(left.get(q), &ExprData::ColumnRef(f.lookup_base_key));
+    assert_eq!(right.get(q), &ExprData::ColumnRef(f.event_key));
+    let outer = cost.get(join.outer).unwrap();
+    let inner = cost.get(join.inner).unwrap();
+    assert_eq!(outer.rows, 8.0);
+    assert_eq!(inner.rows, 1.0);
+    let expected = outer.cost.first.total
+        + inner.cost.first.total
+        + 7.0 * inner.cost.rescan.total
+        + 8.0 * (f.pg.cpu_tuple_cost + f.pg.cpu_operator_cost);
+    assert_eq!(cost.get(cost.root()).unwrap().cost.first.total, expected);
+    assert!(expected < baseline.get(baseline.root()).unwrap().cost.first.total);
+    assert_eq!(
+        f.plan(logical, OPTIONS, comparisons - 1),
+        PhysicalDecision::Skipped(PhysicalSkip::BudgetExhausted {
+            limit: comparisons - 1
+        })
+    );
+    assert_eq!(
+        selected(f.plan(logical, OPTIONS, comparisons)).1,
+        comparisons
+    );
+}
+
+#[test]
+fn reverse_probe_uses_the_physical_foreign_key_direction_and_excludes_null_matches() {
+    let mut f = Fixture::new(8, 2);
+    let logical = f.join(BinaryOp::Eq, false, false);
+    let forward = f.join(BinaryOp::Eq, false, true);
+    for (root, restored) in [(logical, true), (forward, false)] {
+        let (cost, _) = selected(f.plan(root, OPTIONS, MAX_COMPARISONS));
+        assert_eq!(
+            matches!(cost.root().get(&f.ctx.query), OperatorData::Projection(_)),
+            restored
+        );
+        // A valid FK covers the six non-null keys, even though a uniform overlap estimate
+        // misses the two nearby lookup keys in this sparse key range.
+        assert_eq!(cost.get(cost.root()).unwrap().rows, 6.0);
+    }
+    let null_safe = f.join(BinaryOp::IsNotDistinctFrom, false, false);
+    assert!(matches!(
+        f.plan(null_safe, OPTIONS, MAX_COMPARISONS),
+        PhysicalDecision::Skipped(PhysicalSkip::Unsupported(_))
+    ));
+}
+
+#[test]
+fn only_an_optimizer_restoration_passes_the_joined_key_proof_to_hash_costing() {
+    let mut f = Fixture::new(8192, 6144);
+    let lookup = TableRef::bare("items");
+    f.pg.relations.get_mut(&lookup).unwrap().pages = 100_000.0;
+    f.pg.total_table_pages = Some(100_100.0);
+    f.pg.work_mem_bytes = 65_536;
+    f.pg.hash_mem_multiplier = 1.0;
+    let events = TableRef::bare("events");
+    f.pg.unique_btrees.insert(
+        events.clone(),
+        [(
+            "events_key".into(),
+            PgUniqueBTree {
+                column: "id".into(),
+                pages: 32.0,
+                rows: 8192.0,
+                tree_height: None,
+            },
+        )]
+        .into(),
+    );
+    let logical = f.join(BinaryOp::Eq, false, false);
+    let (winner, _) = selected(f.plan(logical, OPTIONS, MAX_COMPARISONS));
+    let restored = winner.root();
+    assert!(matches!(
+        restored.get(&f.ctx.query),
+        OperatorData::Projection(_)
+    ));
+
+    let mut plan = crate::PlannedQuery::new(f.ctx.query, Arc::clone(f.ctx.analyses.catalog()));
+    let q = &mut plan.query;
+    let id = ColumnData::new("id", DataType::Int32).add(q);
+    let seed = OperatorData::Scan(Scan {
+        execution: Execution::Physical {
+            method: ScanMethod::Sequential {
+                parallel_aware: false,
+            },
+            parallelism: NonZeroUsize::MIN,
+        },
+        table: events,
+        columns: vec![id],
+    })
+    .add(q);
+    let ordinary = restored.get(q).clone().add(q);
+    let left = ExprData::ColumnRef(id).add(q);
+    let right = ExprData::ColumnRef(f.lookup_key).add(q);
+    let on = ExprData::Binary {
+        op: BinaryOp::Eq,
+        left,
+        right,
+    }
+    .add(q);
+    let keys = vec![(left, right)];
+    let [with_restoration, with_ordinary] = [restored, ordinary].map(|inner| {
+        serial_join(
+            seed,
+            inner,
+            on,
+            JoinMethod::Hash {
+                keys: keys.clone(),
+                build: HashBuild::Private,
+            },
+        )
+        .add(q)
+    });
+    let model = PostgresCostModel::new(&f.pg)
+        .unwrap()
+        .with_estimated_heights();
+    let hash = model.cost_plan(&plan, with_restoration).unwrap();
+    let other = model.cost_plan(&plan, with_ordinary).unwrap();
+    assert_eq!(hash.get(restored), winner.get(restored));
+    let proved = hash.get(with_restoration).unwrap().cost.first.startup;
+    let unproved = other.get(with_ordinary).unwrap().cost.first.startup;
+    assert!(proved < 1e10);
+    assert_eq!(unproved, proved + 1e10);
+
+    #[cfg(feature = "serde")]
+    {
+        let serialized = serde_json::to_string(&plan.query).unwrap();
+        let round_trip = crate::PlannedQuery::new(
+            serde_json::from_str(&serialized).unwrap(),
+            Arc::clone(&plan.catalog),
+        );
+        assert_eq!(
+            hash,
+            model.cost_plan(&round_trip, with_restoration).unwrap()
+        );
+    }
+}
+
+#[test]
+fn broad_inputs_and_missing_storage_keep_the_original_alternatives() {
+    let mut skewed = Fixture::new(100_000, 2);
+    let root = skewed.join(BinaryOp::Eq, false, false);
+    let (cost, _) = selected(skewed.plan(root, OPTIONS, MAX_COMPARISONS));
+    assert!(matches!(
+        cost.root().get(&skewed.ctx.query),
+        OperatorData::Projection(_)
+    ));
+
+    let mut broad = Fixture::new(100_000, 75_000);
+    let root = broad.join(BinaryOp::Eq, false, false);
+    let (cost, _) = selected(broad.plan(root, OPTIONS, MAX_COMPARISONS));
+    assert!(matches!(
+        cost.root().get(&broad.ctx.query),
+        OperatorData::Join(Join {
+            execution: Execution::Physical {
+                method: JoinMethod::Hash { .. },
+                ..
+            },
+            ..
+        })
+    ));
+
+    let mut small = Fixture::new(8, 2);
+    let root = small.join(BinaryOp::Eq, false, false);
+    let measured_only = SearchOptions {
+        estimated_heights: false,
+        ..OPTIONS
+    };
+    let (cost, count) = selected(small.plan(root, measured_only, MAX_COMPARISONS));
+    assert!(matches!(
+        cost.root().get(&small.ctx.query),
+        OperatorData::Join(_)
+    ));
+    let index = &mut small
+        .pg
+        .unique_btrees
+        .get_mut(&TableRef::bare("items"))
+        .unwrap()
+        .get_mut("items_pkey")
+        .unwrap();
+    assert_eq!(index.tree_height, None);
+    index.pages = 1.0;
+    let (_, invalid_pages_count) = selected(small.plan(root, OPTIONS, MAX_COMPARISONS));
+    assert_eq!(count, invalid_pages_count);
+    small.pg.total_table_pages = None;
+    add_index(&mut small.pg, Some(1));
+    let (cost, missing_pages_count) = selected(small.plan(root, OPTIONS, count));
+    assert_eq!(count, missing_pages_count);
+    assert!(matches!(
+        cost.root().get(&small.ctx.query),
+        OperatorData::Join(_)
+    ));
+}

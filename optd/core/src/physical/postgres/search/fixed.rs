@@ -1,10 +1,12 @@
 //! Visit the fixed logical tree in input order, requesting complete streams where needed.
 
 use super::{
-    Candidate, Frontier, Invocation, JoinType, ProbeRequest, Search, SearchError, SearchResult,
+    Candidate, CandidateOperator, Frontier, Invocation, JoinType, ProbeRequest, Search,
+    SearchError, SearchResult,
 };
 use crate::physical::{CostError, JoinMethod};
-use crate::{AvailableColumns, Join, Operator, OperatorData};
+use crate::{AvailableColumns, Execution, Join, Operator, OperatorData, Projection};
+use std::num::NonZeroUsize;
 
 impl Search<'_> {
     // Only omit an output prefix, never a filter, alias boundary or join input.
@@ -118,7 +120,12 @@ impl Search<'_> {
         let outer_columns = self
             .analyses
             .get::<AvailableColumns>(self.query, join.outer)?;
-        for outer in self.join_inputs(join.outer, invocation, None)? {
+        let mut reverse_outers = Vec::new();
+        for (ordinal, outer) in self
+            .join_inputs(join.outer, invocation, None)?
+            .into_iter()
+            .enumerate()
+        {
             let outer_rows = outer.estimate.rows;
             let outer = self.append(outer);
             for method in &methods {
@@ -130,11 +137,72 @@ impl Search<'_> {
                     });
                 for inner in self.join_inputs(join.inner, inner_invocation, probe)? {
                     let inner = self.append(inner);
+                    // The first hash build already uses the reversed outer's invocation.
+                    if self.bidirectional_index_probes
+                        && ordinal == 0
+                        && matches!(method, JoinMethod::Hash { .. })
+                    {
+                        reverse_outers.push(inner);
+                    }
                     candidates
                         .push(self.implement_join(logical, method, outer, inner, invocation)?);
                 }
             }
         }
+        if self.bidirectional_index_probes {
+            self.reverse_probes(logical, &join, invocation, &reverse_outers, &mut candidates)?;
+        }
         Ok(candidates)
+    }
+
+    fn reverse_probes(
+        &mut self,
+        logical: Operator,
+        join: &Join,
+        invocation: Invocation,
+        outers: &[Operator],
+        candidates: &mut Vec<Candidate>,
+    ) -> SearchResult<()> {
+        let bindings = self
+            .analyses
+            .get::<AvailableColumns>(self.query, join.inner)?;
+        let Some(paths) = self.probe_paths(
+            join.outer,
+            &ProbeRequest::NestedLoop {
+                on: join.on,
+                outer_columns: &bindings,
+            },
+        ) else {
+            return Ok(());
+        };
+        let mut columns = self
+            .analyses
+            .get::<AvailableColumns>(self.query, join.outer)?;
+        columns.extend(&bindings);
+        let method = JoinMethod::NestedLoop;
+        for &outer in outers {
+            let inner_invocation = invocation.for_inner(&method, self.estimate(outer)?.rows);
+            let mut probes = Vec::new();
+            self.price_probes(&paths, inner_invocation, &bindings, &mut probes)?;
+            for probe in probes {
+                let inner = self.append(probe);
+                let reversed = self.implement_join(logical, &method, outer, inner, invocation)?;
+                let projection = OperatorData::Projection(Projection {
+                    execution: Execution::Physical {
+                        method: (),
+                        parallelism: NonZeroUsize::MIN,
+                    },
+                    columns: columns.clone(),
+                    input: self.append(reversed),
+                });
+                let candidate = self.price(logical, projection, invocation, &[])?;
+                let CandidateOperator::Stored(op) = &candidate.operator else {
+                    unreachable!("bidirectional search prices stored operators");
+                };
+                self.query.mark_reversed_probe_projection(*op);
+                candidates.push(candidate);
+            }
+        }
+        Ok(())
     }
 }
