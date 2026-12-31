@@ -96,6 +96,16 @@ fn run_planner(
     planner: impl PhysicalPlanner + 'static,
     estimate: bool,
 ) -> OptimizeResult<PhysicalDecision> {
+    run_planner_with_widths(ctx, pg, planner, estimate, None)
+}
+
+fn run_planner_with_widths(
+    ctx: &mut OptimizerContext,
+    pg: &PgPlanningMetadata,
+    planner: impl PhysicalPlanner + 'static,
+    estimate: bool,
+    widths: Option<&HashColumnWidths>,
+) -> OptimizeResult<PhysicalDecision> {
     let logical = ctx.query.root().unwrap();
     let mut manager = PassManager::new();
     manager.add_physical_planner(planner);
@@ -130,6 +140,9 @@ fn run_planner(
         let mut model = PostgresCostModel::new(pg).unwrap();
         if estimate {
             model = model.with_estimated_heights();
+        }
+        if let Some(widths) = widths {
+            model = model.with_column_widths(widths);
         }
         let recost = model.cost_plan(&plan, cost.root()).unwrap();
         assert_eq!(cost, &recost);

@@ -5,10 +5,53 @@ use super::{
     SearchError, SearchResult,
 };
 use crate::physical::{CostError, JoinMethod};
-use crate::{AvailableColumns, Execution, Join, Operator, OperatorData, Projection};
+use crate::{
+    AvailableColumns, Column, Execution, Join, Operator, OperatorData, Projection, UsedColumns,
+};
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
 impl Search<'_> {
+    // Compute live inputs once, so both hash directions and nested loops consume
+    // the same columns. Keep the order and multiplicity of every surviving column.
+    pub(super) fn project_join_inputs(
+        &mut self,
+        op: Operator,
+        mut required: BTreeSet<Column>,
+    ) -> SearchResult<Operator> {
+        let node = op.get(self.query).clone();
+        if let OperatorData::Rename(rename) = &node {
+            required = rename.defs.iter().map(|&(_, input)| input).collect();
+        } else {
+            required.extend(self.analyses.get::<UsedColumns>(self.query, op)?);
+        }
+        let join = matches!(node, OperatorData::Join(_));
+        let rebuilt = node.clone().try_map_inputs(|input| {
+            let child = self.project_join_inputs(input, required.clone())?;
+            if join {
+                let mut columns = self.analyses.get::<AvailableColumns>(self.query, child)?;
+                let count = columns.len();
+                columns.retain(|c| required.contains(c));
+                if columns.len() < count {
+                    return Ok::<_, SearchError>(
+                        OperatorData::Projection(Projection {
+                            input: child,
+                            columns,
+                            execution: Execution::Logical,
+                        })
+                        .add(self.query),
+                    );
+                }
+            }
+            Ok(child)
+        })?;
+        Ok(if node == rebuilt {
+            op
+        } else {
+            rebuilt.add(self.query)
+        })
+    }
+
     // Only omit an output prefix, never a filter, alias boundary or join input.
     // The wrapper that caused the full search to fail must be in that prefix.
     pub(super) fn join_below(&self, mut root: Operator, failed: Operator) -> Option<Operator> {
@@ -121,6 +164,10 @@ impl Search<'_> {
             .analyses
             .get::<AvailableColumns>(self.query, join.outer)?;
         let mut reverse_outers = Vec::new();
+        let output_columns = self
+            .compare_hash_builds
+            .then(|| self.analyses.get::<AvailableColumns>(self.query, logical))
+            .transpose()?;
         for (ordinal, outer) in self
             .join_inputs(join.outer, invocation, None)?
             .into_iter()
@@ -146,6 +193,19 @@ impl Search<'_> {
                     }
                     candidates
                         .push(self.implement_join(logical, method, outer, inner, invocation)?);
+                    // Both complete children have the same invocation under a hash join.
+                    if let (Some(columns), JoinMethod::Hash { keys, build }) =
+                        (&output_columns, method)
+                    {
+                        let reversed = JoinMethod::Hash {
+                            keys: keys.iter().map(|&(probe, build)| (build, probe)).collect(),
+                            build: *build,
+                        };
+                        let swapped =
+                            self.implement_join(logical, &reversed, inner, outer, invocation)?;
+                        candidates
+                            .push(self.restore_columns(logical, swapped, columns, invocation)?);
+                    }
                 }
             }
         }
@@ -153,6 +213,24 @@ impl Search<'_> {
             self.reverse_probes(logical, &join, invocation, &reverse_outers, &mut candidates)?;
         }
         Ok(candidates)
+    }
+
+    fn restore_columns(
+        &mut self,
+        logical: Operator,
+        swapped: Candidate,
+        columns: &[Column],
+        invocation: Invocation,
+    ) -> SearchResult<Candidate> {
+        let projection = OperatorData::Projection(Projection {
+            execution: Execution::Physical {
+                method: (),
+                parallelism: NonZeroUsize::MIN,
+            },
+            columns: columns.to_vec(),
+            input: self.append(swapped),
+        });
+        self.price(logical, projection, invocation, &[])
     }
 
     fn reverse_probes(
@@ -187,15 +265,7 @@ impl Search<'_> {
             for probe in probes {
                 let inner = self.append(probe);
                 let reversed = self.implement_join(logical, &method, outer, inner, invocation)?;
-                let projection = OperatorData::Projection(Projection {
-                    execution: Execution::Physical {
-                        method: (),
-                        parallelism: NonZeroUsize::MIN,
-                    },
-                    columns: columns.clone(),
-                    input: self.append(reversed),
-                });
-                let candidate = self.price(logical, projection, invocation, &[])?;
+                let candidate = self.restore_columns(logical, reversed, &columns, invocation)?;
                 let CandidateOperator::Stored(op) = &candidate.operator else {
                     unreachable!("bidirectional search prices stored operators");
                 };

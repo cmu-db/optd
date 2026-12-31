@@ -33,6 +33,7 @@ use std::num::NonZeroUsize;
 pub struct PostgresCostModel<'a> {
     metadata: &'a PgPlanningMetadata,
     estimate_missing_heights: bool,
+    column_widths: Option<&'a super::search::HashColumnWidths>,
 }
 
 impl<'a> PostgresCostModel<'a> {
@@ -43,7 +44,15 @@ impl<'a> PostgresCostModel<'a> {
         Ok(Self {
             metadata,
             estimate_missing_heights: false,
+            column_widths: None,
         })
+    }
+
+    /// Use exported average datum sizes for base columns with known lineage.
+    #[must_use]
+    pub fn with_column_widths(mut self, widths: &'a super::search::HashColumnWidths) -> Self {
+        self.column_widths = Some(widths);
+        self
     }
 
     /// Allow page-based estimates when a unique B-tree lacks a measured height.
@@ -302,6 +311,35 @@ impl CostModel for PostgresCostModel<'_> {
             return Err(CostError::InvalidContext("PostgreSQL cost overflow".into()));
         }
         Ok(cost)
+    }
+
+    fn output_width(
+        &self,
+        _operator: &OperatorData,
+        _inputs: &[InputEstimate<'_>],
+        output: &CardinalityProfile,
+        context: &CostContext<'_>,
+    ) -> CostResult<f64> {
+        use crate::physical::cost::tuple_width;
+        let Some(widths) = self.column_widths else {
+            return Ok(tuple_width(output.columns.keys().copied(), context.query));
+        };
+        Ok(output
+            .columns
+            .iter()
+            .map(|(&column, stats)| {
+                let width = match stats.value.as_ref() {
+                    Some(crate::ValueId::Base(base)) => {
+                        widths.get(&base.table).and_then(|t| t.get(&base.name))
+                    }
+                    _ => None,
+                };
+                width.map_or_else(
+                    || tuple_width([column], context.query),
+                    |n| f64::from(n.get()),
+                )
+            })
+            .sum())
     }
 
     fn output_rows(

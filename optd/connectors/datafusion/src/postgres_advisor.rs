@@ -215,6 +215,17 @@ pub struct BenchmarkJoinPolicies {
     pub reverse_spilling_hash_builds: bool,
 }
 
+/// Optional pre-pruning comparison for the local benchmark.
+#[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
+pub enum HashComparison {
+    /// Leave the existing benchmark policies unchanged.
+    #[default]
+    Disabled,
+    /// Price both projected private hash orientations.
+    Private,
+}
+
 /// Plan a trusted local benchmark with explicit physical opt-ins.
 /// Still requires a complete physical plan and never changes the logical search mode.
 pub async fn plan_benchmark_sql_with_options(
@@ -223,6 +234,25 @@ pub async fn plan_benchmark_sql_with_options(
     search: BenchmarkSearch,
     policies: BenchmarkJoinPolicies,
 ) -> Result<PlanningOutput, AdvisorError> {
+    plan_benchmark_sql_with_hash_comparison(import, sql, search, policies, HashComparison::Disabled)
+        .await
+}
+
+/// Compare projected builds instead of reversing a selected spilling build.
+/// Passing both policies is an error.
+pub async fn plan_benchmark_sql_with_hash_comparison(
+    import: &ValidatedImport,
+    sql: &str,
+    search: BenchmarkSearch,
+    policies: BenchmarkJoinPolicies,
+    comparison: HashComparison,
+) -> Result<PlanningOutput, AdvisorError> {
+    if !matches!(comparison, HashComparison::Disabled) && policies.reverse_spilling_hash_builds {
+        return Err(AdvisorError::new(
+            "invalid_options",
+            "hash comparison conflicts with spill reversal",
+        ));
+    }
     let deadline = Instant::now() + Duration::from_secs(300);
     let planner = PostgresPhysicalPlanning {
         metadata: import
@@ -237,7 +267,9 @@ pub async fn plan_benchmark_sql_with_options(
     if policies.bidirectional_index_probes {
         options = options.with_bidirectional_index_probes();
     }
-    if policies.reverse_spilling_hash_builds {
+    if matches!(comparison, HashComparison::Private) {
+        options = options.with_hash_comparison(import.hash_column_widths());
+    } else if policies.reverse_spilling_hash_builds {
         options = options.with_hash_reversal(import.hash_column_widths());
     }
     let mut output = plan_with_mode(
@@ -1100,6 +1132,30 @@ mod tests {
             serde_json::to_value(standard.physical).unwrap(),
             serde_json::to_value(native.physical).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn projected_comparison_accepts_original_policy_literals_and_rejects_spill_reversal() {
+        let bundle = serde_json::from_str(include_str!("../tests/advisor_http/pg19.json")).unwrap();
+        let import = crate::postgres_import::validate_bundle(bundle, "fixture".into()).unwrap();
+        let mut policies = BenchmarkJoinPolicies {
+            estimate_missing_index_heights: false,
+            bidirectional_index_probes: false,
+            reverse_spilling_hash_builds: false,
+        };
+        let run = |policies| {
+            plan_benchmark_sql_with_hash_comparison(
+                &import,
+                "SELECT a.x FROM t a JOIN t b ON a.x=b.x",
+                BenchmarkSearch::Dphyp,
+                policies,
+                HashComparison::Private,
+            )
+        };
+        let response = run(policies).await.unwrap().response;
+        assert!(response.hints.iter().any(|h| h.starts_with("Leading(")));
+        policies.reverse_spilling_hash_builds = true;
+        assert_eq!(run(policies).await.err().unwrap().code, "invalid_options");
     }
 
     #[tokio::test]

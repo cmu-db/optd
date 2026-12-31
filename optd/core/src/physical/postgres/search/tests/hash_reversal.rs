@@ -224,11 +224,14 @@ fn plan_with(
         .into_iter()
         .map(|width| (TableRef::bare("small"), [("payload".into(), width)].into()))
         .collect();
-    let decision = run_planner(
+    let search = configure(widths);
+    let selected_widths = search.hash_comparison.clone();
+    let decision = run_planner_with_widths(
         &mut ctx,
         &pg,
-        planner.with_options(configure(widths)),
+        planner.with_options(search),
         estimate_heights,
+        selected_widths.as_ref(),
     )
     .unwrap();
     for (op, data) in originals {
@@ -266,6 +269,75 @@ fn join(query: &QueryContext, op: Operator) -> &Join {
         panic!("{:?}", op.get(query));
     };
     join
+}
+
+#[test]
+fn exported_width_changes_the_projected_build_cost() {
+    let run = |bytes| {
+        let fixture = Options {
+            keep_payload: true,
+            fixed_payload_bytes: None,
+            exported_small_payload: NonZeroU32::new(bytes),
+            title_rows: 512,
+            ..Options::default()
+        };
+        let (ctx, _, decision) = plan_with(fixture, MAX_COMPARISONS, false, false, |widths| {
+            SearchOptions::default().with_hash_comparison(widths)
+        });
+        let (cost, _) = selected(decision);
+        let q = &ctx.query;
+        let root = projection(q, cost.root()).input;
+        match root.get(q) {
+            OperatorData::Projection(p) => cost.get(join(q, p.input).inner).unwrap().width,
+            OperatorData::Join(j) => cost.get(j.inner).unwrap().width,
+            other => panic!("unexpected root: {other:?}"),
+        }
+    };
+    assert_eq!(run(16), 28.0);
+    assert_eq!(run(1024), 8.0);
+}
+
+#[test]
+fn compare_in_memory_builds_before_pruning_and_keep_output_ordinals() {
+    let options = Options {
+        title_rows: 512,
+        ..Options::default()
+    };
+    let compare = |budget| {
+        plan_with(options, budget, false, false, |widths| {
+            SearchOptions::default().with_hash_comparison(widths)
+        })
+    };
+    let (mut ctx, logical, decision) = compare(MAX_COMPARISONS);
+    let (cost, count) = selected(decision);
+    let q = &ctx.query;
+    let output = projection(q, cost.root());
+    assert_eq!(output.columns, projection(q, logical).columns);
+    let swapped = projection(q, output.input).input;
+    let top = join(q, swapped);
+    let build = cost.get(top.inner).unwrap();
+    let probe = cost.get(top.outer).unwrap();
+    let pg = PgPlanningMetadata {
+        work_mem_bytes: 65_536,
+        hash_mem_multiplier: 1.0,
+        ..Default::default()
+    };
+    assert_eq!(pg.hash_layout(build.rows, build.width, 0).batches, 1.0);
+    assert_eq!(pg.hash_layout(probe.rows, probe.width, 0).batches, 1.0);
+    assert!(build.rows < probe.rows);
+    assert_eq!((build.width, probe.width), (12.0, 8.0));
+    assert_eq!(cost.get(swapped).unwrap().cost.rescan.startup, 0.0);
+    assert_eq!(
+        ctx.analyses
+            .get::<AvailableColumns>(q, cost.root())
+            .unwrap(),
+        output.columns
+    );
+    assert_eq!(selected(compare(count).2), (cost, count));
+    assert_eq!(
+        compare(count - 1).2,
+        PhysicalDecision::Skipped(PhysicalSkip::BudgetExhausted { limit: count - 1 })
+    );
 }
 
 #[test]
@@ -455,6 +527,21 @@ fn estimated_probe_and_hash_reversal_can_both_win_in_either_option_order() {
         let (_, _, decision) = plan_with(fixture, limit, true, false, both);
         assert_eq!(selected(decision), (heights.clone(), limit));
     }
+}
+
+#[test]
+fn projected_hash_search_keeps_the_original_root_for_subtree_advice() {
+    let (ctx, logical, decision) =
+        plan_with(Options::default(), MAX_COMPARISONS, false, true, |widths| {
+            SearchOptions::default()
+                .with_hash_comparison(widths)
+                .with_join_subtree_fallback()
+        });
+    assert!(matches!(
+        decision,
+        PhysicalDecision::SelectedJoinSubtree { .. }
+    ));
+    assert_eq!(ctx.query.root(), Some(logical));
 }
 
 #[test]
