@@ -9,7 +9,9 @@ use std::{
 
 use clap::Parser;
 use optd_datafusion::{
-    postgres_advisor::{BenchmarkSearch, PlanningResponse, plan_benchmark_sql},
+    postgres_advisor::{
+        BenchmarkJoinPolicies, BenchmarkSearch, PlanningResponse, plan_benchmark_sql_with_options,
+    },
     postgres_import::validate_bundle,
 };
 use serde::Serialize;
@@ -22,6 +24,15 @@ struct Args {
     /// Explicitly select greedy ordering instead of native DPhyp.
     #[arg(long)]
     greedy: bool,
+    /// Estimate missing B-tree heights from index pages.
+    #[arg(long)]
+    estimate_missing_index_heights: bool,
+    /// Consider parameterized unique B-tree probes in either join direction.
+    #[arg(long)]
+    bidirectional_index_probes: bool,
+    /// Try reversing selected spilling hash joins using live projected widths.
+    #[arg(long)]
+    reverse_spilling_hash_builds: bool,
 }
 
 #[derive(Serialize)]
@@ -33,7 +44,13 @@ struct Output<'a> {
 }
 
 fn main() -> Result<ExitCode, Box<dyn Error>> {
-    let Args { catalog, greedy } = Args::parse();
+    let Args {
+        catalog,
+        greedy,
+        estimate_missing_index_heights,
+        bidirectional_index_probes,
+        reverse_spilling_hash_builds,
+    } = Args::parse();
     let search = if greedy {
         BenchmarkSearch::Greedy
     } else {
@@ -56,7 +73,16 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         .max_blocking_threads(1)
         .thread_stack_size(16 * 1024 * 1024)
         .build()?;
-    let result = runtime.block_on(plan_benchmark_sql(&import, &sql, search));
+    let result = runtime.block_on(plan_benchmark_sql_with_options(
+        &import,
+        &sql,
+        search,
+        BenchmarkJoinPolicies {
+            estimate_missing_index_heights,
+            bidirectional_index_probes,
+            reverse_spilling_hash_builds,
+        },
+    ));
     // The deadline may have expired during a synchronous pass. Do not wait for
     // that worker on shutdown; the process owns only this query.
     runtime.shutdown_background();
