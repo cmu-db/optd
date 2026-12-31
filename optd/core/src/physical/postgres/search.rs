@@ -46,6 +46,12 @@ impl Default for RequiredProperties {
     }
 }
 
+#[derive(Clone, Debug)]
+struct SharedBuildGuard {
+    min_scan_bytes: u64,
+    overrides: BTreeMap<TableRef, usize>,
+}
+
 /// Opt-in policies for a fixed-tree search. The default enables none of them.
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
@@ -58,6 +64,7 @@ pub struct SearchOptions {
     pub bidirectional_index_probes: bool,
     hash_reversal: Option<HashColumnWidths>,
     hash_comparison: Option<HashColumnWidths>,
+    shared_guard: Option<SharedBuildGuard>,
 }
 
 impl SearchOptions {
@@ -77,6 +84,20 @@ impl SearchOptions {
     /// Consider reversed parameterized unique B-tree probes.
     pub fn with_bidirectional_index_probes(mut self) -> Self {
         self.bidirectional_index_probes = true;
+        self
+    }
+
+    /// Protect partial inputs during serial hash comparison. A table override of
+    /// zero disables workers; omitted tables use the exported heap threshold.
+    pub fn with_shared_build_guard(
+        mut self,
+        min_scan_bytes: u64,
+        overrides: BTreeMap<TableRef, usize>,
+    ) -> Self {
+        self.shared_guard = Some(SharedBuildGuard {
+            min_scan_bytes,
+            overrides,
+        });
         self
     }
 
@@ -222,6 +243,10 @@ impl PostgresPhysicalPlanning {
                 .as_ref()
                 .filter(|_| options.hash_comparison.is_none()),
             compare_hash_builds: options.hash_comparison.is_some(),
+            shared_guard: options
+                .shared_guard
+                .as_ref()
+                .filter(|_| options.hash_comparison.is_some() && workers.is_none()),
             workers,
             bidirectional_index_probes: options.bidirectional_index_probes,
             limit,
@@ -303,6 +328,7 @@ struct Candidate {
     operator: CandidateOperator,
     estimate: NodeEstimate,
     properties: PhysicalProperties,
+    partial_cpu: Option<f64>,
     invocation: Invocation,
 }
 
@@ -311,6 +337,7 @@ impl Candidate {
     fn dominates(&self, other: &Self) -> bool {
         let (x, y) = (self.estimate.cost, other.estimate.cost);
         self.properties == other.properties
+            && self.partial_cpu >= other.partial_cpu
             && self.estimate.rows == other.estimate.rows
             && self.estimate.width == other.estimate.width
             && x.first.total <= y.first.total
@@ -341,6 +368,7 @@ struct Search<'a> {
     model: PostgresCostModel<'a>,
     hash_reversal: Option<&'a HashColumnWidths>,
     compare_hash_builds: bool,
+    shared_guard: Option<&'a SharedBuildGuard>,
     workers: Option<NonZeroUsize>,
     bidirectional_index_probes: bool,
     limit: usize,
@@ -349,6 +377,12 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
+    // The placement heuristic prices one execution, not reuse under a loop.
+    fn guard_for(&self, invocation: Invocation) -> Option<&SharedBuildGuard> {
+        self.shared_guard
+            .filter(|_| invocation.expected_loops <= 1.0)
+    }
+
     fn prepare_root(&mut self, logical: Operator) -> SearchResult<Operator> {
         if !self.compare_hash_builds {
             return Ok(logical);
@@ -455,7 +489,14 @@ impl Search<'_> {
         let context = invocation.context(self.query, self.analyses.catalog().as_ref());
         self.comparisons += 1;
         let estimate = self.model.estimate(operator, &inputs, &output, &context)?;
+        let partial_cpu = match (&candidate, self.guard_for(invocation)) {
+            (CandidateOperator::Stored(op), Some(guard)) if properties.worker_safe => {
+                self.partial_scan_cpu(*op, guard)
+            }
+            _ => None,
+        };
         Ok(Candidate {
+            partial_cpu,
             operator: candidate,
             estimate,
             properties,

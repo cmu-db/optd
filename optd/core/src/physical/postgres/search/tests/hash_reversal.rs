@@ -272,6 +272,146 @@ fn join(query: &QueryContext, op: Operator) -> &Join {
 }
 
 #[test]
+fn in_memory_bushy_swap_can_preserve_a_partial_outer_path() {
+    let choose = |guard: bool, cap, parent: Option<bool>, workers: Option<usize>, calls: usize| {
+        let mut q = QueryContext::new();
+        let catalog = Arc::new(MemoryCatalog::new("memory", "public"));
+        let mut pg = PgPlanningMetadata {
+            max_parallel_workers_per_gather: cap,
+            ..Default::default()
+        };
+        let mut scan = |name, rows, pages, wide| {
+            let table = TableRef::bare(name);
+            let mut fields = vec![Field::new("id", DataType::Int32, false)];
+            let col = ColumnData::new("id", DataType::Int32).add(&mut q);
+            let mut columns = vec![col];
+            if wide {
+                // Force a repeated inner by making both builds at the driver join spill.
+                let ty = DataType::FixedSizeBinary(16 << 20);
+                fields.push(Field::new("payload", ty.clone(), false));
+                columns.push(ColumnData::new("payload", ty).add(&mut q));
+            }
+            let schema = Schema::new(fields);
+            catalog
+                .create_table(table.clone(), Arc::new(schema), None)
+                .unwrap();
+            catalog
+                .set_table_statistics(
+                    table.clone(),
+                    TableStatistics {
+                        row_count: Some(rows),
+                        column_statistics: [(
+                            "id".into(),
+                            ColumnStatistics {
+                                frequency: Some(rows),
+                                distinct: Some(rows),
+                                lower_bound: None,
+                                upper_bound: None,
+                                distribution: None,
+                                sketches: None,
+                            },
+                        )]
+                        .into(),
+                        size_bytes: None,
+                        constraints: Default::default(),
+                    },
+                )
+                .unwrap();
+            pg.relations.insert(
+                table.clone(),
+                PgRelationStats {
+                    rows: rows as f64,
+                    pages,
+                },
+            );
+            (q.add_scan(table, columns), col)
+        };
+        let (a, ak) = scan("fact", 1_000_000, 4096.0, false);
+        let (b, bk) = scan("filter", 128, 1.0, false);
+        let (c, ck) = scan("left", 8192, 128.0, false);
+        let (d, dk) = scan("right", 4096, 64.0, false);
+        let (e, ek) = scan("consumer", 2_000_000, 8192.0, calls > 1);
+        let (driver, driver_key) = scan("driver", calls, 1.0, true);
+        let mut eq = |l, r| {
+            ExprData::Binary {
+                op: BinaryOp::Eq,
+                left: ExprData::ColumnRef(l).add(&mut q),
+                right: ExprData::ColumnRef(r).add(&mut q),
+            }
+            .add(&mut q)
+        };
+        let ab = eq(ak, bk);
+        let cd = eq(ck, dk);
+        let ac = eq(ak, ck);
+        let ae = eq(ak, ek);
+        let driver_on = eq(driver_key, ek);
+        let outer = joined(&mut q, a, b, ab);
+        let inner = joined(&mut q, c, d, cd);
+        let child = joined(&mut q, outer, inner, ac);
+        let root = match parent {
+            None => child,
+            Some(false) => joined(&mut q, e, child, ae),
+            Some(true) => joined(&mut q, child, e, ae),
+        };
+        let root = if calls > 1 {
+            joined(&mut q, driver, root, driver_on)
+        } else {
+            root
+        };
+        q.set_root(root);
+        let mut ctx = OptimizerContext::new(q, catalog);
+        let mut options = SearchOptions::default().with_hash_comparison(Default::default());
+        if guard {
+            let overrides = workers
+                .map(|n| (TableRef::bare("fact"), n))
+                .into_iter()
+                .collect();
+            options = options.with_shared_build_guard(8 << 20, overrides);
+        }
+        let (cost, _) =
+            selected(run_with_options(&mut ctx, &pg, Default::default(), options).unwrap());
+        let selected = cost
+            .nodes()
+            .keys()
+            .find_map(|op| match op.get(&ctx.query) {
+                OperatorData::Join(j) if j.on == ac => Some(j),
+                _ => None,
+            })
+            .unwrap();
+        if calls > 1 {
+            let root = join(&ctx.query, cost.root());
+            assert!(matches!(
+                root.execution,
+                Execution::Physical {
+                    method: JoinMethod::NestedLoop,
+                    ..
+                }
+            ));
+            assert_eq!(cost.get(root.outer).unwrap().rows, calls as f64);
+        }
+        (
+            cost.get(selected.outer).unwrap().rows > cost.get(selected.inner).unwrap().rows,
+            cost.get(cost.root()).unwrap().cost.first.total,
+        )
+    };
+    for calls in [2, 10] {
+        assert_eq!(
+            choose(true, 4, Some(false), None, calls),
+            choose(false, 4, Some(false), None, calls)
+        );
+    }
+    let choose = |guard, cap, parent, workers| choose(guard, cap, parent, workers, 1).0;
+    assert!(choose(true, 4, None, None));
+    for parent in [Some(false), Some(true)] {
+        assert!(choose(false, 4, parent, None));
+        assert!(!choose(true, 4, parent, None));
+        assert!(choose(true, 0, parent, None));
+        assert!(choose(true, 4, parent, Some(0)));
+        assert!(!choose(true, 4, parent, Some(2)));
+    }
+}
+
+#[test]
 fn exported_width_changes_the_projected_build_cost() {
     let run = |bytes| {
         let fixture = Options {

@@ -884,6 +884,7 @@ fn frontier_preserves_rescan_tradeoffs_and_the_first_tie() {
     let properties = derive_properties(&ctx.query, &mut ctx.analyses, &operator).unwrap();
     let candidate = |first, startup, rescan| Candidate {
         operator: CandidateOperator::Pending(operator.clone()),
+        partial_cpu: None,
         invocation: Invocation::ROOT,
         properties: properties.clone(),
         estimate: NodeEstimate {
@@ -1001,6 +1002,118 @@ fn fixed_winner_matches_all_four_serial_join_combinations() {
             totals.into_iter().min_by(f64::total_cmp).unwrap()
         );
     }
+}
+
+#[test]
+fn shared_guard_preserves_reusable_builds_when_gather_cost_exceeds_savings() {
+    let run = |guard: bool, rows: usize| {
+        let (mut ctx, _, a_id, mut pg) = items(2);
+        pg.work_mem_bytes = 65536;
+        pg.hash_mem_multiplier = 1.0;
+        let q = &mut ctx.query;
+        // Neither side fits as the parent's build. Both child builds fit individually.
+        let payload = ColumnData::new("payload", DataType::FixedSizeBinary(65536)).add(q);
+        let a = q.add_scan(TableRef::bare("items"), vec![a_id, payload]);
+        let mut input = |name, rows| {
+            let table = TableRef::bare(name);
+            let ty = DataType::FixedSizeBinary(400);
+            let schema = Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("payload", ty.clone(), false),
+            ]);
+            let catalog = ctx.analyses.catalog();
+            catalog
+                .create_table(table.clone(), Arc::new(schema), None)
+                .unwrap();
+            catalog
+                .set_table_statistics(
+                    table.clone(),
+                    TableStatistics {
+                        row_count: Some(rows),
+                        column_statistics: [(
+                            "id".into(),
+                            crate::catalog::ColumnStatistics {
+                                frequency: Some(rows),
+                                distinct: Some(10),
+                                lower_bound: None,
+                                upper_bound: None,
+                                distribution: None,
+                                sketches: None,
+                            },
+                        )]
+                        .into(),
+                        size_bytes: None,
+                        constraints: Default::default(),
+                    },
+                )
+                .unwrap();
+            pg.relations.insert(
+                table.clone(),
+                PgRelationStats {
+                    rows: rows as f64,
+                    pages: 1.0,
+                },
+            );
+            let id = ColumnData::new("id", DataType::Int32).add(q);
+            let payload = ColumnData::new("payload", ty).add(q);
+            (q.add_scan(table, vec![id, payload]), id)
+        };
+        let (b, b_id) = input("b", 100);
+        let (c, c_id) = input("c", rows);
+        let mut eq = |l, r| {
+            ExprData::Binary {
+                op: BinaryOp::Eq,
+                left: ExprData::ColumnRef(l).add(q),
+                right: ExprData::ColumnRef(r).add(q),
+            }
+            .add(q)
+        };
+        let ab = eq(a_id, b_id);
+        let bc = eq(b_id, c_id);
+        let inner = joined(q, b, c, bc);
+        let root = joined(q, a, inner, ab);
+        q.set_root(root);
+        let mut options = SearchOptions::default().with_hash_comparison(Default::default());
+        if guard {
+            options = options.with_shared_build_guard(0, Default::default());
+        }
+        let PhysicalDecision::Selected { cost: plan, .. } =
+            run_with_options(&mut ctx, &pg, Default::default(), options).unwrap()
+        else {
+            panic!()
+        };
+        let OperatorData::Join(root) = plan.root().get(&ctx.query) else {
+            panic!()
+        };
+        assert!(matches!(
+            root.execution,
+            Execution::Physical {
+                method: JoinMethod::NestedLoop,
+                ..
+            }
+        ));
+        let child = plan
+            .nodes()
+            .keys()
+            .find_map(|op| match op.get(&ctx.query) {
+                OperatorData::Join(j) if j.on == bc => Some(j),
+                _ => None,
+            })
+            .unwrap();
+        let OperatorData::Scan(build) = child.inner.get(&ctx.query) else {
+            panic!()
+        };
+        (
+            plan.get(plan.root()).unwrap().cost.first.total,
+            build.table.clone(),
+        )
+    };
+    let unguarded = run(false, 10);
+    assert_eq!(unguarded.1, TableRef::bare("b"));
+    assert_eq!(run(true, 10), unguarded);
+    let tied = run(false, 100);
+    assert_eq!(tied.1, TableRef::bare("c"));
+    assert_eq!(run(true, 100), tied);
 }
 
 #[test]

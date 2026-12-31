@@ -2,7 +2,7 @@
 
 use super::{
     Candidate, CandidateOperator, Frontier, Invocation, JoinType, ProbeRequest, Search,
-    SearchError, SearchResult,
+    SearchError, SearchResult, SharedBuildGuard,
 };
 use crate::physical::{CostError, JoinMethod};
 use crate::{
@@ -212,7 +212,108 @@ impl Search<'_> {
         if self.bidirectional_index_probes {
             self.reverse_probes(logical, &join, invocation, &reverse_outers, &mut candidates)?;
         }
+        if let Some(guard) = self.guard_for(invocation) {
+            self.prefer_shared_builds(&mut candidates, guard)?;
+        }
         Ok(candidates)
+    }
+
+    // Compare complete alternatives only once both sides are known. A locally
+    // cheaper child can remove the last partial path for its parent's build.
+    fn prefer_shared_builds(
+        &self,
+        candidates: &mut Vec<Candidate>,
+        guard: &SharedBuildGuard,
+    ) -> SearchResult<()> {
+        let pg = self.model.metadata();
+        let mut best_shared = (f64::INFINITY, f64::INFINITY);
+        let mut alternatives = Vec::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            let CandidateOperator::Stored(op) = candidate.operator else {
+                continue;
+            };
+            let node = match op.get(self.query) {
+                OperatorData::Projection(p) => p.input.get(self.query),
+                node => node,
+            };
+            let OperatorData::Join(Join {
+                inner,
+                execution: Execution::Physical { method, .. },
+                ..
+            }) = node
+            else {
+                continue;
+            };
+            let build_cpu = if matches!(method, JoinMethod::Hash { .. }) {
+                let build = self.estimate(*inner)?;
+                if pg.hash_layout(build.rows, build.width, 0).batches > 1.0 {
+                    continue;
+                }
+                self.partial_scan_cpu(*inner, guard)
+            } else {
+                None
+            };
+            let gather = pg.parallel_setup_cost + pg.parallel_tuple_cost * candidate.estimate.rows;
+            let total = candidate.estimate.cost.first.total;
+            let adjusted = opportunity_cost(total, candidate.partial_cpu, build_cpu, gather);
+            if candidate.partial_cpu.is_some()
+                && build_cpu.is_some()
+                && (adjusted, total) < best_shared
+            {
+                best_shared = (adjusted, total);
+            }
+            alternatives.push((index, adjusted));
+        }
+        // Only a strict reversal justifies excluding a serial winner. More
+        // expensive first calls can still win on startup or repeated use.
+        let (shared_adjusted, shared_total) = best_shared;
+        for (index, adjusted) in alternatives.into_iter().rev() {
+            if candidates[index].estimate.cost.first.total < shared_total
+                && adjusted > shared_adjusted
+            {
+                candidates.remove(index);
+            }
+        }
+        Ok(())
+    }
+
+    // A partial join inherits its outer path. Explicit parallel search uses
+    // real Gather costs instead of this serial hint-placement heuristic.
+    pub(super) fn partial_scan_cpu(
+        &self,
+        mut op: Operator,
+        guard: &SharedBuildGuard,
+    ) -> Option<f64> {
+        let pg = self.model.metadata();
+        let (table, heap) = loop {
+            op = match op.get(self.query) {
+                OperatorData::Join(j) => j.outer,
+                OperatorData::Projection(p) => p.input,
+                OperatorData::Rename(r) => r.input,
+                OperatorData::Selection(s) => s.input,
+                OperatorData::Map(m) => m.input,
+                OperatorData::Scan(crate::Scan {
+                    table,
+                    execution:
+                        Execution::Physical {
+                            method:
+                                crate::physical::ScanMethod::Sequential {
+                                    parallel_aware: false,
+                                },
+                            ..
+                        },
+                    ..
+                }) => break (table, pg.relations.get(table)?),
+                _ => return None,
+            };
+        };
+        let workers = scan_workers(
+            heap.pages,
+            guard.min_scan_bytes / pg.block_size_bytes,
+            pg.max_parallel_workers_per_gather,
+            guard.overrides.get(table).copied(),
+        )?;
+        Some(heap.rows * pg.cpu_tuple_cost * (1.0 - 1.0 / pg.parallel_divisor(workers)))
     }
 
     fn restore_columns(
@@ -274,5 +375,57 @@ impl Search<'_> {
             }
         }
         Ok(())
+    }
+}
+
+// A private build can retain partial probe work, but a partial inner alone
+// cannot feed a partial join. Subtract the same Gather charge on each path.
+fn opportunity_cost(total: f64, probe: Option<f64>, shared_build: Option<f64>, gather: f64) -> f64 {
+    let savings = probe.map_or(0.0, |cpu| cpu + shared_build.unwrap_or_default());
+    total - (savings - gather).max(0.0)
+}
+
+fn scan_workers(
+    pages: f64,
+    min_pages: u64,
+    cap: usize,
+    table_workers: Option<usize>,
+) -> Option<NonZeroUsize> {
+    if let Some(workers) = table_workers {
+        return NonZeroUsize::new(workers.min(cap));
+    }
+    if pages < min_pages as f64 || cap == 0 {
+        return None;
+    }
+    let mut threshold = min_pages.max(1) as f64;
+    let mut workers = NonZeroUsize::MIN;
+    while workers.get() < cap && pages >= threshold * 3.0 {
+        workers = workers.saturating_add(1);
+        threshold *= 3.0;
+    }
+    Some(workers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn retained_probe_cpu_cannot_pay_for_a_more_expensive_shared_hash() {
+        let wins = |a, b, gather| {
+            opportunity_cost(1010., Some(a), Some(b), gather)
+                < opportunity_cost(1000., Some(a), None, gather)
+        };
+        assert!(!wins(100., 1., 0.));
+        assert!(wins(1., 100., 0.));
+        assert!(!wins(1., 100., 100.));
+        assert_eq!(opportunity_cost(1000., None, Some(100.), 0.), 1000.);
+    }
+    #[test]
+    fn table_workers_override_heap_threshold_but_not_gather_cap() {
+        assert_eq!(scan_workers(4096., 1024, 4, None), NonZeroUsize::new(2));
+        assert_eq!(scan_workers(4096., 1024, 4, Some(0)), None);
+        assert_eq!(scan_workers(10., 1024, 4, Some(2)), NonZeroUsize::new(2));
+        assert_eq!(scan_workers(10., 1024, 1, Some(2)), NonZeroUsize::new(1));
+        assert_eq!(scan_workers(10., 1024, 0, Some(2)), None);
     }
 }
