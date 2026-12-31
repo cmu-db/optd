@@ -77,6 +77,10 @@ pub struct ValueEquivalenceClasses {
 
 impl ValueEquivalenceClasses {
     pub fn canonical(&self, value: &ValueId) -> ValueId {
+        self.canonical_ref(value).clone()
+    }
+
+    pub(super) fn canonical_ref<'a>(&'a self, value: &'a ValueId) -> &'a ValueId {
         let mut current = value;
         while let Some(parent) = self.parents.get(current) {
             if parent == current {
@@ -84,11 +88,11 @@ impl ValueEquivalenceClasses {
             }
             current = parent;
         }
-        current.clone()
+        current
     }
 
     pub fn equivalent(&self, left: &ValueId, right: &ValueId) -> bool {
-        self.canonical(left) == self.canonical(right)
+        self.canonical_ref(left) == self.canonical_ref(right)
     }
 
     fn insert(&mut self, value: ValueId) {
