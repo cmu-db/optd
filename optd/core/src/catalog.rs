@@ -1045,6 +1045,12 @@ pub trait Catalog: Send + Sync + 'static {
     /// Resolves a table reference and returns its metadata.
     fn table_by_ref(&self, table: &TableRef) -> CatalogResult<TableMetadata>;
 
+    /// Returns an immutable metadata snapshot. Catalogs can share large statistics
+    /// across lookups instead of copying them for each join candidate.
+    fn table_by_ref_shared(&self, table: &TableRef) -> CatalogResult<Arc<TableMetadata>> {
+        self.table_by_ref(table).map(Arc::new)
+    }
+
     /// Removes a table from the catalog.
     fn drop_table(&self, table: TableRef) -> CatalogResult<()>;
 
@@ -1066,7 +1072,7 @@ pub struct MemoryCatalog {
 
 #[derive(Debug)]
 struct MemoryCatalogInner {
-    tables: BTreeMap<TableId, TableMetadata>,
+    tables: BTreeMap<TableId, Arc<TableMetadata>>,
     table_to_id: BTreeMap<ResolvedTableRef, TableId>,
     next_table_id: usize,
 }
@@ -1117,13 +1123,13 @@ impl Catalog for MemoryCatalog {
 
         inner.tables.insert(
             id,
-            TableMetadata {
+            Arc::new(TableMetadata {
                 id,
                 table,
                 schema,
                 statistics: None,
                 definition,
-            },
+            }),
         );
         inner.next_table_id += 1;
         Ok(id)
@@ -1134,11 +1140,15 @@ impl Catalog for MemoryCatalog {
         inner
             .tables
             .get(&id)
-            .cloned()
+            .map(|metadata| metadata.as_ref().clone())
             .ok_or(CatalogError::TableIdNotFound { id })
     }
 
     fn table_by_ref(&self, table: &TableRef) -> CatalogResult<TableMetadata> {
+        self.table_by_ref_shared(table).map(Arc::unwrap_or_clone)
+    }
+
+    fn table_by_ref_shared(&self, table: &TableRef) -> CatalogResult<Arc<TableMetadata>> {
         let inner = self.inner.read().expect("memory catalog lock poisoned");
         let resolved = self.resolve_table_ref(table.clone());
         let Some(id) = inner.table_to_id.get(&resolved).copied() else {
@@ -1192,7 +1202,7 @@ impl Catalog for MemoryCatalog {
                 table: resolved,
                 id,
             })?;
-        metadata.statistics = Some(statistics);
+        Arc::make_mut(metadata).statistics = Some(statistics);
         Ok(())
     }
 }
@@ -1245,6 +1255,34 @@ mod tests {
             .table_by_ref(&TableRef::partial("public", "users"))
             .unwrap();
         assert_eq!(by_name.id, id);
+    }
+
+    #[test]
+    fn shared_metadata_survives_statistics_changes_and_drop() {
+        let catalog = MemoryCatalog::new("memory", "public");
+        let table = TableRef::bare("users");
+        let id = catalog.create_table(table.clone(), schema(), None).unwrap();
+        let before = catalog.table_by_ref_shared(&table).unwrap();
+        let alias = TableRef::partial("public", "users");
+        let same = catalog.table_by_ref_shared(&alias).unwrap();
+        assert!(Arc::ptr_eq(&before, &same));
+
+        let statistics = TableStatistics {
+            row_count: Some(42),
+            size_bytes: None,
+            column_statistics: BTreeMap::new(),
+            constraints: TableConstraints::default(),
+        };
+        catalog
+            .set_table_statistics(table.clone(), statistics.clone())
+            .unwrap();
+        let after = catalog.table_by_ref_shared(&alias).unwrap();
+        assert_eq!(*after, catalog.table(id).unwrap());
+        assert_eq!(*after, catalog.table_by_ref(&table).unwrap());
+        catalog.drop_table(table).unwrap();
+        assert!(catalog.table_by_ref_shared(&alias).is_err());
+        assert_eq!(before.statistics, None);
+        assert_eq!(after.statistics, Some(statistics));
     }
 
     #[test]

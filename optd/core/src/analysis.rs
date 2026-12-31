@@ -8,7 +8,8 @@ use std::sync::Arc;
 use crate::{
     AggregateExpr, AggregateFunction, BinaryOp, Catalog, Column, ColumnSketches, ColumnStatistics,
     EncodedScalarValue, Expr, ExprData, JoinType, NaryOp, NodeSet, Operator, OperatorData,
-    QueryContext, QueryHypergraph, Relation, ScalarValue, Scan, TableId, TableRef, UnaryOp,
+    QueryContext, QueryHypergraph, Relation, ScalarValue, Scan, TableId, TableMetadata, TableRef,
+    UnaryOp,
 };
 
 mod comparison;
@@ -1601,9 +1602,8 @@ impl Analyzable for CardinalityEstimationV1 {
 impl CardinalityEstimationV1 {
     /// Returns a shared cardinality profile for internal consumers that only need to inspect it.
     ///
-    /// [`Analyzable::get`] deliberately preserves the public owned-value API, which costing still
-    /// uses. Recursive cardinality estimation uses this path to avoid cloning every column profile
-    /// on a cache hit.
+    /// Recursive cardinality estimation and logical costing avoid cloning every column profile
+    /// on a cache hit. [`Analyzable::get`] preserves the public owned-value API.
     pub(crate) fn get_shared(
         ctx: &QueryContext,
         analyses: &mut AnalysisContext,
@@ -3003,17 +3003,40 @@ fn equality_edge_estimate(
         };
     };
 
-    let left_base = base_column(left_profile);
-    let right_base = base_column(right_profile);
+    // Population and key checks must read the same version of each table.
+    // A derived left input can still carry a foreign key to a complete right input.
+    let right_base =
+        base_column(right_profile).filter(|_| right.rows.source == EstimateSource::Catalog);
+    let right_snapshot = right_base.and_then(|base| JoinKey::lookup(base, catalog?));
+    let right_key = right_snapshot
+        .as_ref()
+        .filter(|key| key.complete_population(right));
+    let left_key = base_column(left_profile)
+        .filter(|_| {
+            left.rows.source == EstimateSource::Catalog || (!null_safe && right_key.is_some())
+        })
+        .and_then(|base| {
+            if right_base.is_some_and(|other| other.table == base.table) {
+                return Some(JoinKey {
+                    base,
+                    table: Arc::clone(&right_snapshot.as_ref()?.table),
+                });
+            }
+            JoinKey::lookup(base, catalog?)
+        });
     let (left_distinct_hint, right_distinct_hint) = if left_column == first {
         (edge.left_ndv.value, edge.right_ndv.value)
     } else {
         (edge.right_ndv.value, edge.left_ndv.value)
     };
-    let left_distinct =
-        effective_join_distinct(left, left_profile, left_base, catalog).max(left_distinct_hint);
-    let right_distinct =
-        effective_join_distinct(right, right_profile, right_base, catalog).max(right_distinct_hint);
+    let left_distinct = effective_join_distinct(
+        left_profile,
+        left_key
+            .as_ref()
+            .filter(|key| key.complete_population(left)),
+    )
+    .max(left_distinct_hint);
+    let right_distinct = effective_join_distinct(right_profile, right_key).max(right_distinct_hint);
     let intersection =
         estimated_distinct_intersection(left_profile, right_profile, left_distinct, right_distinct);
     let left_non_null = join_column_non_null_fraction(left_column, left, right);
@@ -3050,9 +3073,8 @@ fn equality_edge_estimate(
 
     if !null_safe
         && right.rows.value > 0.0
-        && let (Some(catalog), Some(left_base), Some(right_base)) = (catalog, left_base, right_base)
-        && single_column_foreign_key(left_base, right_base, catalog)
-        && profile_has_complete_base_population(right, right_base, catalog)
+        && let (Some(catalog), Some(local), Some(referenced)) = (catalog, left_key, right_key)
+        && local.references(referenced, catalog)
     {
         // Every surviving non-null FK row has exactly one partner in the complete referenced key.
         return EqualityEdgeEstimate {
@@ -3185,16 +3207,8 @@ fn base_column(profile: &ColumnProfile) -> Option<&BaseColumn> {
     }
 }
 
-fn effective_join_distinct(
-    relation: &CardinalityProfile,
-    profile: &ColumnProfile,
-    base: Option<&BaseColumn>,
-    catalog: Option<&dyn Catalog>,
-) -> f64 {
-    if let (Some(base), Some(catalog)) = (base, catalog)
-        && single_column_unique(base, catalog)
-        && profile_has_complete_base_population(relation, base, catalog)
-    {
+fn effective_join_distinct(profile: &ColumnProfile, complete_key: Option<&JoinKey<'_>>) -> f64 {
+    if complete_key.is_some_and(JoinKey::unique) {
         // A complete base population cannot duplicate a provider-asserted unique value. A later
         // join may duplicate it, so uniqueness is not reused once row provenance becomes derived.
         profile.frequency.value
@@ -3203,63 +3217,49 @@ fn effective_join_distinct(
     }
 }
 
-fn single_column_unique(base: &BaseColumn, catalog: &dyn Catalog) -> bool {
-    catalog
-        .table_by_ref(&base.table)
-        .ok()
-        .and_then(|metadata| metadata.statistics)
-        .is_some_and(|statistics| {
-            statistics
+struct JoinKey<'a> {
+    base: &'a BaseColumn,
+    table: Arc<TableMetadata>,
+}
+
+impl<'a> JoinKey<'a> {
+    fn lookup(base: &'a BaseColumn, catalog: &dyn Catalog) -> Option<Self> {
+        let table = catalog.table_by_ref_shared(&base.table).ok()?;
+        Some(Self { base, table })
+    }
+
+    fn complete_population(&self, profile: &CardinalityProfile) -> bool {
+        profile.rows.source == EstimateSource::Catalog
+            && self
+                .table
+                .statistics
+                .as_ref()
+                .and_then(|stats| stats.row_count)
+                .is_some_and(|rows| profile.rows.value == rows as f64)
+    }
+
+    fn unique(&self) -> bool {
+        self.table.statistics.as_ref().is_some_and(|stats| {
+            stats
                 .constraints
                 .unique_keys
                 .iter()
-                .any(|key| key.columns() == [base.name.as_str()])
+                .any(|key| key.columns() == [self.base.name.as_str()])
         })
-}
-
-fn single_column_foreign_key(
-    local: &BaseColumn,
-    referenced: &BaseColumn,
-    catalog: &dyn Catalog,
-) -> bool {
-    let Ok(local_metadata) = catalog.table_by_ref(&local.table) else {
-        return false;
-    };
-    let Ok(referenced_metadata) = catalog.table_by_ref(&referenced.table) else {
-        return false;
-    };
-    local_metadata
-        .statistics
-        .as_ref()
-        .is_some_and(|statistics| {
-            statistics
-                .constraints
-                .foreign_keys
-                .iter()
-                .any(|foreign_key| {
-                    foreign_key.columns() == [local.name.as_str()]
-                        && foreign_key.referenced_columns() == [referenced.name.as_str()]
-                        && catalog
-                            .table_by_ref(&foreign_key.referenced_table)
-                            .is_ok_and(|metadata| metadata.id == referenced_metadata.id)
-                })
-        })
-}
-
-fn profile_has_complete_base_population(
-    profile: &CardinalityProfile,
-    base: &BaseColumn,
-    catalog: &dyn Catalog,
-) -> bool {
-    if profile.rows.source != EstimateSource::Catalog {
-        return false;
     }
-    catalog
-        .table_by_ref(&base.table)
-        .ok()
-        .and_then(|metadata| metadata.statistics)
-        .and_then(|statistics| statistics.row_count)
-        .is_some_and(|row_count| profile.rows.value == row_count as f64)
+
+    fn references(&self, referenced: &Self, catalog: &dyn Catalog) -> bool {
+        self.table.statistics.as_ref().is_some_and(|stats| {
+            stats.constraints.foreign_keys.iter().any(|fk| {
+                fk.columns() == [self.base.name.as_str()]
+                    && fk.referenced_columns() == [referenced.base.name.as_str()]
+                    && (fk.referenced_table == referenced.base.table
+                        || catalog
+                            .table_by_ref_shared(&fk.referenced_table)
+                            .is_ok_and(|metadata| metadata.id == referenced.table.id))
+            })
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -7546,6 +7546,93 @@ mod tests {
         };
         let estimate = equality_edge_estimate(&edge, &left, &right, None, &ctx);
         assert_eq!(estimate.left_match_probability, 1.0);
+    }
+
+    #[test]
+    fn join_estimation_checks_population_and_key_on_one_legacy_lookup() {
+        use crate::CatalogResult;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // This provider implements only the original owned lookup API. It changes
+        // the population and adds a key immediately after the first read.
+        struct ChangingCatalog {
+            inner: MemoryCatalog,
+            reads: AtomicUsize,
+        }
+        impl Catalog for ChangingCatalog {
+            fn create_table(
+                &self,
+                table: TableRef,
+                schema: Arc<Schema>,
+                definition: Option<String>,
+            ) -> CatalogResult<TableId> {
+                self.inner.create_table(table, schema, definition)
+            }
+            fn table(&self, id: TableId) -> CatalogResult<TableMetadata> {
+                self.inner.table(id)
+            }
+            fn table_by_ref(&self, table: &TableRef) -> CatalogResult<TableMetadata> {
+                let result = self.inner.table_by_ref(table)?;
+                if self.reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                    let mut stats = table_stats_for_column("id", 200, 200);
+                    stats.constraints.unique_keys =
+                        vec![UniqueKey::try_new(vec!["id".into()]).unwrap()]
+                            .try_into()
+                            .unwrap();
+                    self.set_table_statistics(table.clone(), stats)?;
+                }
+                Ok(result)
+            }
+            fn drop_table(&self, table: TableRef) -> CatalogResult<()> {
+                self.inner.drop_table(table)
+            }
+            fn set_table_statistics(
+                &self,
+                table: TableRef,
+                statistics: TableStatistics,
+            ) -> CatalogResult<()> {
+                self.inner.set_table_statistics(table, statistics)
+            }
+        }
+
+        let catalog = ChangingCatalog {
+            inner: MemoryCatalog::new("memory", "public"),
+            reads: AtomicUsize::new(0),
+        };
+        let table = TableRef::bare("changing");
+        catalog.create_table(table.clone(), schema(), None).unwrap();
+        catalog
+            .set_table_statistics(table.clone(), table_stats_for_column("id", 100, 5))
+            .unwrap();
+        let mut ctx = QueryContext::new();
+        let left = ColumnData::new("left", DataType::Int64).add(&mut ctx);
+        let right = ColumnData::new("id", DataType::Int64).add(&mut ctx);
+        let mut key = test_column_profile(100.0, 5.0);
+        key.value = Some(ValueId::Base(BaseColumn {
+            table,
+            name: "id".into(),
+            source: right,
+        }));
+        let mut other = test_column_profile(100.0, 5.0);
+        other.value = Some(ValueId::Base(BaseColumn {
+            table: TableRef::bare("changing"),
+            name: "id".into(),
+            source: left,
+        }));
+        let lhs =
+            CardinalityProfile::new(Estimate::catalog(100.0), BTreeMap::from([(left, other)]));
+        let rhs = CardinalityProfile::new(Estimate::catalog(100.0), BTreeMap::from([(right, key)]));
+        let on = equality_expr(&mut ctx, left, right);
+        let result = join_selectivity_from_conjuncts_with_config(
+            &lhs,
+            &rhs,
+            &[on],
+            &ctx,
+            &CardinalityEstimationConfig::default(),
+            Some(&catalog),
+        );
+        assert_eq!(result.selectivity.value, 0.2);
+        assert_eq!(catalog.reads.load(Ordering::Relaxed), 1);
     }
 
     #[test]
