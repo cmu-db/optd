@@ -1,3 +1,5 @@
+mod build_lifetime;
+
 use super::super::tests::{add_index, eq, equality, filter, items, joined};
 use super::super::*;
 use crate::{

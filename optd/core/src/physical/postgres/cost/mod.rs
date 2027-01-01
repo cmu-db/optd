@@ -9,11 +9,16 @@ mod tests;
 mod upper;
 
 use super::{PgPlanningMetadata, PgRelationStats, PgTreeHeight, PgUniqueBTree};
+use crate::physical::cost::RescanPolicy;
+use crate::physical::properties::PhysicalPropertiesAnalysis;
 use crate::physical::{
     AggregateStage, Cost, CostContext, CostError, CostModel, CostResult, ExecutionCost,
     InputEstimate, ScanMethod,
 };
-use crate::{CardinalityProfile, Execution, OperatorData, QueryContext, Scan};
+use crate::{
+    AnalysisContext, CardinalityEstimationV1, CardinalityProfile, Execution, Operator,
+    OperatorData, QueryContext, Relation, Scan,
+};
 use expr::QualCost;
 use std::num::NonZeroUsize;
 
@@ -168,6 +173,61 @@ fn valid_cost(cost: ExecutionCost) -> bool {
 }
 
 impl CostModel for PostgresCostModel<'_> {
+    fn rescan_policy(
+        &self,
+        operator: &OperatorData,
+        context: &CostContext<'_>,
+        analyses: &mut AnalysisContext,
+    ) -> CostResult<RescanPolicy> {
+        let join = match operator {
+            OperatorData::Sort(_) => {
+                let properties = crate::physical::properties::derive_properties(
+                    context.query,
+                    analyses,
+                    operator,
+                )?;
+                return Ok(if properties.required_outer.is_empty() {
+                    RescanPolicy::Replay
+                } else {
+                    RescanPolicy::Restart
+                });
+            }
+            OperatorData::Gather(_)
+            | OperatorData::GatherMerge(_)
+            | OperatorData::Aggregation(_) => return Ok(RescanPolicy::Restart),
+            OperatorData::Join(join) => join,
+            _ => return Ok(RescanPolicy::Inherit),
+        };
+        if matches!(
+            join.execution,
+            Execution::Physical {
+                method: crate::physical::JoinMethod::NestedLoop,
+                ..
+            }
+        ) {
+            return Ok(RescanPolicy::Restart);
+        }
+        let query = context.query;
+        let properties = analyses
+            .get::<PhysicalPropertiesAnalysis>(query, join.inner)?
+            .ok_or(CostError::LogicalOperator)?;
+        if !properties.required_outer.is_empty() {
+            return Ok(RescanPolicy::Restart);
+        }
+        let output = CardinalityEstimationV1::get_shared(query, analyses, join.inner)?;
+        let width = self.output_width(join.inner.get(query), &[], &output, context)?;
+        let rows = self.build_rows(join.inner, context, analyses)?;
+        let shared = partial(join.inner.get(query), query);
+        let layout = self.build_layout(
+            rows,
+            width,
+            shared,
+            self.divisor(join.outer.get(query), context)?,
+            context,
+        );
+        Ok(layout.rescan_policy())
+    }
+
     fn cost(
         &self,
         operator: &OperatorData,
@@ -349,6 +409,39 @@ impl CostModel for PostgresCostModel<'_> {
         output: &CardinalityProfile,
         context: &CostContext<'_>,
     ) -> CostResult<f64> {
+        self.stream_rows(operator, output, context, || Ok(inputs[0].rows))
+    }
+}
+
+impl PostgresCostModel<'_> {
+    // Size a build before pricing its probes. Only row-preserving wrappers and
+    // operators that cap their output need to inspect their input cardinality.
+    fn build_rows(
+        &self,
+        op: Operator,
+        context: &CostContext<'_>,
+        analyses: &mut AnalysisContext,
+    ) -> CostResult<f64> {
+        let data = op.get(context.query);
+        let output = CardinalityEstimationV1::get_shared(context.query, analyses, op)?;
+        self.stream_rows(data, &output, context, || {
+            let mut child = *context;
+            match data {
+                OperatorData::Gather(g) => child.workers_planned = Some(g.workers_planned),
+                OperatorData::GatherMerge(g) => child.workers_planned = Some(g.workers_planned),
+                _ => {}
+            }
+            self.build_rows(data.inputs()[0], &child, analyses)
+        })
+    }
+
+    fn stream_rows(
+        &self,
+        operator: &OperatorData,
+        output: &CardinalityProfile,
+        context: &CostContext<'_>,
+        input: impl FnOnce() -> CostResult<f64>,
+    ) -> CostResult<f64> {
         let rows = clamp_rows(output.rows.value);
         match operator {
             OperatorData::Scan(Scan {
@@ -360,27 +453,27 @@ impl CostModel for PostgresCostModel<'_> {
                 ..
             }) => Ok(1.0),
             OperatorData::Selection(_) => {
-                Ok(clamp_rows(rows / self.divisor(operator, context)?).min(inputs[0].rows))
+                Ok(clamp_rows(rows / self.divisor(operator, context)?).min(input()?))
             }
             OperatorData::Sort(_)
             | OperatorData::Projection(_)
             | OperatorData::Map(_)
             | OperatorData::Output(_)
-            | OperatorData::Rename(_) => Ok(inputs[0].rows),
+            | OperatorData::Rename(_) => input(),
             // A partial aggregate can emit every group in every participant.
-            OperatorData::Aggregation(agg) => Ok(upper::group_rows(agg, rows, inputs[0].rows)),
+            OperatorData::Aggregation(agg) => Ok(upper::group_rows(agg, rows, input()?)),
             OperatorData::Gather(crate::Gather {
-                input,
+                input: child,
                 workers_planned,
             })
             | OperatorData::GatherMerge(crate::GatherMerge {
-                input,
+                input: child,
                 workers_planned,
                 ..
             }) => {
-                if crate::Aggregation::partial_producer(context.query, *input).is_some() {
+                if crate::Aggregation::partial_producer(context.query, *child).is_some() {
                     return Ok(clamp_rows(
-                        inputs[0].rows * self.metadata.parallel_divisor(*workers_planned),
+                        input()? * self.metadata.parallel_divisor(*workers_planned),
                     ));
                 }
                 Ok(rows)

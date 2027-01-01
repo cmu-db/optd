@@ -131,6 +131,23 @@ impl PostgresCostModel<'_> {
         }
     }
 
+    pub(super) fn build_layout(
+        &self,
+        rows: f64,
+        width: f64,
+        shared: bool,
+        divisor: f64,
+        context: &CostContext<'_>,
+    ) -> super::hash::HashLayout {
+        let workers = if shared {
+            context.workers_planned.map_or(0, |w| w.get())
+        } else {
+            0
+        };
+        self.metadata
+            .hash_layout(if shared { rows * divisor } else { rows }, width, workers)
+    }
+
     /// Normal inner joins only. PostgreSQL's early-stop paths require separate
     /// semi/anti match estimates, which are not derivable from output rows.
     pub(super) fn join_cost(
@@ -218,12 +235,7 @@ impl PostgresCostModel<'_> {
                 } else {
                     inner.rows
                 };
-                let workers = if shared {
-                    context.workers_planned.map_or(0, |w| w.get())
-                } else {
-                    0
-                };
-                let layout = pg.hash_layout(build_rows, inner.width, workers);
+                let layout = self.build_layout(inner.rows, inner.width, shared, divisor, context);
                 let buckets = layout.buckets * layout.batches;
                 // PG19 estimate_hash_bucket_stats floors bucket CPU at the
                 // base MCV fraction, assuming filters scale it uniformly.
@@ -259,10 +271,13 @@ impl PostgresCostModel<'_> {
                 if pg.hash_group_overflows(largest_group, inner.width) {
                     startup += 1.0e10;
                 }
-                let mut run = outer.cost.first.total - outer.cost.first.startup
-                    + pg.cpu_operator_cost * (outer.rows + comparisons)
-                    + (pg.cpu_tuple_cost + residual.per_tuple) * matches;
-                if layout.batches > 1.0 {
+                let probe_work = |input: f64| {
+                    input
+                        + pg.cpu_operator_cost * (outer.rows + comparisons)
+                        + (pg.cpu_tuple_cost + residual.per_tuple) * matches
+                };
+                let mut run = probe_work(outer.cost.first.total - outer.cost.first.startup);
+                if layout.rescan_policy() == super::RescanPolicy::Restart {
                     let inner_pages = pg.pages(&inner).ceil();
                     startup += pg.seq_page_cost * inner_pages;
                     run += pg.seq_page_cost * (inner_pages + 2.0 * pg.pages(&outer).ceil());
@@ -276,9 +291,11 @@ impl PostgresCostModel<'_> {
                         startup,
                         total: startup + run,
                     },
+                    // Retain only this build. The probe's own policy decides
+                    // which lower startups (if any) it must pay again.
                     rescan: Cost {
-                        startup: 0.0,
-                        total: run,
+                        startup: outer.cost.rescan.startup,
+                        total: probe_work(outer.cost.rescan.total),
                     },
                 })
             }

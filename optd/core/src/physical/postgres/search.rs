@@ -1,5 +1,6 @@
 //! Opt-in PostgreSQL method selection on a fixed logical tree.
 
+mod build;
 mod fixed;
 mod hash_reversal;
 mod index;
@@ -486,6 +487,24 @@ impl<'a> Search<'a> {
         if self.comparisons >= self.limit {
             return Err(SearchError::BudgetExhausted);
         }
+        // Reserve this comparison before repricing any descendants.
+        self.comparisons += 1;
+        let (candidate, policy) = match candidate {
+            CandidateOperator::Pending(data) => {
+                let policy = invocation.policy(&self.model, &data, self.query, self.analyses)?;
+                let data = self.adjust_inputs(data, invocation, policy)?;
+                (CandidateOperator::Pending(data), policy)
+            }
+            CandidateOperator::Stored(op) => {
+                let policy = invocation.policy(
+                    &self.model,
+                    op.get(self.query),
+                    self.query,
+                    self.analyses,
+                )?;
+                (CandidateOperator::Stored(op), policy)
+            }
+        };
         let operator = match &candidate {
             CandidateOperator::Pending(data) => data,
             CandidateOperator::Stored(op) => op.get(self.query),
@@ -523,8 +542,7 @@ impl<'a> Search<'a> {
         };
         let output = CardinalityEstimationV1::get_shared(self.query, self.analyses, output)?;
         let context = invocation.context(self.query, self.analyses.catalog().as_ref());
-        self.comparisons += 1;
-        let estimate = self.model.estimate(operator, &inputs, &output, &context)?;
+        let estimate = policy.apply(self.model.estimate(operator, &inputs, &output, &context)?);
         let partial_cpu = match (&candidate, self.guard_for(invocation)) {
             (CandidateOperator::Stored(op), Some(guard)) if properties.worker_safe => {
                 self.partial_scan_cpu(*op, guard)
