@@ -1,4 +1,4 @@
-//! Project the winning operator graph without formatting expressions or recomputing costs.
+//! Project the winning operator graph without recomputing costs.
 use std::collections::HashMap;
 
 use optd_core::{
@@ -7,6 +7,8 @@ use optd_core::{
 };
 use optd_datafusion::postgres_advisor::PlanningOutput;
 use serde::Serialize;
+
+use super::plan_details::{Details, Renderer};
 
 const MAX_NODES: usize = 512;
 const MAX_DEPTH: usize = 64;
@@ -47,11 +49,29 @@ impl<'a> PlanDag<'a> {
         if walk.nodes.len() != cost.nodes().len() {
             return Self::Unavailable;
         }
+        let mut renderer = Renderer::new(walk.query);
+        for (&op, node) in walk.operators.iter().zip(&walk.nodes) {
+            renderer.bind(op.get(walk.query), node.alias);
+        }
+        for (&op, node) in walk.operators.iter().zip(&mut walk.nodes) {
+            node.details = renderer.details(op.get(walk.query));
+        }
         Self::Selected {
             scope,
             root_id,
             nodes: walk.nodes,
         }
+    }
+
+    pub(super) fn clear_details(&mut self) -> bool {
+        let Self::Selected { nodes, .. } = self else {
+            return false;
+        };
+        let mut had_details = false;
+        for node in nodes {
+            had_details |= node.details.take().is_some();
+        }
+        had_details
     }
 }
 
@@ -66,6 +86,8 @@ pub(super) struct Node<'a> {
     index: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     estimates: Option<Estimates>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<Details>,
 }
 
 #[derive(Serialize)]
@@ -116,6 +138,7 @@ struct Walk<'a> {
     cost: Option<&'a PlanCost>,
     visits: HashMap<Operator, Visit<'a>>,
     nodes: Vec<Node<'a>>,
+    operators: Vec<Operator>,
 }
 
 impl<'a> Walk<'a> {
@@ -125,6 +148,7 @@ impl<'a> Walk<'a> {
             cost,
             visits: HashMap::new(),
             nodes: Vec::new(),
+            operators: Vec::new(),
         }
     }
 
@@ -173,6 +197,7 @@ impl<'a> Walk<'a> {
             OperatorData::Selection(_) => ("filter", None, None),
             OperatorData::Rename(_) => ("rename", None, None),
             OperatorData::Aggregation(_) => ("aggregate", None, None),
+            OperatorData::Sort(_) if !data.is_logical() => ("sort", None, None),
             _ => return None,
         };
         let child_alias = match data {
@@ -185,6 +210,7 @@ impl<'a> Walk<'a> {
             .map(|child| self.visit(child, child_alias, depth + 1))
             .collect::<Option<Vec<_>>>()?;
         let id = self.nodes.len();
+        self.operators.push(op);
         self.nodes.push(Node {
             id,
             operator,
@@ -196,6 +222,7 @@ impl<'a> Walk<'a> {
                 .and_then(|cost| cost.get(op))
                 .map(Estimates::from)
                 .filter(Estimates::retained),
+            details: None,
         });
         self.visits.insert(op, Visit::Done { id, alias });
         Some(id)

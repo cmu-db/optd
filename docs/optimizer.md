@@ -497,12 +497,20 @@ selects a physical plan, `plan_dag.status` is `selected`. `root_id` identifies t
 Each node has a numeric `id`, an `operator` name, and an ordered `children` array of node IDs.
 A join lists its outer input first. IDs are local to one response, range from 0 to 511, and
 refer to shared inputs by the same ID. Operator names are `output`, `projection`, `map`,
-`filter`, `rename`, `aggregate`, `seq_scan`, `index_scan`, `hash_join`, and `nested_loop`.
+`filter`, `rename`, `aggregate`, `sort`, `seq_scan`, `index_scan`, `hash_join`, and `nested_loop`.
 Scan nodes include the SQL `alias`, or the table name for an unaliased scan. Index scans also
 include `index`. When available, `estimates` contains `rows`, `width` in bytes, `startup` and
 `total` in planner cost units, plus `rescan_startup` and `rescan_total` for one subsequent
 invocation. These values come from the selected plan, not a new costing run. No query ran.
-The DAG does not include predicates, expression text, or catalog statistics payloads.
+A node may have `details` with SQL fragments in `join_conditions`, `filters`, `group_by`,
+`aggregates`, `index_conditions`, `outputs`, or `sort_keys`. Join conditions include keys and
+residuals from the selected operator. The fragments use SQL aliases and may include literals
+from the request. They are labels, not runnable statements or PostgreSQL execution results.
+Unsupported or oversized fields are omitted, not truncated. Each field has at most 16 items,
+each fragment at most 1 KiB, and the graph includes at most 32 KiB of details. The worker omits
+all details if they would raise the response above the worker output limit. The DAG does not
+include catalog statistics payloads.
+
 For a join-subtree winner, `plan_dag.scope` is `join_subtree`. The root and all estimates belong
 to the retained join subtree. The DAG has no nodes or cost estimates for the surrounding logical
 operators. A full winner omits `plan_dag.scope`, as in the original DAG response.
