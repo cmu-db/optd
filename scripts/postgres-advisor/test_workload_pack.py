@@ -185,7 +185,7 @@ else:
     version = hashlib.sha256(b'{{ "a": 1 }}').hexdigest()
     response = dict(catalog_version='upload-'+version, original_sql=sql, join_tree={{'kind': 'scan'}})
     if sql == 'full':
-        response.update(physical={{'status': 'selected'}}, hints=['SeqScan(t)', 'Set(max_parallel_workers_per_gather 0)'])
+        response.update(physical={{'status': 'selected'}}, hints=['SeqScan(t)'])
     else:
         response.update(physical={{'status': 'unsupported', 'reason': 'sort'}}, hints=[])
     print(json.dumps(response))
@@ -211,13 +211,13 @@ else:
                           'inner': {'kind': 'join', 'outer': scan, 'inner': scan}},
             'hints': ['Leading((lineitem (customer orders)))', 'SeqScan(lineitem)',
                       'SeqScan(customer)', 'SeqScan(orders)', 'NestLoop(customer orders)',
-                      'HashJoin(lineitem customer orders)', 'Set(max_parallel_workers_per_gather 0)'],
+                      'HashJoin(lineitem customer orders)'],
         }
 
-        def classify(**physical):
+        def classify(*, baseline=False, **physical):
             output = json.dumps(dict(response, physical=dict(status='selected', **physical))).encode()
             with patch('workload_pack.subprocess.run', return_value=subprocess.CompletedProcess([], 0, output)):
-                return advise(Path(sys.executable), sql, b'{}', catalog_hash)
+                return advise(Path(sys.executable), sql, b'{}', catalog_hash, baseline=baseline)
 
         self.assertEqual(classify(), ('full_physical', None, 3))
         self.assertEqual(classify(scope='full'), ('full_physical', None, 3))
@@ -227,6 +227,15 @@ else:
         for physical in ({'scope': 'future_scope'}, {'scope': None}, {'scope': 'join_subtree'}):
             with self.subTest(physical=physical), self.assertRaises(ValueError):
                 classify(**physical)
+        with self.assertRaisesRegex(ValueError, 'missing baseline serial hint'):
+            classify(baseline=True)
+        with patch.dict(response, hints=response['hints'] + ['Set(max_parallel_workers_per_gather 0)']):
+            self.assertEqual(classify(baseline=True), ('full_physical', None, 3))
+        for hint in ['Set(max_parallel_workers_per_gather 0)', 'Set(max_parallel_workers_per_gather 4)',
+                     'Parallel(orders 4 hard)']:
+            with self.subTest(hint=hint), self.assertRaisesRegex(ValueError, 'extra physical hints'):
+                with patch.dict(response, hints=response['hints'] + [hint]):
+                    classify(scope='full')
 
     def test_checker_counts_partial_without_promoting_it(self):
         manifest = copy.deepcopy(self.manifest)

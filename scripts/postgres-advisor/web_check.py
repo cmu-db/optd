@@ -25,7 +25,6 @@ SORTED_PROBE = PROBE.removesuffix(";") + " ORDER BY e.lookup_id, e.payload;"
 FALLBACK = "SELECT e.lookup_id, e.payload FROM probe_event e JOIN probe_lookup l " \
            "ON e.lookup_id < l.id WHERE e.batch = 7 AND l.id <= 11 ORDER BY e.lookup_id, e.payload;"
 BINDINGS = {"e": "probe_event", "l": "probe_lookup"}
-SERIAL_HINT = "Set(max_parallel_workers_per_gather 0)"
 EXPLAIN = "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, VERBOSE, SETTINGS, FORMAT JSON) "
 CONTRARY = """SET LOCAL enable_nestloop=off;
 SET LOCAL enable_indexscan=off;
@@ -167,15 +166,25 @@ def check_plan(plan, requested, bindings):
     return {"gathers": workers, "parallel_aware": [n["Node Type"] for n in nodes if n["Parallel Aware"]]}
 
 
+def below_gather(plan):
+    if plan["Node Type"] in ("Gather", "Gather Merge"):
+        plan, = plan["Plans"]
+    return plan
+
+
 def check_probe(plan):
+    plan = below_gather(plan)
     require(plan["Node Type"] == "Nested Loop", "probe was not a nested loop")
     outer, inner = plan["Plans"]
+    # EXPLAIN averages rows per loop, including parallel scan participants.
+    loops = outer["Actual Loops"]
     require(outer.get("Alias") == "e" and outer["Parent Relationship"] == "Outer"
             and inner.get("Alias") == "l" and inner["Parent Relationship"] == "Inner"
             and inner["Node Type"] == "Index Scan" and inner["Index Name"] == "probe_lookup_pkey"
             and inner.get("Index Cond") == "(l.id = e.lookup_id)"
-            and inner["Actual Loops"] == outer["Actual Rows"] == 8
-            and outer["Actual Loops"] == 1,
+            and inner["Actual Loops"] == 8 and loops > 0
+            and (loops == 1 or outer["Parallel Aware"])
+            and abs(outer["Actual Rows"] - 8 / loops) <= 0.5,
             "expected a direct outer-key index condition and one inner loop per outer row")
 
 
@@ -197,16 +206,14 @@ def checked_hints(case, reply):
                 "expected a retained join and an unsupported root reason")
     else:
         require("root_unsupported_reason" not in physical, "unexpected unsupported root")
-    require(hints and hints[-1] == SERIAL_HINT, "selected advice must request serial execution")
-    shape_hints = hints[:-1]
     if case.sql in (PROBE, SORTED_PROBE):
-        require(shape_hints == ['Leading(("e" "l"))', 'SeqScan("e")',
-                                'IndexScan("l" "probe_lookup_pkey")', 'NestLoop("e" "l")'],
+        require(hints == ['Leading(("e" "l"))', 'SeqScan("e")',
+                         'IndexScan("l" "probe_lookup_pkey")', 'NestLoop("e" "l")'],
                 "unexpected repeated-key probe hints")
     else:
-        arms = variants(case, dict(reply, hints=shape_hints))
-        require(arms["fixed"] == shape_hints, "expected complete physical advice")
-    return shape_hints
+        arms = variants(case, reply)
+        require(arms["fixed"] == hints, "expected complete physical advice")
+    return hints
 
 
 def exercise(psql, address, folder, case, catalog, library):
@@ -214,8 +221,7 @@ def exercise(psql, address, folder, case, catalog, library):
     (folder / "catalog.json").write_bytes(catalog)
     (folder / "original.sql").write_bytes(case.sql.encode())
     reply = submit(address, folder, case.sql, catalog)
-    shape_hints = checked_hints(case, reply)
-    hints = reply["hints"]
+    hints = checked_hints(case, reply)
     hinted = reply["hinted_sql"]
     require(hinted == "/*+ " + " ".join(hints) + " */\n" + case.sql,
             "returned SQL is not the trusted SELECT plus its allowlisted hint block")
@@ -224,12 +230,11 @@ def exercise(psql, address, folder, case, catalog, library):
     actual, plan, notices = execute(psql, folder, "hinted", hinted, library)
     require(Counter(actual) == Counter(baseline) == Counter(case.expected), "result multiset differs")
     require(used_hints(notices, hints), "pg_hint_plan did not report all hints used")
-    parallel = check_plan(plan, shape_hints, case.bindings)
-    if case.sql != FALLBACK:
-        require(not any(parallel.values()), "the serial advisor plan executed with parallelism")
+    parallel = check_plan(plan, hints, case.bindings)
     if case.sql == SORTED_PROBE:
-        require(plan["Node Type"] == "Sort" and len(plan["Plans"]) == 1, "expected a sort over the probe")
-        check_probe(plan["Plans"][0])
+        sort = below_gather(plan)
+        require(sort["Node Type"] == "Sort" and len(sort["Plans"]) == 1, "expected a sort over the probe")
+        check_probe(sort["Plans"][0])
     if case.sql == PROBE:
         check_probe(plan)
         control, enabled_plan, enabled_notes = execute(psql, folder, "contrary-enabled", hinted, library,
@@ -237,11 +242,10 @@ def exercise(psql, address, folder, case, catalog, library):
         ignored, ignored_plan, ignored_notes = execute(psql, folder, "contrary-disabled", hinted, library,
                                                        enabled=False, settings=CONTRARY)
         require(Counter(control) == Counter(ignored) == Counter(case.expected), "control results differ")
-        require(not any(check_plan(enabled_plan, shape_hints, case.bindings).values()),
-                "negative-control pair did not use a serial plan with hints enabled")
+        check_plan(enabled_plan, hints, case.bindings)
         check_probe(enabled_plan)
         require(used_hints(enabled_notes, hints) and not used_hints(ignored_notes, hints)
-                and inspect(ignored_plan, shape_hints, case.bindings)[0],
+                and inspect(ignored_plan, hints, case.bindings)[0],
                 "negative control did not distinguish applied advice from ignored advice")
     save(folder / "verified.json", {"physical": reply["physical"]["status"], "rows": len(actual),
                                     "scope": reply["physical"].get("scope"), "parallel": parallel})

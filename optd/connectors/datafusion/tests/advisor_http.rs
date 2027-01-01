@@ -708,10 +708,7 @@ fn uploads_preserve_snapshot_bytes_and_never_register_or_record_them() {
             .iter()
             .any(|h| h.as_str().unwrap().starts_with("IndexScan("))
     );
-    assert_eq!(
-        hints.last().unwrap(),
-        "Set(max_parallel_workers_per_gather 0)"
-    );
+    assert_eq!(hints.len(), 4);
     assert_eq!(
         result["history"],
         json!({"enabled":false,"begin_acknowledged":false,"issue":null})
@@ -761,10 +758,7 @@ fn uploads_preserve_snapshot_bytes_and_never_register_or_record_them() {
         assert!(pass["root"].get("total").is_none());
     }
     let hints = partial["hints"].as_array().unwrap();
-    assert_eq!(
-        hints.last().unwrap(),
-        "Set(max_parallel_workers_per_gather 0)"
-    );
+    assert_eq!(hints.len(), 4);
     let hints = hints
         .iter()
         .map(|hint| hint.as_str().unwrap())
@@ -814,6 +808,56 @@ fn uploads_preserve_snapshot_bytes_and_never_register_or_record_them() {
     );
     let (_, synthetic) = server.post(json!({"dataset_id":"people","sql":"SELECT id FROM person"}));
     assert_eq!(synthetic["history"]["begin_acknowledged"], true);
+}
+
+#[test]
+fn upload_prices_outer_degree_without_directing_postgres_workers() {
+    let server = Server::spawn(false, None, true);
+    let mut catalog: Value = serde_json::from_str(PG19).unwrap();
+    catalog["settings"]["physical"]["parallel_setup_cost"] = json!(0);
+    catalog["settings"]["physical"]["parallel_tuple_cost"] = json!(0);
+    let mut table = catalog["relations"][0].clone();
+    table["indexes"] = json!([]);
+    table["rows"] = json!(1000);
+    table["parallel_workers"] = json!(1);
+    let mut other = table.clone();
+    other["name"] = json!("u");
+    catalog["relations"] = json!([table, other]);
+
+    for (suffix, scope) in [("", "full"), (" ORDER BY a.x", "join_subtree")] {
+        let sql = format!("SELECT a.x FROM t a JOIN u b ON a.x=b.x{suffix}");
+        let outer = |catalog: &Value| {
+            let (status, reply) = server.upload(&sql, &catalog.to_string());
+            assert_eq!(status, 200, "{reply}");
+            assert_eq!(reply["physical"]["scope"], scope, "{reply}");
+            let tree = &reply["join_tree"];
+            let a = tree["outer"]["binding"]["alias"].as_str().unwrap();
+            let b = tree["inner"]["binding"]["alias"].as_str().unwrap();
+            assert_eq!(
+                reply["hints"],
+                json!([
+                    format!(r#"Leading(("{a}" "{b}"))"#),
+                    format!(r#"SeqScan("{a}")"#),
+                    format!(r#"SeqScan("{b}")"#),
+                    format!(r#"HashJoin("{a}" "{b}")"#),
+                ])
+            );
+            a.to_owned()
+        };
+        // Equal serial costs: make only the original inner eligible for more workers.
+        let baseline = outer(&catalog);
+        let mut faster = catalog.clone();
+        let inner = if baseline == "a" { 1 } else { 0 };
+        faster["relations"][inner]["parallel_workers"] = json!(4);
+        assert_ne!(outer(&faster), baseline);
+        for setting in ["max_worker_processes", "max_parallel_workers"] {
+            let mut limited = faster.clone();
+            limited["settings"]["physical"][setting] = json!(1);
+            assert_eq!(outer(&limited), baseline);
+        }
+        faster["settings"]["max_parallel_workers_per_gather"] = json!(0);
+        assert_eq!(outer(&faster), baseline);
+    }
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::{collections::BTreeSet, ops::ControlFlow, sync::Arc, time::Duration};
 
 pub use crate::postgres_physical::{PhysicalAdvice, PhysicalAdviceScope};
 use crate::{
-    postgres_import::ValidatedImport,
+    postgres_import::{PgPhysicalSettings, ValidatedImport},
     postgres_physical::{join_hint, scan_hint},
 };
 use async_trait::async_trait;
@@ -164,14 +164,77 @@ pub async fn plan_imported_sql(
     import: &ValidatedImport,
     sql: &str,
 ) -> Result<PlanningOutput, AdvisorError> {
+    plan_export(import, sql, ExportRoute::Registered).await
+}
+
+/// Plan a bounded web upload. Compare eligible hash orientations using the exported
+/// worker limits, but leave worker selection to PostgreSQL and report serial costs.
+pub async fn plan_upload_sql(
+    import: &ValidatedImport,
+    sql: &str,
+) -> Result<PlanningOutput, AdvisorError> {
+    plan_export(import, sql, ExportRoute::Upload).await
+}
+
+enum ExportRoute {
+    Registered,
+    Upload,
+}
+
+fn parallel_settings(import: &ValidatedImport) -> Option<&PgPhysicalSettings> {
+    import
+        .bundle()
+        .settings
+        .physical
+        .as_ref()
+        .filter(|p| p.max_parallel_workers > 0 && p.max_worker_processes > 0)
+}
+
+fn upload_search_options(import: &ValidatedImport) -> SearchOptions {
+    let options = SearchOptions::default();
+    match parallel_settings(import) {
+        Some(physical) if import.parallel_worker_limit() > 0 => {
+            outer_degree_options(import, options, physical)
+        }
+        _ => options,
+    }
+}
+
+fn outer_degree_options(
+    import: &ValidatedImport,
+    options: SearchOptions,
+    physical: &PgPhysicalSettings,
+) -> SearchOptions {
+    let pool = physical
+        .max_parallel_workers
+        .min(physical.max_worker_processes);
+    options
+        .with_hash_comparison(import.hash_column_widths())
+        .with_outer_degree_guard(
+            physical.min_parallel_table_scan_bytes,
+            import.parallel_worker_overrides(),
+            pool as usize,
+        )
+}
+
+async fn plan_export(
+    import: &ValidatedImport,
+    sql: &str,
+    route: ExportRoute,
+) -> Result<PlanningOutput, AdvisorError> {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     let planner = if import.bundle().format_version == 2 {
-        Some(PostgresPhysicalPlanning {
+        let planner = PostgresPhysicalPlanning {
             metadata: import
                 .planning_metadata()
                 .map_err(|e| AdvisorError::new(e.code, e.message))?,
             required: Default::default(),
-        })
+        };
+        let options = match route {
+            ExportRoute::Registered => SearchOptions::default(),
+            ExportRoute::Upload => upload_search_options(import),
+        };
+        Some((planner, options))
     } else {
         None
     };
@@ -296,7 +359,6 @@ pub async fn plan_benchmark_sql_with_policies(
         options = options.with_bidirectional_index_probes();
     }
     if !matches!(comparison, HashComparison::Disabled) {
-        options = options.with_hash_comparison(import.hash_column_widths());
         let (comparison, rotate) = match comparison {
             HashComparison::PreserveSharedWithProbeRotation => {
                 (HashComparison::PreserveShared, true)
@@ -313,24 +375,18 @@ pub async fn plan_benchmark_sql_with_policies(
             }
             options = options.with_probe_rotation();
         }
-        if matches!(
-            comparison,
-            HashComparison::PreserveShared | HashComparison::OuterDegree
-        ) && let Some(physical) = &import.bundle().settings.physical
-            && physical.max_parallel_workers > 0
-            && physical.max_worker_processes > 0
-        {
-            let min_bytes = physical.min_parallel_table_scan_bytes;
-            let overrides = import.parallel_worker_overrides();
-            options = if matches!(comparison, HashComparison::OuterDegree) {
-                let pool = physical
-                    .max_parallel_workers
-                    .min(physical.max_worker_processes);
-                options.with_outer_degree_guard(min_bytes, overrides, pool as usize)
-            } else {
-                options.with_shared_build_guard(min_bytes, overrides)
-            };
-        }
+        options = match (comparison, parallel_settings(import)) {
+            (HashComparison::OuterDegree, Some(physical)) => {
+                outer_degree_options(import, options, physical)
+            }
+            (HashComparison::PreserveShared, Some(physical)) => options
+                .with_hash_comparison(import.hash_column_widths())
+                .with_shared_build_guard(
+                    physical.min_parallel_table_scan_bytes,
+                    import.parallel_worker_overrides(),
+                ),
+            _ => options.with_hash_comparison(import.hash_column_widths()),
+        };
     } else if policies.reverse_spilling_hash_builds {
         options = options.with_hash_reversal(import.hash_column_widths());
     }
@@ -359,7 +415,7 @@ pub async fn plan_benchmark_sql_with_policies(
 }
 
 enum Mode {
-    Standard(Option<PostgresPhysicalPlanning>),
+    Standard(Option<(PostgresPhysicalPlanning, SearchOptions)>),
     Benchmark(
         PostgresPhysicalPlanning,
         BenchmarkSearch,
@@ -372,7 +428,7 @@ async fn plan_before(
     snapshot: &PlanningSnapshot,
     sql: &str,
     deadline: Instant,
-    planner: Option<PostgresPhysicalPlanning>,
+    planner: Option<(PostgresPhysicalPlanning, SearchOptions)>,
 ) -> Result<PlanningOutput, AdvisorError> {
     plan_with_mode(snapshot, sql, deadline, Mode::Standard(planner)).await
 }
@@ -555,10 +611,12 @@ async fn plan_request(
                     .optimizer_visualizer_pass("Initial", AnalysisContext::new(catalog.clone())),
             );
             let mut manager = default_pass_manager();
-            if let Some(mut planner) = planner {
+            if let Some((mut planner, options)) = planner {
                 heap_pages::bind(&mut planner.metadata, &validator.bindings)?;
                 manager.add_pass(OperatorRewriteAdaptor::new(PushFilterThroughScanRename));
-                manager.add_physical_planner(planner.with_join_subtree_fallback());
+                manager.add_physical_planner(
+                    planner.with_options(options.with_join_subtree_fallback()),
+                );
             }
             manager.run_with_trace(&mut optimizer).map_err(failure)?
         }
@@ -1157,7 +1215,7 @@ mod tests {
                 import.snapshot(),
                 sql,
                 Instant::now() + REQUEST_TIMEOUT,
-                Some(planner),
+                Some((planner, SearchOptions::default())),
             )
             .await
             .unwrap();
