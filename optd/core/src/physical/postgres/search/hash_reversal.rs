@@ -34,6 +34,10 @@ impl Search<'_> {
         required: &BTreeSet<Column>,
         invocation: Invocation,
     ) -> SearchResult<Operator> {
+        // Reorientation would change which subtree runs once per build lifetime.
+        if invocation.has_rescans() {
+            return Ok(original);
+        }
         let node = original.get(self.query).clone();
         // Fixed-tree search never places joins below Gather.
         if matches!(node, OperatorData::Scan(_) | OperatorData::Gather(_)) {

@@ -113,8 +113,23 @@ The [PostgreSQL fixed-tree driver](../optd/core/src/physical/postgres/search/fix
 children in logical order. For each outer candidate plan and join method, it requests inner
 candidates with the expected invocation count. Search and
 [standalone costing](../optd/core/src/physical/plan_cost.rs) use the same rule:
-nested loops multiply the incoming count by the outer row estimate, while
-hash joins pass the count through. The traversals remain independent. Standalone costing
+nested loops multiply the incoming count by the outer row estimate. A PostgreSQL hash
+join passes that count to its probe side. An independent one-batch build runs only once
+per first execution of the enclosing loop, not on every rescan. For example, if a loop
+runs twice and drives a hash ten times per run, the build runs twice and the probe side
+runs twenty times. When the hash is instead the outer input of a nested loop,
+each loop execution pays the hash startup again. A retained build saves only its own
+work. Its probe input pays its own rescan cost, including any startup that a nested
+loop must repeat. Spilled or externally bound builds run on every invocation.
+
+`CostModel::rescan_policy` determines which inputs restart, rescan or remain stored.
+PostgreSQL replays sorted output only without outer dependencies. Changing a binding
+requires sorting fresh input. The default policy passes rescans through, so shared
+nodes with equal call counts and worker requests retain a single estimate. Standalone
+costing validates reachable operator handles before policy analysis.
+Search reprices affected index paths without modifying the original operators. It does
+not recover alternatives already pruned under another invocation count. The optional
+post-selection reversal pass leaves repeated subtrees alone. Standalone costing
 enters the requested worker region below Gather. Search carries that request from a worker
 scan through row-local wrappers and prices Gather in the enclosing region. Stream delivery
 and participant count do not determine the worker request.

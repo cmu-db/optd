@@ -242,6 +242,30 @@ fn parallel_equijoin_divides_outer_rows_but_not_private_build() {
 }
 
 #[test]
+fn default_model_shares_equal_loop_counts_across_different_nesting() {
+    let mut plan = plan();
+    let q = &mut plan.query;
+    let shared = values(q, 3);
+    let a = values(q, 2);
+    let b = values(q, 2);
+    let singleton = values(q, 1);
+    let outer = nested_loop(q, a, shared);
+    let wrapped = nested_loop(q, singleton, shared);
+    let inner = nested_loop(q, b, wrapped);
+    let root = OperatorData::CrossProduct(CrossProduct {
+        execution: SERIAL,
+        outer,
+        inner,
+    })
+    .add(q);
+    let model = Model::default();
+    let estimates = model.cost_plan(&plan, root).unwrap();
+    assert_eq!(estimates.nodes().len(), 8);
+    assert_eq!(model.calls.borrow().len(), 8);
+    assert_eq!(estimates.get(shared).unwrap().cost.first.total, 10.0);
+}
+
+#[test]
 fn sharing_requires_matching_repetitions_and_worker_requests() {
     let mut plan = plan();
     let shared = values(&mut plan.query, 3);

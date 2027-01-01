@@ -106,22 +106,71 @@ pub struct InputEstimate<'a> {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Invocation {
     pub(super) expected_loops: f64,
+    // A nested loop charges its first execution again for each call from above.
+    first_calls: f64,
     pub(super) workers_planned: Option<NonZeroUsize>,
 }
 
 impl Invocation {
     pub(super) const ROOT: Self = Self {
         expected_loops: 1.0,
+        first_calls: 1.0,
         workers_planned: None,
     };
 
+    // PostgreSQL enumerates loop inners before the enclosing join exists.
     pub(super) fn for_inner(self, method: &JoinMethod, outer_rows: f64) -> Self {
+        let policy = match method {
+            JoinMethod::NestedLoop => RescanPolicy::Restart,
+            JoinMethod::Hash { .. } => RescanPolicy::Inherit,
+        };
+        self.inputs(policy).1.scale_inner(method, outer_rows)
+    }
+
+    // For a stored plan the model's policy has already determined first calls.
+    // Multiplicity alone must not manufacture new lifetimes for inherited inputs.
+    pub(super) fn scale_inner(self, method: &JoinMethod, outer_rows: f64) -> Self {
         match method {
             JoinMethod::NestedLoop => Self {
                 expected_loops: self.expected_loops * outer_rows,
                 ..self
             },
             JoinMethod::Hash { .. } => self,
+        }
+    }
+
+    pub(super) fn has_rescans(self) -> bool {
+        self.expected_loops > self.first_calls
+    }
+
+    pub(super) fn policy(
+        self,
+        model: &(impl CostModel + ?Sized),
+        operator: &OperatorData,
+        query: &QueryContext,
+        analyses: &mut crate::AnalysisContext,
+    ) -> CostResult<RescanPolicy> {
+        if !self.has_rescans() {
+            return Ok(RescanPolicy::Inherit);
+        }
+        let catalog = analyses.catalog().clone();
+        model.rescan_policy(operator, &self.context(query, catalog.as_ref()), analyses)
+    }
+
+    pub(super) fn inputs(self, policy: RescanPolicy) -> (Self, Self) {
+        let fresh = Self {
+            first_calls: self.expected_loops,
+            ..self
+        };
+        let once = Self {
+            expected_loops: self.first_calls,
+            ..self
+        };
+        match policy {
+            RescanPolicy::Inherit => (self, self),
+            RescanPolicy::Restart => (fresh, fresh),
+            RescanPolicy::ReuseBuild => (self, once),
+            RescanPolicy::Replay => (once, once),
         }
     }
 
@@ -206,8 +255,41 @@ pub(super) fn tuple_width(columns: impl IntoIterator<Item = Column>, query: &Que
         .sum()
 }
 
+/// How a node obtains its inputs on a subsequent execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RescanPolicy {
+    /// Pass rescans through to the inputs.
+    Inherit,
+    /// Pay the first cost again, including all input startups.
+    Restart,
+    /// Rescan the probe input but retain the hash table.
+    ReuseBuild,
+    /// Replay stored output without executing the input again.
+    Replay,
+}
+
+impl RescanPolicy {
+    pub(super) fn apply(self, mut estimate: NodeEstimate) -> NodeEstimate {
+        if self == Self::Restart {
+            estimate.cost.rescan = estimate.cost.first;
+        }
+        estimate
+    }
+}
+
 /// Prices physical methods without selecting them or changing the query.
 pub trait CostModel {
+    /// Determine which children execute before pricing a repeated operator.
+    /// The default preserves the model's rescan charge and invocation counts.
+    fn rescan_policy(
+        &self,
+        _operator: &OperatorData,
+        _context: &CostContext<'_>,
+        _analyses: &mut crate::AnalysisContext,
+    ) -> CostResult<RescanPolicy> {
+        Ok(RescanPolicy::Inherit)
+    }
+
     /// Price a payload, given inclusive child costs in `Relation::inputs` order.
     /// Implementations called directly should use [`CostContext::validate`].
     fn cost(

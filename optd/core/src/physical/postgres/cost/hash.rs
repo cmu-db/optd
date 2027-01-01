@@ -7,6 +7,16 @@ pub(in crate::physical::postgres) struct HashLayout {
     pub batches: f64,
 }
 
+impl HashLayout {
+    pub(super) fn rescan_policy(&self) -> super::RescanPolicy {
+        if self.batches > 1.0 {
+            super::RescanPolicy::Restart
+        } else {
+            super::RescanPolicy::ReuseBuild
+        }
+    }
+}
+
 fn next_power_of_two(n: f64) -> f64 {
     2.0_f64.powf(n.log2().ceil())
 }

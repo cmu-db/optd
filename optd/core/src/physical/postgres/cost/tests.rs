@@ -371,6 +371,20 @@ fn inner_join_rescans_and_full_scan_probes() {
     assert_eq!(extra.first.startup, cost.first.startup);
     assert!((extra.first.total - 2.285).abs() < 1e-9);
     assert!((extra.rescan.total - 1.105).abs() < 1e-9);
+
+    // Holding first costs fixed, a reusable build must not hide a probe
+    // restart. Only the probe's rescan and 0.055 of local work remain.
+    let mut restarted = inputs;
+    restarted[0].cost.first.startup = 0.5;
+    restarted[0].cost.rescan = Cost {
+        startup: 0.25,
+        total: 0.8,
+    };
+    let replay = model
+        .cost(&hash(on), &restarted, &output, &context)
+        .unwrap();
+    assert_cost(replay.first, 1.68, 2.275);
+    assert_cost(replay.rescan, 0.25, 0.855);
     assert!(matches!(
         price(disjunction),
         Err(CostError::InvalidContext(_))
