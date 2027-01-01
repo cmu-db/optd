@@ -68,6 +68,22 @@ operator handle and its cost. Only tests store a separate `JoinTree` to inspect 
    keep it if the union has no entry or `CostModel::is_better` prefers it.
 5. Return the entry for the full node set. If there is none, the pass leaves the group alone.
 
+### Repeated complements
+
+Each neighbor of a connected set starts a separate complement search with the same exclusion
+set. In a triangle, for example, both B and C grow the complement BC of A. Removing the second
+visit would shift operator and expression handles in the append-only arena.
+
+`JoinOrdering::new().release_losing_estimates()` still appends every candidate. With a
+`MemoryCatalog`, the pass costs the group against a private snapshot of its metadata. If all
+edge endpoints are singletons, it skips costing a complement that contains a previously
+visited seed for the same connected set. Every connected complement can grow from any of its
+seeds in such a graph. During this search, only strict supersets of the connected set can
+change in the DP table. Both input plans therefore stay fixed. The ordered cut selects the
+same join type and predicates, and the default cost cannot beat the incumbent twice.
+
+Composite endpoints, custom catalogs and custom cost models retain every costing call.
+
 ### Neighborhood
 
 ```

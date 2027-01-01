@@ -1024,8 +1024,34 @@ impl std::error::Error for CatalogError {}
 
 pub type CatalogResult<T> = Result<T, CatalogError>;
 
+// Keep Any off Catalog: downstream subtraits can define their own type_id.
+// Downcast the sized Arc so even unsized catalog implementations get this blanket impl.
+mod snapshot {
+    use super::{Arc, MemoryCatalog};
+    use std::any::Any;
+
+    // Supertrait methods are callable on dyn Catalog even outside this module.
+    pub struct Key;
+
+    pub trait Snapshot {
+        fn optd_memory_snapshot(self: Arc<Self>, _: Key) -> Option<MemoryCatalog>;
+    }
+
+    impl<T: ?Sized + 'static> Snapshot for T {
+        fn optd_memory_snapshot(self: Arc<Self>, _: Key) -> Option<MemoryCatalog> {
+            (&self as &dyn Any)
+                .downcast_ref::<Arc<MemoryCatalog>>()
+                .map(|catalog| catalog.snapshot())
+        }
+    }
+}
+
+pub(crate) fn memory_snapshot(catalog: &Arc<dyn Catalog>) -> Option<MemoryCatalog> {
+    Arc::clone(catalog).optd_memory_snapshot(snapshot::Key)
+}
+
 /// Catalog interface for resolving table references into schema-bearing metadata.
-pub trait Catalog: Send + Sync + 'static {
+pub trait Catalog: Send + Sync + 'static + snapshot::Snapshot {
     /// Returns a short implementation name.
     fn kind(&self) -> &str {
         "unknown"
@@ -1070,7 +1096,7 @@ pub struct MemoryCatalog {
     default_schema: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct MemoryCatalogInner {
     tables: BTreeMap<TableId, Arc<TableMetadata>>,
     table_to_id: BTreeMap<ResolvedTableRef, TableId>,
@@ -1088,6 +1114,19 @@ impl MemoryCatalog {
             }),
             default_catalog: default_catalog.into(),
             default_schema: default_schema.into(),
+        }
+    }
+
+    fn snapshot(&self) -> Self {
+        Self {
+            inner: RwLock::new(
+                self.inner
+                    .read()
+                    .expect("memory catalog lock poisoned")
+                    .clone(),
+            ),
+            default_catalog: self.default_catalog.clone(),
+            default_schema: self.default_schema.clone(),
         }
     }
 
@@ -1211,6 +1250,29 @@ impl Catalog for MemoryCatalog {
 mod tests {
     use super::*;
     use arrow_schema::{DataType, Field};
+
+    #[test]
+    fn snapshot_keeps_metadata_and_resolution_after_catalog_updates() {
+        let catalog: Arc<dyn Catalog> = Arc::new(MemoryCatalog::new("memory", "public"));
+        let table = TableRef::bare("t");
+        let id = catalog.create_table(table.clone(), schema(), None).unwrap();
+        let snapshot = memory_snapshot(&catalog).unwrap();
+        catalog
+            .set_table_statistics(
+                table.clone(),
+                TableStatistics {
+                    row_count: Some(5),
+                    size_bytes: None,
+                    column_statistics: Default::default(),
+                    constraints: Default::default(),
+                },
+            )
+            .unwrap();
+        catalog.drop_table(table.clone()).unwrap();
+        let original = snapshot.table_by_ref(&table).unwrap();
+        assert_eq!(original.id, id);
+        assert!(original.statistics.is_none());
+    }
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
