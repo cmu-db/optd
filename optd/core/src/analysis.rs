@@ -774,6 +774,14 @@ impl AnalysisContext {
         }
     }
 
+    /// Isolate a search from concurrent writes without assuming custom catalogs are pure.
+    pub(crate) fn fork_memory_snapshot(&self) -> Option<Self> {
+        Some(Self {
+            catalog: Arc::new(crate::catalog::memory_snapshot(&self.catalog)?),
+            ..self.fork()
+        })
+    }
+
     /// Clears every registered analysis cache while preserving analysis instances.
     pub fn clear(&self) {
         for analysis in self.analyses.values() {

@@ -73,6 +73,7 @@ struct DPhyp<'a, M: CostModel> {
     /// DP table: NodeSet → best known plan for that subset.
     dp: HashMap<NodeSet, PlanState<M::Cost>>,
     release_losers: bool,
+    reuse: bool,
 }
 
 #[derive(Clone)]
@@ -97,6 +98,7 @@ impl<'a, M: CostModel> DPhyp<'a, M> {
             cost_model,
             dp: HashMap::new(),
             release_losers: false,
+            reuse: false,
         }
     }
 
@@ -111,6 +113,12 @@ impl<'a, M: CostModel> DPhyp<'a, M> {
                 message: format!("join group has {n} nodes; DPhyp supports at most 64 nodes"),
             });
         }
+
+        self.reuse &= self
+            .hg
+            .edges
+            .iter()
+            .all(|edge| edge.left.is_power_of_two() && edge.right.is_power_of_two());
 
         // Initialise singletons.
         for i in 0..n {
@@ -159,34 +167,51 @@ impl<'a, M: CostModel> DPhyp<'a, M> {
         let x = s1 | self.b_min(s1);
         let nbrs = self.neighborhood(s1, x);
         // Iterate neighbors in descending order.
+        let mut previous_seeds = 0;
         let mut v = nbrs;
         while v != 0 {
             let bit = 1u64 << (63 - v.leading_zeros());
             v &= !bit;
             let s2 = bit;
             if self.has_edge(s1, s2) {
-                self.emit_csg_cmp(s1, s2)?;
+                self.emit_csg_cmp(s1, s2, false)?;
             }
-            self.enumerate_cmp_rec(s1, s2, x)?;
+            self.enumerate_cmp_rec(s1, s2, x, previous_seeds)?;
+            if self.reuse {
+                previous_seeds |= bit;
+            }
         }
         Ok(())
     }
 
-    fn enumerate_cmp_rec(&mut self, s1: NodeSet, s2: NodeSet, x: NodeSet) -> OptimizeResult<()> {
+    fn enumerate_cmp_rec(
+        &mut self,
+        s1: NodeSet,
+        s2: NodeSet,
+        x: NodeSet,
+        previous_seeds: NodeSet,
+    ) -> OptimizeResult<()> {
         let nbrs = self.neighborhood(s2, x);
         for n_sub in non_empty_subsets(nbrs) {
             let candidate = s2 | n_sub;
             if self.dp.contains_key(&candidate) && self.has_edge(s1, candidate) {
-                self.emit_csg_cmp(s1, candidate)?;
+                // In a simple graph a connected complement grows from any seed it contains.
+                // Only unions containing s1 change during emit_csg, so both inputs are fixed.
+                self.emit_csg_cmp(s1, candidate, candidate & previous_seeds != 0)?;
             }
         }
         for n_sub in non_empty_subsets(nbrs) {
-            self.enumerate_cmp_rec(s1, s2 | n_sub, x | nbrs)?;
+            self.enumerate_cmp_rec(s1, s2 | n_sub, x | nbrs, previous_seeds)?;
         }
         Ok(())
     }
 
-    fn emit_csg_cmp(&mut self, s1: NodeSet, s2: NodeSet) -> OptimizeResult<()> {
+    fn emit_csg_cmp(
+        &mut self,
+        s1: NodeSet,
+        s2: NodeSet,
+        already_costed: bool,
+    ) -> OptimizeResult<()> {
         let Some(left) = self.dp.get(&s1).cloned() else {
             return Ok(());
         };
@@ -208,6 +233,10 @@ impl<'a, M: CostModel> DPhyp<'a, M> {
             self.hg,
             self.ctx,
         );
+        // Preserve arena IDs. The identical cut cannot improve a strict minimum twice.
+        if already_costed {
+            return Ok(());
+        }
         let child_costs = [left.cost.clone(), right.cost.clone()];
         let new_cost = self.cost_model.total_cost_from_children(
             candidate,
@@ -427,6 +456,8 @@ impl JoinOrdering<DefaultCostModel> {
 
     /// Release cached cardinality and lineage for discarded DP candidates.
     /// Keeps the same traversal, costs and tie breaking as the default search.
+    /// With a memory catalog, cost against a private metadata snapshot and skip
+    /// repeat costs for identical cuts with singleton hyperedge endpoints.
     pub fn release_losing_estimates(mut self) -> Self {
         self.release_losers = true;
         self
@@ -487,13 +518,20 @@ impl<M: CostModel> QueryPass for JoinOrdering<M> {
 
         self.last_run = Some(run_key);
 
+        let mut snapshot = if self.release_losers {
+            ctx.analyses.fork_memory_snapshot()
+        } else {
+            None
+        };
+        let reuse = snapshot.is_some();
+        let analyses = snapshot.as_mut().unwrap_or(&mut ctx.analyses);
         let replacements =
             groups
                 .iter()
                 .try_fold(Vec::new(), |mut replacements, (group_root, hg)| {
-                    let mut solver =
-                        DPhyp::new(&mut ctx.query, &mut ctx.analyses, hg, &self.cost_model);
+                    let mut solver = DPhyp::new(&mut ctx.query, analyses, hg, &self.cost_model);
                     solver.release_losers = self.release_losers;
+                    solver.reuse = reuse;
                     let plan = solver.solve()?;
                     if let Some(plan) = plan {
                         replacements.push((*group_root, plan.root));
@@ -529,6 +567,8 @@ mod tests {
     };
     use arrow_schema::{DataType, Field, Schema};
     use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+    mod parity;
 
     #[test]
     fn subsets_keep_ascending_order_without_materializing_the_power_set() {
