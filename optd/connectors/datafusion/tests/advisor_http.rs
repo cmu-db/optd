@@ -1000,10 +1000,14 @@ fn upload_dag_projects_only_the_priced_winner_in_input_order() {
                 );
             }
         }
-        let index = if measured { "T_x" } else { "" };
+        let (order, index) = if measured {
+            (["c", "b", "a"], "T_x")
+        } else {
+            (["a", "b", "c"], "")
+        };
         assert_eq!(
             scans,
-            ["c", "b", "a"].map(|alias| (alias.to_owned(), index.to_owned()))
+            order.map(|alias| (alias.to_owned(), index.to_owned()))
         );
     }
 }
