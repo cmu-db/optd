@@ -95,8 +95,10 @@ reasons as private.
 
 Use canonical `full_physical` cases for the curated picker. Show the `tpch-demo` case as a
 noncanonical diagnostic only. The offline advisor's upload worker must select
-a physical plan and emit scan, join, and serial hints for that exact catalog and SQL. PostgreSQL
-must also accept the original SQL in plain `EXPLAIN`. `logical_only` records physical fallback.
+a physical plan and emit scan and applicable join hints for that exact catalog and SQL.
+Current upload advice leaves worker selection to PostgreSQL. Only the pinned comparison
+baseline (`81ba0a8`) requires a trailing `Set(max_parallel_workers_per_gather 0)` hint.
+PostgreSQL must also accept the original SQL in plain `EXPLAIN`. `logical_only` records physical fallback.
 Other statuses record the unchanged eight-relation cap, rejections, deadlines, or PostgreSQL
 planning errors. `partial_physical` means the advisor selected only a join subtree. The reason
 records why the full query was not selected. Keep partial cases out of the full-physical picker.

@@ -487,10 +487,17 @@ The body limit is 32 MiB (33,554,432 bytes), including the JSON wrapper. The dec
 32 KiB (32,768 UTF-8 bytes). The upload shares the two worker slots and takes a slot before reading
 the body. Only the worker parses and validates the export. A non-format-2 catalog is rejected;
 `physical.status: unsupported` still means a valid PG19 request received logical advice only.
-For either selected scope, the upload also emits `Set(max_parallel_workers_per_gather 0)` so
-that `pg_hint_plan` requests serial execution for the statement. The registered route does not
-add this hint. Copy `hinted_sql` verbatim. The advisor does not execute it or promise control
-over every PostgreSQL plan node.
+
+For full and join-subtree advice, `postgres_advisor::plan_upload_sql` compares projected hash
+orientations, protects shared builds and prices eligible root hashes at the outer scan's
+predicted worker count (the `--price-outer-degree` policy above). The model uses exported
+scan thresholds and table worker overrides. A zero per-Gather cap, `max_parallel_workers` or
+`max_worker_processes` leaves the default serial search in place. The registered route and
+benchmark defaults are unchanged.
+
+Reported costs remain serial estimates. The upload emits no `Set` or `Parallel` hints.
+PostgreSQL chooses whether to plan parallel work and how many workers to request. Fewer may
+launch. Copy `hinted_sql` verbatim and check the actual plan. The advisor does not execute it.
 
 Set `include_plan_dag` to `true` to add `plan_dag` to a successful response. If the advisor
 selects a physical plan, `plan_dag.status` is `selected`. `root_id` identifies the root in `nodes`.

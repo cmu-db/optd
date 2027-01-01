@@ -12,7 +12,7 @@ use axum::{
     routing::post,
 };
 use optd_catalog::query_history::QueryInstanceId;
-use optd_datafusion::postgres_advisor::{PhysicalAdvice, PlanningResponse, plan_imported_sql};
+use optd_datafusion::postgres_advisor::{PlanningResponse, plan_upload_sql};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 use sha2::{Digest, Sha256};
@@ -149,24 +149,7 @@ async fn plan(bytes: &[u8]) -> serde_json::Result<Vec<u8>> {
             "upload a PostgreSQL 19 format 2 export",
         );
     }
-    let result = plan_imported_sql(&import, &input.sql)
-        .await
-        .map(|mut output| {
-            let response = &mut output.response;
-            // The physical search requests serial paths. PostgreSQL can otherwise
-            // add a Gather even when every scan and join hint is honored.
-            if matches!(response.physical, Some(PhysicalAdvice::Selected { .. })) {
-                response
-                    .hints
-                    .push("Set(max_parallel_workers_per_gather 0)".into());
-                response.hinted_sql = format!(
-                    "/*+ {} */\n{}",
-                    response.hints.join(" "),
-                    response.original_sql,
-                );
-            }
-            output
-        });
+    let result = plan_upload_sql(&import, &input.sql).await;
     if input.include_plan_dag
         && let Ok(output) = &result
     {

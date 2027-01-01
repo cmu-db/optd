@@ -16,9 +16,9 @@ from benchmark_inputs import digest
 from compare_upload import main
 from comparison_inputs import BASELINE, PG_TOOLS, QUERIES, ROLES
 from pg19 import fixture
-from web_check import SERIAL_HINT, advisor
+from web_check import advisor
 from workload_capture import DEMOS, DIAGNOSTIC, TPCH_COUNTS, cases, dataset, workload
-from workload_pack import coverage
+from workload_pack import SERIAL_HINT, coverage
 
 
 class ComparisonTest(unittest.TestCase):

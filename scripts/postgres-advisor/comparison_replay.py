@@ -9,7 +9,8 @@ import secrets
 
 from benchmark_inputs import digest
 from benchmark_plans import IDENT, JOINS, inspect, shape, used_hints, variants
-from web_check import EXPLAIN, SERIAL_HINT, atomic_output, literal, post_upload, require, walk, write_bytes
+from web_check import EXPLAIN, atomic_output, literal, post_upload, require, walk, write_bytes
+from workload_pack import SERIAL_HINT
 
 SEPARATOR = '\x1f'
 SECTIONS = ['used hint:', 'not used hint:', 'duplication hint:', 'error hint:']

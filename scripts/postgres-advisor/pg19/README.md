@@ -68,8 +68,9 @@ index names, and actual parallelism in `EXPLAIN ANALYZE` JSON. The repeated-key 
 outer-key `Index Cond` and the number of inner index loops. The same case runs with hints disabled
 to show that PostgreSQL can choose a different plan. The unsorted probe requires `full` scope.
 Adding `ORDER BY` requires `join_subtree` scope and a reason why the root is unsupported.
-Both must direct the same nested loop: scan `e` sequentially, probe `l` with `probe_lookup_pkey`,
-and disable parallel workers. PostgreSQL chooses the sort. A separate inequality join
+Both must direct the same nested loop: scan `e` sequentially and probe `l` with `probe_lookup_pkey`.
+PostgreSQL chooses the sort and worker count. The check records planned and launched workers
+without requiring a serial plan. A separate inequality join
 (`e.lookup_id < l.id` with `l.id <= 11`) must return `unsupported` and only a `Leading` hint.
 No timing comparisons run.
 

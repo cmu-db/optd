@@ -15,6 +15,8 @@ from workload_capture import (
     source_row_counts, sql_checksum, workload,
 )
 
+BASELINE = '81ba0a8234508eca9ed9895c0f251e927f2e5fbc'
+SERIAL_HINT = 'Set(max_parallel_workers_per_gather 0)'
 MAX_RELATIONS = 8
 WORKER_TIMEOUT = 8  # Match the HTTP advisor's worker deadline.
 PHYSICAL_STATUSES = ('full_physical', 'partial_physical')
@@ -116,7 +118,7 @@ def scan_count(tree):
     return scan_count(tree['outer']) + scan_count(tree['inner'])
 
 
-def advise(binary, sql, snapshot, version, *, timeout=WORKER_TIMEOUT):
+def advise(binary, sql, snapshot, version, *, timeout=WORKER_TIMEOUT, baseline=False):
     request = b'{"sql":' + json.dumps(sql).encode() + b',"catalog":' + snapshot + b'}'
     try:
         response = json.loads(subprocess.run([binary, '--upload-worker'], input=request,
@@ -132,13 +134,16 @@ def advise(binary, sql, snapshot, version, *, timeout=WORKER_TIMEOUT):
     physical = response['physical']
     count = scan_count(response['join_tree'])
     require(1 <= count <= MAX_RELATIONS, 'advisor exceeded the relation limit')
-    hints = Counter(hint.split('(', 1)[0] for hint in response['hints'])
+    directives = response['hints']
+    if baseline and physical['status'] == 'selected':
+        require(directives and directives[-1] == SERIAL_HINT, 'missing baseline serial hint')
+        directives = directives[:-1]
+    hints = Counter(hint.split('(', 1)[0] for hint in directives)
     if physical['status'] == 'selected':
         require(hints['SeqScan'] + hints['IndexScan'] == count
                 and hints['HashJoin'] + hints['NestLoop'] == count - 1
                 and hints['Leading'] == int(count > 1)
-                and response['hints'].count('Set(max_parallel_workers_per_gather 0)') == 1
-                and sum(hints.values()) == 2 * count + int(count > 1),
+                and sum(hints.values()) == 2 * count - 1 + int(count > 1),
                 'selected plan is missing or has extra physical hints')
         scope = physical.get('scope', 'full')  # The baseline advisor did not emit scope.
         if scope == 'join_subtree':
@@ -240,7 +245,7 @@ def assemble(root, binary, commit):
         else:
             with path.open('xb') as stream:
                 stream.write(data)
-        status, reason, count = advise(binary, sql, snapshot, version)
+        status, reason, count = advise(binary, sql, snapshot, version, baseline=commit == BASELINE)
         native = manifest['native_explain'][query_id]['status']
         if status in PHYSICAL_STATUSES and native != 'ok':
             status, reason = 'native_error', native

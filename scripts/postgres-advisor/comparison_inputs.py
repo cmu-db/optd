@@ -9,9 +9,8 @@ from pathlib import Path
 from benchmark_inputs import Case, check_export, digest
 from pg19 import fixture
 from workload_capture import PACKS, VARIANT, checked_toolchain, dataset, source_inputs
-from workload_pack import check, is_sha, pack_file, require
+from workload_pack import BASELINE, check, is_sha, pack_file, require
 
-BASELINE = '81ba0a8234508eca9ed9895c0f251e927f2e5fbc'
 PG_TOOLS = ('postgres', 'psql', 'initdb', 'pg_isready')
 ROLES = {'advisor', 'hint_library', 'duckdb', 'curl', *PG_TOOLS}
 ROOTS = {'pack', 'data', 'advisor_source', 'pg_source', 'pg_prefix'}
