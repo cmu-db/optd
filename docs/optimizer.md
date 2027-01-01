@@ -199,6 +199,20 @@ The heuristic skips inputs expected to execute more than once and explicit paral
 searches. It does not change reported serial costs, force workers, or predict actual
 Gather placement, partial aggregation or worker availability.
 
+`--price-outer-degree` (`HashComparison::OuterDegree`) requires `--preserve-shared-builds`.
+After ordinary selection, it compares the winning root hash with a surviving reverse
+that uses the exact same children. Both builds must fit in one batch and both sides
+must support partial scans. The outer path supplies the worker count for the entire
+shared subtree. The comparison discounts scan, filter and in-memory hash CPU, but not
+page costs, private builds or loop probes. It charges one Gather at the join output
+and one private build per participant. It caps the predicted degree at the smaller
+of `max_parallel_workers` and `max_worker_processes` without changing ordinary
+frontier pruning. It skips batched descendants, private builds over joins and loops
+without an indexed inner probe.
+Only a strict cost improvement with more predicted workers can change the winner.
+Equal degrees and uncertain rescans keep the original plan. The reported cost remains
+serial. PostgreSQL may choose a different Gather location or a private hash.
+
 The model follows PostgreSQL 19 [`initial_cost_hashjoin`, `final_cost_hashjoin` and
 `cost_rescan`](https://github.com/postgres/postgres/blob/REL_19_0/src/backend/optimizer/path/costsize.c).
 Build insertion and probe comparisons differ even without spill (see also Kim et al.,

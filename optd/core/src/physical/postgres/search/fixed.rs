@@ -1,5 +1,7 @@
 //! Visit the fixed logical tree in input order, requesting complete streams where needed.
 
+mod outer_degree;
+
 use super::{
     Candidate, CandidateOperator, Frontier, Invocation, JoinType, ProbeRequest, Search,
     SearchError, SearchResult, SharedBuildGuard,
@@ -330,11 +332,16 @@ impl Search<'_> {
 
     // A partial join inherits its outer path. Explicit parallel search uses
     // real Gather costs instead of this serial hint-placement heuristic.
-    pub(super) fn partial_scan_cpu(
+    pub(super) fn partial_scan_cpu(&self, op: Operator, guard: &SharedBuildGuard) -> Option<f64> {
+        let (workers, cpu) = self.partial_scan(op, guard)?;
+        Some(cpu * (1.0 - 1.0 / self.model.metadata().parallel_divisor(workers)))
+    }
+
+    fn partial_scan(
         &self,
         mut op: Operator,
         guard: &SharedBuildGuard,
-    ) -> Option<f64> {
+    ) -> Option<(NonZeroUsize, f64)> {
         let pg = self.model.metadata();
         let (table, heap) = loop {
             op = match op.get(self.query) {
@@ -364,7 +371,7 @@ impl Search<'_> {
             pg.max_parallel_workers_per_gather,
             guard.overrides.get(table).copied(),
         )?;
-        Some(heap.rows * pg.cpu_tuple_cost * (1.0 - 1.0 / pg.parallel_divisor(workers)))
+        Some((workers, heap.rows * pg.cpu_tuple_cost))
     }
 
     fn restore_columns(

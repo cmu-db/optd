@@ -96,6 +96,175 @@ fn only_an_unproven_singleton_with_an_independent_inner_is_uncertain() {
 }
 
 #[test]
+fn outer_degree_rejects_spills_replication_and_independent_loops() {
+    use crate::TableStatistics;
+    use arrow_schema::{Field, Schema};
+    use std::sync::Arc;
+    for (driver_rows, leader, probe) in [
+        (1, true, None),
+        (1, false, None),
+        (1000, true, None),
+        (1000, true, Some(Input::LiteralPoint)),
+        (1000, true, Some(Input::BoundProbe)),
+    ] {
+        let (mut ctx, fast, fk, mut pg) = items(driver_rows);
+        pg.parallel_leader_participation = leader;
+        pg.parallel_setup_cost = 0.;
+        pg.parallel_tuple_cost = 0.;
+        pg.max_parallel_workers_per_gather = 4;
+        let mut scan = |name, rows| {
+            let table = TableRef::bare(name);
+            let catalog = ctx.analyses.catalog();
+            let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+            catalog
+                .create_table(table.clone(), Arc::new(schema), None)
+                .unwrap();
+            catalog
+                .set_table_statistics(
+                    table.clone(),
+                    TableStatistics {
+                        row_count: Some(rows),
+                        size_bytes: None,
+                        column_statistics: Default::default(),
+                        constraints: Default::default(),
+                    },
+                )
+                .unwrap();
+            pg.relations.insert(
+                table.clone(),
+                crate::physical::postgres::PgRelationStats {
+                    rows: rows as f64,
+                    pages: 1.,
+                },
+            );
+            let key = ColumnData::new("id", DataType::Int32).add(&mut ctx.query);
+            (ctx.query.add_scan(table, vec![key]), key)
+        };
+        let (slow, sk) = scan("slow", 1000);
+        let (private, pk) = scan("private", 1);
+        let q = &mut ctx.query;
+        let private = if let Some(input) = probe {
+            add_index(&mut pg, Some(1));
+            pg.total_table_pages = Some(2000.);
+            let indexes = pg.unique_btrees.remove(&TableRef::bare("items")).unwrap();
+            pg.unique_btrees.insert(TableRef::bare("private"), indexes);
+            if input == Input::LiteralPoint {
+                let pred = equality(q, pk, ScalarValue::Int32(42));
+                filter(q, private, pred)
+            } else {
+                private
+            }
+        } else {
+            private
+        };
+        let on = eq(q, fk, pk);
+        let child = joined(q, fast, private, on);
+        let root_on = eq(q, sk, fk);
+        let forward = joined(q, slow, child, root_on);
+        let reverse = joined(q, child, slow, root_on);
+        let cap = NonZeroUsize::new(4).unwrap();
+        let guard = SharedBuildGuard {
+            min_scan_bytes: 8 << 20,
+            overrides: [(TableRef::bare("slow"), 1), (TableRef::bare("items"), 4)].into(),
+            outer_worker_cap: Some(cap),
+        };
+        let mut s = search(&mut ctx, &pg);
+        let slow = s
+            .complete(slow, Invocation::ROOT)
+            .ok()
+            .unwrap()
+            .pop()
+            .unwrap();
+        let slow = s.append(slow);
+        let mut tested = [false; 2];
+        for path in s.complete(child, Invocation::ROOT).ok().unwrap() {
+            let fast = s.append(path);
+            let OperatorData::Join(j) = fast.get(s.query) else {
+                continue;
+            };
+            let private = j.inner;
+            let is_loop = matches!(
+                j.execution,
+                Execution::Physical {
+                    method: JoinMethod::NestedLoop,
+                    ..
+                }
+            );
+            if let Some(input) = probe {
+                if !is_loop || !s.is_point_lookup(private) {
+                    continue;
+                }
+                let path = super::super::super::probe::ProbeInput::new(s.query, private).unwrap();
+                let OperatorData::Scan(Scan {
+                    execution:
+                        Execution::Physical {
+                            method: ScanMethod::BTree(index),
+                            ..
+                        },
+                    ..
+                }) = path.scan.get(s.query)
+                else {
+                    panic!()
+                };
+                if (index.bounds[0].predicate == on) != (input == Input::BoundProbe) {
+                    continue;
+                }
+            }
+            tested[usize::from(is_loop)] = true;
+            let mut pair = Vec::new();
+            for (root, outer, inner) in [(forward, slow, fast), (reverse, fast, slow)] {
+                let OperatorData::Join(root_join) = root.get(s.query).clone() else {
+                    panic!()
+                };
+                let [hash, _] = s.join_methods(&root_join).ok().unwrap();
+                let mut candidate = s
+                    .implement_join(root, &hash, outer, inner, Invocation::ROOT)
+                    .ok()
+                    .unwrap();
+                // Isolate the placement decision from serial ranking and CE asymmetry.
+                candidate.estimate.rows = 1.;
+                candidate.estimate.cost.first.total = 1e6;
+                candidate.estimate.cost.first.startup = 1e6 - 10.;
+                pair.push(candidate);
+            }
+            for winner in [0, 1] {
+                let choose = |s: &mut Search<'_>| {
+                    s.prefer_outer_degree(&pair, winner, &guard, cap)
+                        .ok()
+                        .unwrap()
+                };
+                if is_loop {
+                    let expected = if probe.is_some() { 1 } else { winner };
+                    assert_eq!(choose(&mut s), expected, "{probe:?}");
+                    continue;
+                }
+                assert_eq!(choose(&mut s), 1);
+                if !leader && winner == 0 {
+                    // Four workers without a leader replicate the serial build three times.
+                    let old = s.estimates[&private];
+                    s.estimates.get_mut(&private).unwrap().cost.first.total = 4.5;
+                    assert_eq!(choose(&mut s), 1);
+                    s.estimates.get_mut(&private).unwrap().cost.first.total = 6.;
+                    assert_eq!(choose(&mut s), 0);
+                    s.estimates.insert(private, old);
+                }
+                for op in [slow, fast, private] {
+                    let old = s.estimates[&op];
+                    s.estimates.get_mut(&op).unwrap().width = 1e9;
+                    assert_eq!(choose(&mut s), winner);
+                    s.estimates.insert(op, old);
+                }
+                let old = s.estimates[&private];
+                s.estimates.get_mut(&private).unwrap().cost.first.total = 1e5;
+                assert_eq!(choose(&mut s), winner);
+                s.estimates.insert(private, old);
+            }
+        }
+        assert_eq!(tested, [probe.is_none(), true], "{probe:?}");
+    }
+}
+
+#[test]
 fn nested_survivor_vetoes_pruning_on_total_not_startup() {
     for (total, credit, survivors) in [
         (100., Some(30.), 3), // tied with the preferred hash
@@ -118,6 +287,7 @@ fn nested_survivor_vetoes_pruning_on_total_not_startup() {
             let root = joined(q, c, child, bc);
             let mut s = search(&mut ctx, &pg);
             let guard = SharedBuildGuard {
+                outer_worker_cap: None,
                 min_scan_bytes: 0,
                 overrides: Default::default(),
             };

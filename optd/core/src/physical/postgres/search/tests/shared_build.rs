@@ -2,6 +2,80 @@ use super::*;
 use crate::ColumnStatistics;
 
 #[test]
+fn root_hash_uses_the_faster_driver_only_when_gather_pays() {
+    let choose = |pool, cap, setup, override_workers| {
+        let (mut ctx, left, key, mut pg) = items(1000);
+        pg.max_parallel_workers_per_gather = cap;
+        pg.parallel_setup_cost = setup;
+        pg.parallel_tuple_cost = 0.0;
+        let right = TableRef::bare("other");
+        let catalog = ctx.analyses.catalog();
+        let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+        catalog
+            .create_table(right.clone(), Arc::new(schema), None)
+            .unwrap();
+        catalog
+            .set_table_statistics(
+                right.clone(),
+                TableStatistics {
+                    row_count: Some(1000),
+                    size_bytes: None,
+                    column_statistics: Default::default(),
+                    constraints: Default::default(),
+                },
+            )
+            .unwrap();
+        pg.relations.insert(
+            right.clone(),
+            PgRelationStats {
+                rows: 1000.0,
+                pages: 4096.0,
+            },
+        );
+        let q = &mut ctx.query;
+        let other = ColumnData::new("id", DataType::Int32).add(q);
+        let scan = q.add_scan(right.clone(), vec![other]);
+        let on = eq(q, key, other);
+        let root = joined(q, left, scan, on);
+        q.set_root(root);
+        let options = SearchOptions::default().with_hash_comparison(Default::default());
+        let overrides = [(right, override_workers)].into();
+        let options = if let Some(pool) = pool {
+            options.with_outer_degree_guard(8 << 20, overrides, pool)
+        } else {
+            options.with_shared_build_guard(8 << 20, overrides)
+        };
+        let PhysicalDecision::Selected { cost, comparisons } =
+            run_with_options(&mut ctx, &pg, Default::default(), options).unwrap()
+        else {
+            panic!()
+        };
+        let join = cost
+            .nodes()
+            .keys()
+            .find_map(|op| match op.get(&ctx.query) {
+                OperatorData::Join(j) => Some(j),
+                _ => None,
+            })
+            .unwrap();
+        let OperatorData::Scan(scan) = join.outer.get(&ctx.query) else {
+            panic!()
+        };
+        (scan.table.clone(), comparisons)
+    };
+    let baseline = choose(None, 4, 0.0, 4);
+    assert_eq!(baseline.0, TableRef::bare("items"));
+    assert_eq!(
+        choose(Some(4), 4, 0.0, 4),
+        (TableRef::bare("other"), baseline.1)
+    );
+    assert_eq!(choose(Some(1), 4, 0.0, 4), baseline);
+    assert_eq!(choose(Some(4), 1, 0.0, 4), baseline);
+    assert_eq!(choose(Some(4), 4, 0.0, 0), baseline);
+    assert_eq!(choose(Some(4), 4, 1e6, 4), baseline);
+}
+
+#[test]
 fn shared_guard_keeps_serial_hash_when_an_estimated_singleton_could_rescan_a_heap() {
     let plan = |guard: bool, reverse_parent: bool| {
         let mut q = QueryContext::new();
