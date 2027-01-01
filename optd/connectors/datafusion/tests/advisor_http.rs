@@ -844,7 +844,16 @@ fn upload_dag_projects_only_the_priced_winner_in_input_order() {
             assert!(estimates[key].as_f64().unwrap().is_finite());
         }
         assert!(node.as_object().unwrap().keys().all(|key| {
-            ["id", "operator", "children", "alias", "index", "estimates"].contains(&key.as_str())
+            [
+                "id",
+                "operator",
+                "children",
+                "alias",
+                "index",
+                "estimates",
+                "details",
+            ]
+            .contains(&key.as_str())
         }));
         if let Some(alias) = node["alias"].as_str() {
             assert_eq!(node["index"], legacy["index"]);
@@ -932,6 +941,21 @@ fn upload_dag_projects_only_the_priced_winner_in_input_order() {
             &mut scans,
         );
         assert_eq!(seen.len(), nodes.len(), "orphan DAG nodes");
+        if measured {
+            for (inner, outer) in [("b", "c"), ("a", "b")] {
+                let scan = records.iter().find(|node| node["alias"] == inner).unwrap();
+                let bounds = scan["details"]["index_conditions"].as_array().unwrap();
+                let inner = format!(r#""{inner}"."x""#);
+                let outer = format!(r#""{outer}"."x""#);
+                assert!(
+                    bounds.iter().any(|bound| {
+                        let bound = bound.as_str().unwrap();
+                        bound.contains(&inner) && bound.contains(&outer) && bound.contains(" = ")
+                    }),
+                    "{bounds:?}"
+                );
+            }
+        }
         let index = if measured { "T_x" } else { "" };
         assert_eq!(
             scans,
@@ -975,6 +999,99 @@ fn upload_dag_preserves_sql_aliases_and_distinguishes_logical_fallback() {
         panic!("{fallback}");
     };
     assert!(hint.as_str().unwrap().starts_with("Leading("));
+}
+
+#[test]
+fn upload_dag_renders_selected_predicates_and_aggregates() {
+    let server = Server::spawn(false, None, true);
+    let mut catalog: Value = serde_json::from_str(PG19).unwrap();
+    let columns = catalog["relations"][0]["columns"].as_array_mut().unwrap();
+    let mut text = columns[0].clone();
+    for (key, value) in [
+        ("name", json!("y")),
+        ("attnum", json!(2)),
+        ("type_oid", json!(25)),
+        ("type_name", json!("text")),
+        ("formatted_type", json!("text")),
+        ("collation", json!("C")),
+        ("collation_namespace", json!("pg_catalog")),
+        ("collation_deterministic", json!(true)),
+    ] {
+        text[key] = value;
+    }
+    columns.push(text);
+    let post = |sql: &str| {
+        let (status, response) = server.request(
+            UPLOAD,
+            Some(json!({"sql":sql,"catalog":catalog,"include_plan_dag":true})),
+            &server.address,
+            "",
+        );
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["plan_dag"]["status"], "selected", "{response}");
+        response
+    };
+    let sql = r#"SELECT min("A""lias".x), count(*) FROM t AS "A""lias"
+        JOIN t AS b ON "A""lias".x=b.x AND "A""lias".x+b.x>3 WHERE b.x=42"#;
+    let full = post(sql);
+    assert_eq!(full["physical"]["scope"], "full");
+    let details = |response: &Value, key: &str| -> Vec<String> {
+        response["plan_dag"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|node| node["details"][key].as_array())
+            .flatten()
+            .map(|fragment| fragment.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let joins = details(&full, "join_conditions");
+    assert!(
+        joins.iter().any(|sql| sql.contains(r#""A""lias"."x""#)
+            && sql.contains(r#""b"."x""#)
+            && sql.contains(" = ")),
+        "{joins:?}"
+    );
+    assert!(
+        joins.contains(&r#"(("A""lias"."x" + "b"."x") > 3)"#.into()),
+        "{joins:?}"
+    );
+    assert!(details(&full, "filters").contains(&r#"("b"."x" = 42)"#.into()));
+    let bounds = details(&full, "index_conditions");
+    assert!(bounds.contains(&r#"("b"."x" = 42)"#.into()), "{bounds:?}");
+    let aggregates = details(&full, "aggregates");
+    assert!(
+        aggregates.contains(&r#"min("A""lias"."x")"#.into()),
+        "{aggregates:?}"
+    );
+    assert!(aggregates.contains(&"count(*)".into()), "{aggregates:?}");
+
+    let partial =
+        post(r#"SELECT a.x, sum(b.x) FROM t a JOIN t b ON a.x=b.x GROUP BY a.x ORDER BY a.x"#);
+    assert_eq!(partial["physical"]["scope"], "join_subtree");
+    assert_eq!(partial["plan_dag"]["scope"], "join_subtree");
+    assert!(details(&partial, "group_by").is_empty());
+    assert!(details(&partial, "aggregates").is_empty());
+    assert!(details(&partial, "sort_keys").is_empty());
+    assert!(!details(&partial, "join_conditions").is_empty());
+
+    let short = post("SELECT x FROM t WHERE y LIKE 'O''Reilly'");
+    assert_eq!(
+        details(&short, "filters"),
+        [r#"("t"."y" LIKE 'O''Reilly')"#]
+    );
+    let long = post(&format!(
+        "SELECT x FROM t WHERE y LIKE '{}'",
+        "🔸".repeat(300)
+    ));
+    let nodes = long["plan_dag"]["nodes"].as_array().unwrap();
+    let filter = nodes
+        .iter()
+        .find(|node| node["operator"] == "filter")
+        .unwrap();
+    assert!(filter.get("details").is_none(), "{filter}");
+    assert!(details(&long, "outputs").contains(&r#""t"."x""#.into()));
+    assert!(!long["plan_dag"].to_string().contains('🔸'));
 }
 
 #[test]

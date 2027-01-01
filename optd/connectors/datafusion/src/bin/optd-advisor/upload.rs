@@ -1,5 +1,6 @@
 //! Opt-in, request-local PostgreSQL exports. Only the worker parses the body.
 mod plan_dag;
+mod plan_details;
 
 use std::sync::Arc;
 
@@ -22,7 +23,7 @@ use tokio::{
 
 use self::plan_dag::PlanDag;
 use super::{
-    BODY_TIMEOUT, Reply, SQL_LIMIT, WORKER_TIMEOUT, error, launch_worker, plan_json,
+    BODY_TIMEOUT, OUTPUT_LIMIT, Reply, SQL_LIMIT, WORKER_TIMEOUT, error, launch_worker, plan_json,
     private_catalogs, read_worker_input, write_worker_output,
 };
 
@@ -169,10 +170,15 @@ async fn plan(bytes: &[u8]) -> serde_json::Result<Vec<u8>> {
     if input.include_plan_dag
         && let Ok(output) = &result
     {
-        return serde_json::to_vec(&UploadResponse {
+        let mut response = UploadResponse {
             advice: &output.response,
             plan_dag: PlanDag::project(output),
-        });
+        };
+        let bytes = serde_json::to_vec(&response)?;
+        if bytes.len() > OUTPUT_LIMIT && response.plan_dag.clear_details() {
+            return serde_json::to_vec(&response);
+        }
+        return Ok(bytes);
     }
     plan_json(result)
 }
