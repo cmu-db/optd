@@ -167,6 +167,7 @@ impl Search<'_> {
             .analyses
             .get::<AvailableColumns>(self.query, join.outer)?;
         let mut reverse_outers = Vec::new();
+        let mut forward_outers = Vec::new();
         let output_columns = self
             .compare_hash_builds
             .then(|| self.analyses.get::<AvailableColumns>(self.query, logical))
@@ -178,6 +179,9 @@ impl Search<'_> {
         {
             let outer_rows = outer.estimate.rows;
             let outer = self.append(outer);
+            if self.probe_rotation {
+                forward_outers.push(outer);
+            }
             for method in &methods {
                 let inner_invocation = invocation.for_inner(method, outer_rows);
                 let probe =
@@ -215,10 +219,122 @@ impl Search<'_> {
         if self.bidirectional_index_probes {
             self.reverse_probes(logical, &join, invocation, &reverse_outers, &mut candidates)?;
         }
+        if self.probe_rotation {
+            self.rotate_probe(
+                logical,
+                join.inner,
+                &forward_outers,
+                invocation,
+                &mut candidates,
+            )?;
+            self.rotate_probe(
+                logical,
+                join.outer,
+                &reverse_outers,
+                invocation,
+                &mut candidates,
+            )?;
+        }
         if let Some(guard) = self.guard_for(invocation) {
             self.prefer_shared_builds(&mut candidates, guard)?;
         }
         Ok(candidates)
+    }
+
+    // D ⋈ (P ⋈ L) can probe P before joining L if the entire parent
+    // predicate binds on D and P. Reuse complete D paths; never rescan L.
+    fn rotate_probe(
+        &mut self,
+        logical: Operator,
+        mut pair: Operator,
+        drivers: &[Operator],
+        invocation: Invocation,
+        candidates: &mut Vec<Candidate>,
+    ) -> SearchResult<()> {
+        let OperatorData::Join(parent) = logical.get(self.query) else {
+            unreachable!()
+        };
+        let driver = if pair == parent.inner {
+            parent.outer
+        } else {
+            parent.inner
+        };
+        let on = parent.on;
+        while let OperatorData::Projection(p) = pair.get(self.query) {
+            pair = p.input;
+        }
+        let OperatorData::Join(child) = pair.get(self.query) else {
+            return Ok(());
+        };
+        if child.join_type != JoinType::Inner
+            || [child.outer, child.inner]
+                .into_iter()
+                .any(|op| super::super::probe::ProbeInput::new(self.query, op).is_none())
+        {
+            return Ok(());
+        }
+        let child = child.clone();
+        let bindings = self.analyses.get::<AvailableColumns>(self.query, driver)?;
+        let used = crate::expr_used_columns(self.query, self.analyses, on)?;
+        let output = self.analyses.get::<AvailableColumns>(self.query, logical)?;
+        for (lookup, last) in [(child.outer, child.inner), (child.inner, child.outer)] {
+            let Some(paths) = self.probe_paths(
+                lookup,
+                &ProbeRequest::NestedLoop {
+                    on,
+                    outer_columns: &bindings,
+                },
+            ) else {
+                continue;
+            };
+            let keys = self.analyses.get::<AvailableColumns>(self.query, lookup)?;
+            if used
+                .iter()
+                .any(|c| !bindings.contains(c) && !keys.contains(c))
+                || self
+                    .analyses
+                    .get::<AvailableColumns>(self.query, pair)?
+                    .iter()
+                    .any(|c| bindings.contains(c))
+            {
+                continue;
+            }
+            let first = OperatorData::Join(Join {
+                on,
+                outer: driver,
+                inner: lookup,
+                ..child.clone()
+            })
+            .add(self.query);
+            let final_join = Join {
+                outer: first,
+                inner: last,
+                ..child.clone()
+            };
+            let [hash, _] = self.join_methods(&final_join)?;
+            let root = OperatorData::Join(final_join).add(self.query);
+            let mut builds = Vec::new();
+            for build in self.join_inputs(last, invocation, None)? {
+                builds.push(self.append(build));
+            }
+            for &outer in drivers {
+                let method = JoinMethod::NestedLoop;
+                let inner_invocation = invocation.for_inner(&method, self.estimate(outer)?.rows);
+                let mut probes = Vec::new();
+                self.price_probes(&paths, inner_invocation, &bindings, &mut probes)?;
+                for probe in probes {
+                    let inner = self.append(probe);
+                    let joined = self.implement_join(first, &method, outer, inner, invocation)?;
+                    let stream = self.append(joined);
+                    for &build in &builds {
+                        let result = self.implement_join(root, &hash, stream, build, invocation)?;
+                        candidates
+                            .push(self.restore_columns(logical, result, &output, invocation)?);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     // Compare complete alternatives only once both sides are known. A locally

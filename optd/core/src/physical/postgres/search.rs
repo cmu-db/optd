@@ -63,6 +63,7 @@ pub struct SearchOptions {
     pub join_subtree_fallback: bool,
     /// Consider reversing an inner join to use a parameterized unique B-tree probe.
     pub bidirectional_index_probes: bool,
+    probe_rotation: bool,
     hash_reversal: Option<HashColumnWidths>,
     hash_comparison: Option<HashColumnWidths>,
     shared_guard: Option<SharedBuildGuard>,
@@ -85,6 +86,12 @@ impl SearchOptions {
     /// Consider reversed parameterized unique B-tree probes.
     pub fn with_bidirectional_index_probes(mut self) -> Self {
         self.bidirectional_index_probes = true;
+        self
+    }
+
+    /// Also try probing a leaf before its adjacent inner join during hash comparison.
+    pub fn with_probe_rotation(mut self) -> Self {
+        self.probe_rotation = true;
         self
     }
 
@@ -268,6 +275,9 @@ impl PostgresPhysicalPlanning {
                 .filter(|_| options.hash_comparison.is_some() && workers.is_none()),
             workers,
             bidirectional_index_probes: options.bidirectional_index_probes,
+            probe_rotation: options.probe_rotation
+                && options.hash_comparison.is_some()
+                && options.bidirectional_index_probes,
             limit,
             comparisons: 0,
             estimates: HashMap::new(),
@@ -390,6 +400,7 @@ struct Search<'a> {
     shared_guard: Option<&'a SharedBuildGuard>,
     workers: Option<NonZeroUsize>,
     bidirectional_index_probes: bool,
+    probe_rotation: bool,
     limit: usize,
     comparisons: usize,
     estimates: HashMap<Operator, NodeEstimate>,

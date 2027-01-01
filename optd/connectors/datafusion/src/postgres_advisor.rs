@@ -228,6 +228,10 @@ pub enum HashComparison {
     PreserveShared,
     /// Also price the winning root hash and its reverse at the predicted Gather degree.
     OuterDegree,
+    /// Try a unique probe before an adjacent inner join. Requires bidirectional probes.
+    PreserveSharedWithProbeRotation,
+    /// Try probe rotation before root degree comparison. Requires bidirectional probes.
+    OuterDegreeWithProbeRotation,
 }
 
 /// Plan a trusted local benchmark with explicit physical opt-ins.
@@ -293,6 +297,22 @@ pub async fn plan_benchmark_sql_with_policies(
     }
     if !matches!(comparison, HashComparison::Disabled) {
         options = options.with_hash_comparison(import.hash_column_widths());
+        let (comparison, rotate) = match comparison {
+            HashComparison::PreserveSharedWithProbeRotation => {
+                (HashComparison::PreserveShared, true)
+            }
+            HashComparison::OuterDegreeWithProbeRotation => (HashComparison::OuterDegree, true),
+            other => (other, false),
+        };
+        if rotate {
+            if !policies.bidirectional_index_probes {
+                return Err(AdvisorError::new(
+                    "invalid_options",
+                    "probe rotation requires bidirectional index probes",
+                ));
+            }
+            options = options.with_probe_rotation();
+        }
         if matches!(
             comparison,
             HashComparison::PreserveShared | HashComparison::OuterDegree

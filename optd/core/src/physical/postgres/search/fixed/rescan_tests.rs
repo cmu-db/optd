@@ -15,6 +15,7 @@ fn search<'a>(ctx: &'a mut OptimizerContext, pg: &'a PgPlanningMetadata) -> Sear
         shared_guard: None,
         workers: None,
         bidirectional_index_probes: false,
+        probe_rotation: false,
         limit: MAX_COMPARISONS,
         comparisons: 0,
         estimates: HashMap::new(),

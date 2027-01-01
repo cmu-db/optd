@@ -5,6 +5,7 @@ const OPTIONS: SearchOptions = SearchOptions {
     estimated_heights: true,
     join_subtree_fallback: false,
     bidirectional_index_probes: true,
+    probe_rotation: false,
     hash_reversal: None,
     hash_comparison: None,
     shared_guard: None,
@@ -149,6 +150,69 @@ fn selected(decision: PhysicalDecision) -> (PlanCost, usize) {
         panic!("expected selected plan, got {decision:?}");
     };
     (cost, comparisons)
+}
+
+#[test]
+fn probe_rotation_competes_on_cost_and_requires_a_bound_predicate() {
+    for (rows, residual, wins) in [(8, false, true), (100_000, false, false), (8, true, false)] {
+        let mut f = Fixture::new(rows, rows / 2);
+        let q = &mut f.ctx.query;
+        let last = ColumnData::new("id", DataType::Int32).add(q);
+        let leaf = q.add_scan(TableRef::bare("items"), vec![last]);
+        let edge = eq(q, f.lookup_key, last);
+        let pair = joined(q, f.lookup, leaf, edge);
+        let mut on = eq(q, f.event_key, f.lookup_key);
+        if residual {
+            let other = eq(q, f.event_key, last);
+            on = ExprData::Nary {
+                op: NaryOp::And,
+                exprs: vec![on, other],
+            }
+            .add(q);
+        }
+        let root = joined(q, pair, f.events, on);
+        let options = OPTIONS
+            .with_hash_comparison(Default::default())
+            .with_shared_build_guard(0, Default::default());
+        let (base, base_count) = selected(f.plan(root, options.clone(), MAX_COMPARISONS));
+        let rotated = options.with_probe_rotation();
+        let (cost, count) = selected(f.plan(root, rotated.clone(), MAX_COMPARISONS));
+        if residual {
+            assert_eq!(count, base_count);
+        }
+        let combined = rotated.with_outer_degree_guard(0, Default::default(), 4);
+        let (guarded, guarded_count) = selected(f.plan(root, combined.clone(), count));
+        assert_eq!(guarded_count, count);
+        assert_eq!(
+            f.plan(root, combined, count - 1),
+            PhysicalDecision::Skipped(PhysicalSkip::BudgetExhausted { limit: count - 1 })
+        );
+        let total = |c: &PlanCost| c.get(c.root()).unwrap().cost.first.total;
+        assert_eq!(total(&cost) < total(&base), wins);
+        assert_eq!(total(&guarded), total(&cost));
+        if wins {
+            let q = &f.ctx.query;
+            let OperatorData::Projection(out) = cost.root().get(q) else {
+                panic!()
+            };
+            assert_eq!(out.columns, [f.lookup_key, last, f.event_key]);
+            let OperatorData::Join(top) = out.input.get(q) else {
+                panic!()
+            };
+            assert_eq!(top.on, edge);
+            let OperatorData::Join(probe) = top.outer.get(q) else {
+                panic!()
+            };
+            assert_eq!(probe.on, on);
+            assert!(matches!(
+                probe.execution,
+                Execution::Physical {
+                    method: JoinMethod::NestedLoop,
+                    ..
+                }
+            ));
+        }
+    }
 }
 
 #[test]
