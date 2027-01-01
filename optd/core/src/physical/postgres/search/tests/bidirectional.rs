@@ -6,6 +6,7 @@ const OPTIONS: SearchOptions = SearchOptions {
     join_subtree_fallback: false,
     bidirectional_index_probes: true,
     probe_rotation: false,
+    delayed_probes: false,
     hash_reversal: None,
     hash_comparison: None,
     shared_guard: None,
@@ -150,6 +151,222 @@ fn selected(decision: PhysicalDecision) -> (PlanCost, usize) {
         panic!("expected selected plan, got {decision:?}");
     };
     (cost, comparisons)
+}
+
+#[test]
+fn delayed_probe_preserves_residual_binding_ordinals_and_budget() {
+    for reverse in [false, true] {
+        let mut f = Fixture::new(100_000, 75_000);
+        let q = &mut f.ctx.query;
+        let key = ColumnData::new("id", DataType::Int32).add(q);
+        let scan = q.add_scan(TableRef::bare("events"), vec![key]);
+        let predicate = equality(q, key, ScalarValue::Int32(42));
+        let driver = filter(q, scan, predicate);
+        let edge = eq(q, f.event_key, f.lookup_key);
+        let pair = joined(q, f.events, f.lookup, edge);
+        let early = eq(q, key, f.event_key);
+        let late = eq(q, key, f.lookup_key);
+        let on = ExprData::Nary {
+            op: NaryOp::And,
+            exprs: vec![late, early],
+        }
+        .add(q);
+        let join = |q: &mut QueryContext, on| {
+            if reverse {
+                joined(q, pair, driver, on)
+            } else {
+                joined(q, driver, pair, on)
+            }
+        };
+        let root = join(q, on);
+        let blocked = join(q, late);
+        let base = OPTIONS
+            .with_hash_comparison(Default::default())
+            .with_outer_degree_guard(0, Default::default(), 4)
+            .with_probe_rotation();
+        let enabled = base.clone().with_delayed_probes();
+        let (_, before) = selected(f.plan(blocked, base.clone(), MAX_COMPARISONS));
+        assert_eq!(
+            selected(f.plan(blocked, enabled.clone(), MAX_COMPARISONS)).1,
+            before
+        );
+        let (original, original_count) = selected(f.plan(root, base, MAX_COMPARISONS));
+        let (cost, count) = selected(f.plan(root, enabled.clone(), MAX_COMPARISONS));
+        assert!(count > original_count);
+        crate::physical::properties::validate_root(&f.ctx.query, &mut f.ctx.analyses, cost.root())
+            .unwrap();
+        assert!(
+            cost.get(cost.root()).unwrap().cost.first.total
+                < original.get(original.root()).unwrap().cost.first.total
+        );
+        assert_eq!(
+            f.plan(root, enabled.clone(), count - 1),
+            PhysicalDecision::Skipped(PhysicalSkip::BudgetExhausted { limit: count - 1 })
+        );
+        assert_eq!(selected(f.plan(root, enabled, count)).1, count);
+        let q = &f.ctx.query;
+        let OperatorData::Projection(out) = cost.root().get(q) else {
+            panic!()
+        };
+        assert_eq!(
+            out.columns,
+            if reverse {
+                [f.event_key, f.lookup_key, key]
+            } else {
+                [key, f.event_key, f.lookup_key]
+            }
+        );
+        let OperatorData::Join(top) = out.input.get(q) else {
+            panic!()
+        };
+        assert_eq!(
+            crate::optimize::predicate_pushdown::split_conjuncts(top.on, q),
+            [edge, late]
+        );
+        let OperatorData::Join(mid) = top.outer.get(q) else {
+            panic!()
+        };
+        assert_eq!(mid.on, early);
+        assert!(matches!(
+            mid.execution,
+            Execution::Physical {
+                method: JoinMethod::Hash { .. },
+                ..
+            }
+        ));
+        let OperatorData::Rename(alias) = top.inner.get(q) else {
+            panic!()
+        };
+        let OperatorData::Scan(scan) = alias.input.get(q) else {
+            panic!()
+        };
+        let Execution::Physical {
+            method: ScanMethod::BTree(path),
+            ..
+        } = &scan.execution
+        else {
+            panic!()
+        };
+        let ExprData::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } = path.bounds[0].predicate.get(q)
+        else {
+            panic!()
+        };
+        assert_eq!(left.get(q), &ExprData::ColumnRef(f.lookup_base_key));
+        assert_eq!(right.get(q), &ExprData::ColumnRef(f.event_key));
+    }
+}
+
+#[test]
+fn delayed_probe_preserves_nullable_equality_and_hides_projected_keys() {
+    let mut f = Fixture::new(100_000, 75_000);
+    let q = &mut f.ctx.query;
+    let key = ColumnData::new("id", DataType::Int32).add(q);
+    let scan = q.add_scan(TableRef::bare("events"), vec![key]);
+    let predicate = equality(q, key, ScalarValue::Int32(42));
+    let driver = filter(q, scan, predicate);
+    let pair = f.join(BinaryOp::Eq, false, true);
+    let q = &mut f.ctx.query;
+    let projected = OperatorData::Projection(Projection {
+        execution: Execution::Logical,
+        input: pair,
+        columns: vec![f.event_key],
+    })
+    .add(q);
+    let on = eq(q, key, f.event_key);
+    let root = joined(q, driver, projected, on);
+    let options = OPTIONS
+        .with_hash_comparison(Default::default())
+        .with_outer_degree_guard(0, Default::default(), 4)
+        .with_probe_rotation()
+        .with_delayed_probes();
+    let (cost, _) = selected(f.plan(root, options.clone(), MAX_COMPARISONS));
+    let q = &f.ctx.query;
+    assert_eq!(
+        f.ctx
+            .analyses
+            .get::<crate::ColumnNullability>(q, f.events)
+            .unwrap(),
+        vec![(f.event_key, true)]
+    );
+    assert_eq!(
+        f.ctx
+            .analyses
+            .get::<crate::ColumnNullability>(q, cost.root())
+            .unwrap(),
+        vec![(key, false), (f.event_key, false)]
+    );
+    let OperatorData::Projection(out) = cost.root().get(q) else {
+        panic!()
+    };
+    assert_eq!(out.columns, [key, f.event_key]);
+    let OperatorData::Join(lookup) = out.input.get(q) else {
+        panic!()
+    };
+    assert!(matches!(
+        lookup.execution,
+        Execution::Physical {
+            method: JoinMethod::NestedLoop,
+            ..
+        }
+    ));
+    assert!(matches!(lookup.outer.get(q), OperatorData::Join(_)));
+    let null_safe = f.join(BinaryOp::IsNotDistinctFrom, false, true);
+    let root = joined(&mut f.ctx.query, driver, null_safe, on);
+    assert!(matches!(
+        f.plan(root, options, MAX_COMPARISONS),
+        PhysicalDecision::Skipped(PhysicalSkip::Unsupported(_))
+    ));
+}
+
+#[test]
+fn delayed_probe_needs_a_distinct_outer_binding_and_explicit_opt_ins() {
+    let mut f = Fixture::new(100_000, 75_000);
+    let q = &mut f.ctx.query;
+    let OperatorData::Rename(alias) = f.lookup.get(q) else {
+        panic!()
+    };
+    let base_scan = alias.input;
+    // The child exposes distinct columns, but resolving the lookup alias
+    // would bind the index key to its own base scan occurrence.
+    let edge = eq(q, f.lookup_base_key, f.lookup_key);
+    let pair = joined(q, base_scan, f.lookup, edge);
+    let on = eq(q, f.event_key, f.lookup_base_key);
+    let root = joined(q, f.events, pair, on);
+    let base = OPTIONS
+        .with_hash_comparison(Default::default())
+        .with_shared_build_guard(0, Default::default())
+        .with_probe_rotation();
+    let (_, before) = selected(f.plan(root, base.clone(), MAX_COMPARISONS));
+    assert_eq!(
+        selected(f.plan(root, base.with_delayed_probes(), MAX_COMPARISONS)).1,
+        before
+    );
+
+    let q = &mut f.ctx.query;
+    let key = ColumnData::new("id", DataType::Int32).add(q);
+    let driver = q.add_scan(TableRef::bare("events"), vec![key]);
+    let edge = eq(q, f.event_key, f.lookup_key);
+    let pair = joined(q, f.events, f.lookup, edge);
+    let on = eq(q, key, f.event_key);
+    let root = joined(q, driver, pair, on);
+    for off in [
+        SearchOptions::default(),
+        OPTIONS
+            .with_hash_comparison(Default::default())
+            .with_probe_rotation(),
+        OPTIONS
+            .with_hash_comparison(Default::default())
+            .with_shared_build_guard(0, Default::default()),
+    ] {
+        let (plain, before) = selected(f.plan(root, off.clone(), MAX_COMPARISONS));
+        let (gated, after) = selected(f.plan(root, off.with_delayed_probes(), MAX_COMPARISONS));
+        assert_eq!(before, after);
+        assert_eq!(plain.get(plain.root()), gated.get(gated.root()));
+    }
 }
 
 #[test]
