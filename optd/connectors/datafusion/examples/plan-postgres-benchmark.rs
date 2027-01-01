@@ -8,10 +8,11 @@ use std::{
 };
 
 use clap::Parser;
+use optd_core::BaseFilterPolicy;
 use optd_datafusion::{
     postgres_advisor::{
         BenchmarkJoinPolicies, BenchmarkSearch, HashComparison, PlanningResponse,
-        plan_benchmark_sql_with_hash_comparison,
+        plan_benchmark_sql_with_policies,
     },
     postgres_import::validate_bundle,
 };
@@ -25,6 +26,9 @@ struct Args {
     /// Explicitly select greedy ordering instead of native DPhyp.
     #[arg(long)]
     greedy: bool,
+    /// Dampen additional column selectivities in base-scan conjunctions.
+    #[arg(long)]
+    base_filter_backoff: bool,
     /// Estimate missing B-tree heights from index pages.
     #[arg(long)]
     estimate_missing_index_heights: bool,
@@ -54,6 +58,7 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     let Args {
         catalog,
         greedy,
+        base_filter_backoff,
         estimate_missing_index_heights,
         bidirectional_index_probes,
         reverse_spilling_hash_builds,
@@ -82,7 +87,7 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         .max_blocking_threads(1)
         .thread_stack_size(16 * 1024 * 1024)
         .build()?;
-    let result = runtime.block_on(plan_benchmark_sql_with_hash_comparison(
+    let result = runtime.block_on(plan_benchmark_sql_with_policies(
         &import,
         &sql,
         search,
@@ -97,6 +102,11 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
             HashComparison::Private
         } else {
             HashComparison::Disabled
+        },
+        if base_filter_backoff {
+            BaseFilterPolicy::ExponentialBackoff
+        } else {
+            BaseFilterPolicy::Independence
         },
     ));
     // The deadline may have expired during a synchronous pass. Do not wait for

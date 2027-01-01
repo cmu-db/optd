@@ -58,6 +58,24 @@ NDV propagation remain estimator policy rather than logical facts. See
 [`statistics_architecture.md`](statistics_architecture.md) for the ownership and propagation
 contracts.
 
+### Base-filter conjunctions
+
+`BaseFilterPolicy::Independence` keeps V1's original order. It applies grouped comparisons,
+then residual predicates in input order, then prepared LIKE groups. Later residuals see the
+profile left by earlier filters.
+
+`AnalysisContext::set_base_filter_policy(BaseFilterPolicy::ExponentialBackoff)` opts into a
+correlation heuristic. For an `AND` over one scan, V1 estimates each column's predicates
+against the unfiltered input using the same comparison, logical constraint, and LIKE rules.
+It sorts the resulting selectivities from smallest to largest and combines them as
+`s1 * sqrt(s2) * s3^(1/4) * ...`. A zero stays zero. This can overestimate rows when
+predicates are independent or negatively correlated.
+
+The scan may have projections or renames. V1 keeps the default path for stacked filters,
+joins, mixed-column terms, repeated aliases of one value, and groups covering a declared
+unique key. A single-column `OR` stays inside its group. Changing policy clears cached
+estimates. Forks and planned queries retain the choice.
+
 ### LIKE filters
 
 For a selection, V1 groups case-sensitive `LIKE` and `NOT LIKE` predicates on the same

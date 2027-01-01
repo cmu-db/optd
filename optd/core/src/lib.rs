@@ -19,11 +19,11 @@ pub mod tpch;
 
 pub use analysis::{
     Analysis, AnalysisContext, AnalysisError, AnalysisResult, Analyzable, AtMostOneRow,
-    AvailableColumns, BaseColumn, CardinalityEstimationConfig, CardinalityEstimationConfigError,
-    CardinalityEstimationV1, CardinalityProfile, ColumnNullability, ColumnProfile, ConstraintSet,
-    CreatedColumns, Estimate, EstimateSource, FreeColumns, LogicalFacts, LogicalFactsAnalysis,
-    ParentIndex, ParentsOf, UsedColumns, ValueEquivalenceClasses, ValueId, ValueRange,
-    expr_used_columns,
+    AvailableColumns, BaseColumn, BaseFilterPolicy, CardinalityEstimationConfig,
+    CardinalityEstimationConfigError, CardinalityEstimationV1, CardinalityProfile,
+    ColumnNullability, ColumnProfile, ConstraintSet, CreatedColumns, Estimate, EstimateSource,
+    FreeColumns, LogicalFacts, LogicalFactsAnalysis, ParentIndex, ParentsOf, UsedColumns,
+    ValueEquivalenceClasses, ValueId, ValueRange, expr_used_columns,
 };
 pub use catalog::{
     BoundedVec, Catalog, CatalogError, CatalogResult, CollectionTooLarge,
@@ -843,6 +843,7 @@ pub struct PlannedQuery {
     pub query: QueryContext,
     pub catalog: Arc<dyn Catalog>,
     cardinality_config: CardinalityEstimationConfig,
+    base_filter_policy: BaseFilterPolicy,
     column_sketches: analysis::ColumnSketchStore,
 }
 
@@ -853,6 +854,7 @@ impl PlannedQuery {
             query,
             catalog,
             cardinality_config: CardinalityEstimationConfig::default(),
+            base_filter_policy: BaseFilterPolicy::default(),
             column_sketches: Default::default(),
         }
     }
@@ -879,6 +881,7 @@ impl PlannedQuery {
         AnalysisContext::from_planned_parts(
             Arc::clone(&self.catalog),
             self.cardinality_config,
+            self.base_filter_policy,
             self.column_sketches.clone(),
         )
     }
@@ -923,6 +926,7 @@ impl OptimizerContext {
             query: self.query,
             catalog: Arc::clone(self.analyses.catalog()),
             cardinality_config: self.analyses.cardinality_estimation_config(),
+            base_filter_policy: self.analyses.base_filter_policy(),
             column_sketches: self.analyses.planned_sketches(),
         }
     }

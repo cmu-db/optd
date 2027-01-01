@@ -44,10 +44,10 @@ fn input(column: Column, non_null: f64) -> CardinalityProfile {
 }
 
 fn estimate(ctx: &QueryContext, base: CardinalityProfile, predicate: Expr) -> CardinalityProfile {
-    super::super::apply_selection_profile(
+    super::super::apply_conjuncts(
         base,
         LogicalFacts::default(),
-        predicate,
+        &super::super::conjuncts(predicate, ctx),
         ctx,
         &Default::default(),
     )
@@ -159,8 +159,13 @@ fn filters_use_each_columns_original_distribution_and_skip_repeated_facts() {
     assert_eq!(out.rows.value, 12.);
     let mut facts = LogicalFacts::default();
     facts.apply_predicate(both, &ctx);
-    let repeated =
-        super::super::apply_selection_profile(out, facts, both, &ctx, &Default::default());
+    let repeated = super::super::apply_conjuncts(
+        out,
+        facts,
+        &super::super::conjuncts(both, &ctx),
+        &ctx,
+        &Default::default(),
+    );
     assert_eq!(repeated.rows.value, 12.);
 }
 

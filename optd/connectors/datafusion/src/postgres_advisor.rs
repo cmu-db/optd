@@ -29,7 +29,7 @@ use datafusion::{
     },
 };
 use optd_core::{
-    AnalysisContext, Catalog, JoinType, MemoryCatalog, Operator, OperatorData,
+    AnalysisContext, BaseFilterPolicy, Catalog, JoinType, MemoryCatalog, Operator, OperatorData,
     OperatorRewriteAdaptor, OptimizerVisualizerNode, OptimizerVisualizerPass, PhysicalDecision,
     PhysicalPlanningResult, PlannedQuery, QueryContext, Relation, TableRef, TableStatistics,
     optimize::predicate_pushdown::PushFilterThroughScanRename,
@@ -249,6 +249,26 @@ pub async fn plan_benchmark_sql_with_hash_comparison(
     policies: BenchmarkJoinPolicies,
     comparison: HashComparison,
 ) -> Result<PlanningOutput, AdvisorError> {
+    plan_benchmark_sql_with_policies(
+        import,
+        sql,
+        search,
+        policies,
+        comparison,
+        BaseFilterPolicy::default(),
+    )
+    .await
+}
+
+/// Plans a local benchmark with explicit physical and base-filter estimation policies.
+pub async fn plan_benchmark_sql_with_policies(
+    import: &ValidatedImport,
+    sql: &str,
+    search: BenchmarkSearch,
+    policies: BenchmarkJoinPolicies,
+    comparison: HashComparison,
+    filters: BaseFilterPolicy,
+) -> Result<PlanningOutput, AdvisorError> {
     if !matches!(comparison, HashComparison::Disabled) && policies.reverse_spilling_hash_builds {
         return Err(AdvisorError::new(
             "invalid_options",
@@ -288,7 +308,7 @@ pub async fn plan_benchmark_sql_with_hash_comparison(
         import.snapshot(),
         sql,
         deadline,
-        Mode::Benchmark(planner, search, options),
+        Mode::Benchmark(planner, search, options, filters),
     )
     .await
     .map_err(|error| {
@@ -310,7 +330,12 @@ pub async fn plan_benchmark_sql_with_hash_comparison(
 
 enum Mode {
     Standard(Option<PostgresPhysicalPlanning>),
-    Benchmark(PostgresPhysicalPlanning, BenchmarkSearch, SearchOptions),
+    Benchmark(
+        PostgresPhysicalPlanning,
+        BenchmarkSearch,
+        SearchOptions,
+        BaseFilterPolicy,
+    ),
 }
 
 async fn plan_before(
@@ -420,7 +445,7 @@ async fn plan_request(
     }
     // This single-block advisor feeds one node per occurrence to normalization.
     // Its hypergraph builder asserts that every node fits the native bitset.
-    if matches!(mode, Mode::Benchmark(_, BenchmarkSearch::Dphyp, _))
+    if matches!(mode, Mode::Benchmark(_, BenchmarkSearch::Dphyp, ..))
         && validator.bindings.len() > optd_core::hypergraph::NodeSet::BITS as usize
     {
         return Err(AdvisorError::new(
@@ -507,7 +532,8 @@ async fn plan_request(
             }
             manager.run_with_trace(&mut optimizer).map_err(failure)?
         }
-        Mode::Benchmark(mut planner, search, options) => {
+        Mode::Benchmark(mut planner, search, options, filters) => {
+            optimizer.analyses.set_base_filter_policy(filters);
             heap_pages::bind(&mut planner.metadata, &validator.bindings)?;
             let mut manager = match search {
                 BenchmarkSearch::Dphyp => crate::runner::with_join_ordering(
@@ -1196,7 +1222,12 @@ mod tests {
             import.snapshot(),
             sql,
             Instant::now() + REQUEST_TIMEOUT,
-            Mode::Benchmark(planner, BenchmarkSearch::Dphyp, SearchOptions::default()),
+            Mode::Benchmark(
+                planner,
+                BenchmarkSearch::Dphyp,
+                SearchOptions::default(),
+                BaseFilterPolicy::default(),
+            ),
         )
         .await
         .err()

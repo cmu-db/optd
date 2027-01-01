@@ -12,6 +12,7 @@ use crate::{
     UnaryOp,
 };
 
+mod backoff;
 mod comparison;
 mod distribution;
 mod like;
@@ -517,6 +518,17 @@ pub struct CardinalityEstimationV1 {
     state: OperatorAnalysisState<Arc<CardinalityProfile>>,
 }
 
+/// How V1 combines predicates on different columns of one base scan.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BaseFilterPolicy {
+    /// Apply the existing ordered estimates without damping.
+    #[default]
+    Independence,
+    /// Estimate columns separately, then halve the exponent after each marginal,
+    /// starting with the most selective column at full strength.
+    ExponentialBackoff,
+}
+
 /// Tunable fallback assumptions used by [`CardinalityEstimationV1`].
 ///
 /// These values expose the constants already used by the V1 estimator; they do
@@ -620,6 +632,7 @@ pub struct AnalysisContext {
     analyses: AnalysisRegistry,
     catalog: Arc<dyn Catalog>,
     cardinality_config: CardinalityEstimationConfig,
+    base_filter_policy: BaseFilterPolicy,
     /// Query-local base-column sketches. Derived operator statistics remain owned by their
     /// demand-driven analyses; a future catalog cache can populate this same boundary.
     column_sketches: ColumnSketchStore,
@@ -632,6 +645,7 @@ impl AnalysisContext {
             analyses: AnalysisRegistry::new(),
             catalog,
             cardinality_config: CardinalityEstimationConfig::default(),
+            base_filter_policy: BaseFilterPolicy::default(),
             column_sketches: BTreeMap::new(),
         }
     }
@@ -668,6 +682,19 @@ impl AnalysisContext {
     /// Returns the fallback assumptions used by cardinality estimation.
     pub fn cardinality_estimation_config(&self) -> CardinalityEstimationConfig {
         self.cardinality_config
+    }
+
+    /// Changes the base-filter model and discards estimates made under the old policy.
+    pub fn set_base_filter_policy(&mut self, policy: BaseFilterPolicy) {
+        if self.base_filter_policy != policy {
+            self.clear();
+            self.base_filter_policy = policy;
+        }
+    }
+
+    /// Returns the policy used for base-filter conjunctions.
+    pub fn base_filter_policy(&self) -> BaseFilterPolicy {
+        self.base_filter_policy
     }
 
     /// Returns the catalog used by every analysis in this context.
@@ -719,12 +746,14 @@ impl AnalysisContext {
     pub(crate) fn from_planned_parts(
         catalog: Arc<dyn Catalog>,
         cardinality_config: CardinalityEstimationConfig,
+        base_filter_policy: BaseFilterPolicy,
         column_sketches: ColumnSketchStore,
     ) -> Self {
         Self {
             analyses: AnalysisRegistry::new(),
             catalog,
             cardinality_config,
+            base_filter_policy,
             column_sketches,
         }
     }
@@ -740,6 +769,7 @@ impl AnalysisContext {
             analyses: AnalysisRegistry::new(),
             catalog: Arc::clone(&self.catalog),
             cardinality_config: self.cardinality_config,
+            base_filter_policy: self.base_filter_policy,
             column_sketches: self.column_sketches.clone(),
         }
     }
@@ -1638,10 +1668,17 @@ fn cardinality_profile(
         OperatorData::Selection(data) => {
             let input = CardinalityEstimationV1::get_shared(ctx, analyses, data.input)?;
             let input_facts = LogicalFactsAnalysis::get_shared(ctx, analyses, data.input)?;
-            Ok(Arc::new(apply_selection_profile(
+            let terms = conjuncts(data.predicate, ctx);
+            if analyses.base_filter_policy == BaseFilterPolicy::ExponentialBackoff
+                && let Some(profile) =
+                    backoff::estimate(data.input, &input, &input_facts, &terms, ctx, analyses)
+            {
+                return Ok(Arc::new(profile));
+            }
+            Ok(Arc::new(apply_conjuncts(
                 input.as_ref().clone(),
                 input_facts.as_ref().clone(),
-                data.predicate,
+                &terms,
                 ctx,
                 &config,
             )))
@@ -2081,16 +2118,15 @@ fn aggregation_profile(
     CardinalityProfile::new(group_rows, columns)
 }
 
-fn apply_selection_profile(
+fn apply_conjuncts(
     mut profile: CardinalityProfile,
     mut facts: LogicalFacts,
-    predicate: Expr,
+    conjuncts: &[Expr],
     ctx: &QueryContext,
     config: &CardinalityEstimationConfig,
 ) -> CardinalityProfile {
-    let conjuncts = conjuncts(predicate, ctx);
-    let base_groups = distribution::base_column_conjunctions(&profile, &conjuncts, ctx, config);
-    let (like_filters, mut charged) = like::prepare(&profile, &facts, &conjuncts, ctx, config);
+    let base_groups = distribution::base_column_conjunctions(&profile, conjuncts, ctx, config);
+    let (like_filters, mut charged) = like::prepare(&profile, &facts, conjuncts, ctx, config);
     for group in base_groups {
         let before = facts.constraints.clone();
         for &predicate in &group.predicates {
@@ -2115,7 +2151,7 @@ fn apply_selection_profile(
     }
     // Charge only information newly introduced by each conjunct. This handles both predicates
     // repeated across stacked selections and redundant equalities inside one conjunction.
-    for conjunct in conjuncts {
+    for &conjunct in conjuncts {
         if charged.contains(&conjunct) {
             continue;
         }
