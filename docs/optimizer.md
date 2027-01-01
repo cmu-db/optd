@@ -213,6 +213,16 @@ Only a strict cost improvement with more predicted workers can change the winner
 Equal degrees and uncertain rescans keep the original plan. The reported cost remains
 serial. PostgreSQL may choose a different Gather location or a private hash.
 
+`--rotate-index-probes` is an opt-in exception to fixed-tree search. It requires
+`--bidirectional-index-probes` and `--preserve-shared-builds`. For an inner join
+`D ⋈ (P ⋈ L)` with two leaves P and L, search can also price `(D ⋈ P) ⋈ L`
+when the entire parent predicate binds on D and P. The alternative probes a unique
+B-tree on P, hashes L, then restores the original output columns. It competes with
+the original plans under the same comparison budget and shared-build guard.
+When combined with `--price-outer-degree`, rotation runs before shared-build pruning.
+The degree comparison sees the winning plan and can only reverse its root hash,
+not a nested loop or a join inside the rotated subtree.
+
 The model follows PostgreSQL 19 [`initial_cost_hashjoin`, `final_cost_hashjoin` and
 `cost_rescan`](https://github.com/postgres/postgres/blob/REL_19_0/src/backend/optimizer/path/costsize.c).
 Build insertion and probe comparisons differ even without spill (see also Kim et al.,

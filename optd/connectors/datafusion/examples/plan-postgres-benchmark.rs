@@ -47,6 +47,9 @@ struct Args {
     /// Compare the selected root hash with its reverse at the outer scan degree.
     #[arg(long, requires = "preserve_shared_builds")]
     price_outer_degree: bool,
+    /// Try probing a unique key before an adjacent inner join.
+    #[arg(long, requires_all = ["preserve_shared_builds", "bidirectional_index_probes"])]
+    rotate_index_probes: bool,
 }
 
 #[derive(Serialize)]
@@ -68,6 +71,7 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         compare_hash_builds,
         preserve_shared_builds,
         price_outer_degree,
+        rotate_index_probes,
     } = Args::parse();
     let search = if greedy {
         BenchmarkSearch::Greedy
@@ -100,14 +104,13 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
             bidirectional_index_probes,
             reverse_spilling_hash_builds,
         },
-        if price_outer_degree {
-            HashComparison::OuterDegree
-        } else if preserve_shared_builds {
-            HashComparison::PreserveShared
-        } else if compare_hash_builds {
-            HashComparison::Private
-        } else {
-            HashComparison::Disabled
+        match (price_outer_degree, rotate_index_probes) {
+            (true, true) => HashComparison::OuterDegreeWithProbeRotation,
+            (true, false) => HashComparison::OuterDegree,
+            (false, true) => HashComparison::PreserveSharedWithProbeRotation,
+            (false, false) if preserve_shared_builds => HashComparison::PreserveShared,
+            (false, false) if compare_hash_builds => HashComparison::Private,
+            (false, false) => HashComparison::Disabled,
         },
         if base_filter_backoff {
             BaseFilterPolicy::ExponentialBackoff
