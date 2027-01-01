@@ -48,6 +48,7 @@ impl Default for RequiredProperties {
 
 #[derive(Clone, Debug)]
 struct SharedBuildGuard {
+    outer_worker_cap: Option<NonZeroUsize>,
     min_scan_bytes: u64,
     overrides: BTreeMap<TableRef, usize>,
 }
@@ -95,6 +96,24 @@ impl SearchOptions {
         overrides: BTreeMap<TableRef, usize>,
     ) -> Self {
         self.shared_guard = Some(SharedBuildGuard {
+            outer_worker_cap: None,
+            min_scan_bytes,
+            overrides,
+        });
+        self
+    }
+
+    /// Apply the shared-build guard, then compare the winning root hash with
+    /// its reverse at the predicted outer scan's worker count. Limit only
+    /// this comparison by the global pool; zero leaves the shared guard alone.
+    pub fn with_outer_degree_guard(
+        mut self,
+        min_scan_bytes: u64,
+        overrides: BTreeMap<TableRef, usize>,
+        global_workers: usize,
+    ) -> Self {
+        self.shared_guard = Some(SharedBuildGuard {
+            outer_worker_cap: NonZeroUsize::new(global_workers),
             min_scan_bytes,
             overrides,
         });
@@ -392,10 +411,11 @@ impl<'a> Search<'a> {
     }
 
     fn select(&mut self, logical: Operator) -> SearchResult<PlanCost> {
-        let winner = self
-            .complete(logical, Invocation::ROOT)?
-            .into_iter()
-            .min_by(|a, b| {
+        let mut candidates = self.complete(logical, Invocation::ROOT)?;
+        let (mut winner, _) = candidates
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
                 a.estimate
                     .cost
                     .first
@@ -403,7 +423,12 @@ impl<'a> Search<'a> {
                     .total_cmp(&b.estimate.cost.first.total)
             })
             .ok_or_else(|| CostError::Unsupported("no complete path".into()))?;
-        let baseline = self.append(winner);
+        if let Some(guard) = self.shared_guard
+            && let Some(cap) = guard.outer_worker_cap
+        {
+            winner = self.prefer_outer_degree(&candidates, winner, guard, cap)?;
+        }
+        let baseline = self.append(candidates.swap_remove(winner));
         let root = if self.hash_reversal.is_some() {
             self.prefer_hash_reversal(baseline)?
         } else {

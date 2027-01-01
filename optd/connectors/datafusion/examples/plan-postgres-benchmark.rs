@@ -44,6 +44,9 @@ struct Args {
     /// Experimentally protect partial inputs for single-use shared hash builds.
     #[arg(long, requires = "compare_hash_builds")]
     preserve_shared_builds: bool,
+    /// Compare the selected root hash with its reverse at the outer scan degree.
+    #[arg(long, requires = "preserve_shared_builds")]
+    price_outer_degree: bool,
 }
 
 #[derive(Serialize)]
@@ -64,6 +67,7 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         reverse_spilling_hash_builds,
         compare_hash_builds,
         preserve_shared_builds,
+        price_outer_degree,
     } = Args::parse();
     let search = if greedy {
         BenchmarkSearch::Greedy
@@ -96,7 +100,9 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
             bidirectional_index_probes,
             reverse_spilling_hash_builds,
         },
-        if preserve_shared_builds {
+        if price_outer_degree {
+            HashComparison::OuterDegree
+        } else if preserve_shared_builds {
             HashComparison::PreserveShared
         } else if compare_hash_builds {
             HashComparison::Private

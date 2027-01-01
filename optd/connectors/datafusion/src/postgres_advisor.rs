@@ -226,6 +226,8 @@ pub enum HashComparison {
     Private,
     /// Experimentally protect partial inputs for single-use shared hash builds.
     PreserveShared,
+    /// Also price the winning root hash and its reverse at the predicted Gather degree.
+    OuterDegree,
 }
 
 /// Plan a trusted local benchmark with explicit physical opt-ins.
@@ -291,15 +293,23 @@ pub async fn plan_benchmark_sql_with_policies(
     }
     if !matches!(comparison, HashComparison::Disabled) {
         options = options.with_hash_comparison(import.hash_column_widths());
-        if matches!(comparison, HashComparison::PreserveShared)
-            && let Some(physical) = &import.bundle().settings.physical
+        if matches!(
+            comparison,
+            HashComparison::PreserveShared | HashComparison::OuterDegree
+        ) && let Some(physical) = &import.bundle().settings.physical
             && physical.max_parallel_workers > 0
             && physical.max_worker_processes > 0
         {
-            options = options.with_shared_build_guard(
-                physical.min_parallel_table_scan_bytes,
-                import.parallel_worker_overrides(),
-            );
+            let min_bytes = physical.min_parallel_table_scan_bytes;
+            let overrides = import.parallel_worker_overrides();
+            options = if matches!(comparison, HashComparison::OuterDegree) {
+                let pool = physical
+                    .max_parallel_workers
+                    .min(physical.max_worker_processes);
+                options.with_outer_degree_guard(min_bytes, overrides, pool as usize)
+            } else {
+                options.with_shared_build_guard(min_bytes, overrides)
+            };
         }
     } else if policies.reverse_spilling_hash_builds {
         options = options.with_hash_reversal(import.hash_column_widths());
