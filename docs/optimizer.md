@@ -228,6 +228,15 @@ Only a strict cost improvement with more predicted workers can change the winner
 Equal degrees and uncertain rescans keep the original plan. The reported cost remains
 serial. PostgreSQL may choose a different Gather location or a private hash.
 
+`SearchOptions::with_delayed_probes()` adds an optional alternative to serial
+probe rotation with bidirectional probes, hash comparison and a shared-build guard.
+For `D ⋈ (X ⋈ P)`, search can hash D and X before probing P when X and P form an
+inner hash join, D and X have a direct hash equality and X binds a unique index on P.
+The original X–P predicate and all terms requiring P stay on the final inner join.
+A projection restores the original columns and order. Search does not delay probes
+inside a loop’s inner subtree, even when the estimated outer row count is one.
+Extra comparisons use the normal search budget. No default or CLI option changes.
+
 `--rotate-index-probes` is an opt-in exception to fixed-tree search. It requires
 `--bidirectional-index-probes` and `--preserve-shared-builds`. For an inner join
 `D ⋈ (P ⋈ L)` with two leaves P and L, search can also price `(D ⋈ P) ⋈ L`

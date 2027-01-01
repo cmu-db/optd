@@ -1,5 +1,6 @@
 //! Visit the fixed logical tree in input order, requesting complete streams where needed.
 
+mod delayed;
 mod outer_degree;
 
 use super::{
@@ -144,7 +145,13 @@ impl Search<'_> {
         invocation: Invocation,
         probe: Option<ProbeRequest<'_>>,
     ) -> SearchResult<Vec<Candidate>> {
-        let mut inputs = self.complete(logical, invocation)?;
+        // An estimated singleton can still drive its inner more than once.
+        // Keep delay out of that whole subtree, including through wrappers.
+        let allow_delay = self.delayed_probes;
+        self.delayed_probes &= probe.is_none();
+        let inputs = self.complete(logical, invocation);
+        self.delayed_probes = allow_delay;
+        let mut inputs = inputs?;
         if let Some(request) = probe {
             self.add_probes(logical, request, invocation, &mut inputs)?;
         }
@@ -234,6 +241,22 @@ impl Search<'_> {
                 invocation,
                 &mut candidates,
             )?;
+            if self.delayed_probes && invocation.expected_loops == 1.0 {
+                self.delay_probes(
+                    logical,
+                    &forward_outers,
+                    &reverse_outers,
+                    invocation,
+                    &mut candidates,
+                )?;
+                self.delay_probes(
+                    logical,
+                    &reverse_outers,
+                    &forward_outers,
+                    invocation,
+                    &mut candidates,
+                )?;
+            }
         }
         if let Some(guard) = self.guard_for(invocation) {
             self.prefer_shared_builds(&mut candidates, guard)?;

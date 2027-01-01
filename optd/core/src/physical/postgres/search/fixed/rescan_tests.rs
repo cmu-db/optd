@@ -18,6 +18,7 @@ fn search<'a>(ctx: &'a mut OptimizerContext, pg: &'a PgPlanningMetadata) -> Sear
         workers: None,
         bidirectional_index_probes: false,
         probe_rotation: false,
+        delayed_probes: false,
         limit: MAX_COMPARISONS,
         comparisons: 0,
         estimates: HashMap::new(),
@@ -96,6 +97,176 @@ fn only_an_unproven_singleton_with_an_independent_inner_is_uncertain() {
             "{input:?}"
         );
     }
+}
+
+#[test]
+fn delayed_probe_is_not_enumerated_under_an_estimated_singleton_loop() {
+    use crate::{ColumnStatistics, TableStatistics};
+    use arrow_schema::{Field, Schema};
+    use std::sync::Arc;
+
+    let (mut ctx, lookup, pk, mut pg) = items(100_000);
+    add_index(&mut pg, Some(1));
+    pg.total_table_pages = Some(2_000.);
+    // Only P is indexed. Give the X-P hash a measured key NDV so it
+    // survives the child frontier, and make D selective before probing P.
+    let events = TableRef::bare("events");
+    let catalog = ctx.analyses.catalog();
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    catalog
+        .create_table(events.clone(), Arc::new(schema), None)
+        .unwrap();
+    for table in [events.clone(), TableRef::bare("items")] {
+        catalog
+            .set_table_statistics(
+                table,
+                TableStatistics {
+                    row_count: Some(100_000),
+                    size_bytes: None,
+                    column_statistics: [(
+                        "id".into(),
+                        ColumnStatistics {
+                            lower_bound: Some(ScalarValue::Int32(1)),
+                            upper_bound: Some(ScalarValue::Int32(100_000)),
+                            frequency: Some(100_000),
+                            distinct: Some(100_000),
+                            distribution: None,
+                            sketches: None,
+                        },
+                    )]
+                    .into(),
+                    constraints: Default::default(),
+                },
+            )
+            .unwrap();
+    }
+    pg.relations.insert(
+        events.clone(),
+        crate::physical::postgres::PgRelationStats {
+            rows: 100_000.,
+            pages: 100.,
+        },
+    );
+    let q = &mut ctx.query;
+    let mut scan = || {
+        let id = ColumnData::new("id", DataType::Int32).add(q);
+        (q.add_scan(events.clone(), vec![id]), id)
+    };
+    let (outer, ok) = scan();
+    let (driver, dk) = scan();
+    let (other, fk) = scan();
+    let pred = equality(q, dk, ScalarValue::Int32(42));
+    let driver = filter(q, driver, pred);
+    let edge = eq(q, pk, fk);
+    let pair = joined(q, other, lookup, edge);
+    let on = eq(q, dk, fk);
+    let subtree = joined(q, driver, pair, on);
+    let condition = eq(q, ok, dk);
+    let mut s = search(&mut ctx, &pg);
+    let mut outer = s
+        .complete(outer, Invocation::ROOT)
+        .ok()
+        .unwrap()
+        .pop()
+        .unwrap();
+    outer.estimate.rows = 1.;
+    let outer = s.append(outer);
+    assert!(
+        !s.analyses
+            .get::<crate::AtMostOneRow>(s.query, outer)
+            .unwrap()
+    );
+    let invocation = Invocation::ROOT.for_inner(
+        &JoinMethod::NestedLoop,
+        s.estimate(outer).ok().unwrap().rows,
+    );
+    s.bidirectional_index_probes = true;
+    s.probe_rotation = true;
+    let pair_paths = s.join_inputs(pair, invocation, None).ok().unwrap();
+    assert!(
+        pair_paths.iter().any(|candidate| {
+            let CandidateOperator::Stored(op) = candidate.operator else {
+                return false;
+            };
+            matches!(
+                op.get(s.query),
+                OperatorData::Join(Join {
+                    execution: Execution::Physical {
+                        method: JoinMethod::Hash { .. },
+                        ..
+                    },
+                    ..
+                })
+            )
+        }),
+        "the X-P hash must survive before delay can compete"
+    );
+    let mut enumerate = |delay, inside_loop: bool| {
+        s.delayed_probes = delay;
+        let before = s.comparisons;
+        let bindings = [ok];
+        let request = inside_loop.then_some(ProbeRequest::NestedLoop {
+            on: condition,
+            outer_columns: &bindings,
+        });
+        let paths = s.join_inputs(subtree, invocation, request).ok().unwrap();
+        assert!(!paths.is_empty());
+        assert_eq!(s.delayed_probes, delay);
+        let delayed = paths.iter().any(|candidate| {
+            let CandidateOperator::Stored(op) = candidate.operator else {
+                return false;
+            };
+            let OperatorData::Projection(out) = op.get(s.query) else {
+                return false;
+            };
+            let OperatorData::Join(last) = out.input.get(s.query) else {
+                return false;
+            };
+            let OperatorData::Join(mid) = last.outer.get(s.query) else {
+                return false;
+            };
+            let OperatorData::Scan(scan) = last.inner.get(s.query) else {
+                return false;
+            };
+            let Execution::Physical {
+                method: ScanMethod::BTree(path),
+                ..
+            } = &scan.execution
+            else {
+                return false;
+            };
+            last.on == edge
+                && mid.on == on
+                && matches!(
+                    last.execution,
+                    Execution::Physical {
+                        method: JoinMethod::NestedLoop,
+                        ..
+                    }
+                )
+                && matches!(
+                    mid.execution,
+                    Execution::Physical {
+                        method: JoinMethod::Hash { .. },
+                        ..
+                    }
+                )
+                && scan.columns == [pk]
+                && path.bounds[0].predicate == edge
+        });
+        (delayed, s.comparisons - before)
+    };
+    assert!(!enumerate(false, false).0);
+    assert!(
+        enumerate(true, false).0,
+        "expected (D hash X) loop P bound to X"
+    );
+    let (exposed, guarded_count) = enumerate(true, true);
+    assert!(
+        !exposed,
+        "a singleton estimate must not expose a delayed inner"
+    );
+    assert_eq!(guarded_count, enumerate(false, true).1);
 }
 
 #[test]
